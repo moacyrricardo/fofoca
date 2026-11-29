@@ -2,10 +2,14 @@
 
 ## Spec workflow
 
-Tracker:       linear
-Linear team:   BOL            # issue titles start `FOF: `
-Branch prefix: spec-only PR `moacyrricardo/spec-NNN-slug`; build on Linear's branchName for the
-               issue, else `moacyrricardo/spec-NNN-slug-build`, stacked on the spec PR
+Tracker:       github
+GitHub repo:   moacyrricardo/fofoca   # issues: `gh issue …`
+GitHub project: "fo-foca", owned by moacyrricardo   # every spec issue is added to it (`gh project item-add`)
+Issue per spec: title `spec-NNN <title>`; the spec's `Issue:` header and CATALOG row hold `#n`;
+               the build PR closes it (`Fixes #n`)
+Branch prefix: spec-only PR `moacyrricardo/spec-NNN-slug`; build on
+               `moacyrricardo/spec-NNN-slug-build` (linked to the issue with
+               `gh issue develop <n> --name …`), stacked on the spec PR
 Specs dir:     specs/
 Commit/PR division: AGENTS.md "Specs and process" (there is no CONTRIBUTING.md)
 API Modules:   none (`fofoca-core` is only consumed inside this workspace)
