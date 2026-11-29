@@ -2,14 +2,10 @@
 
 ## Spec workflow
 
-Tracker:       github
-GitHub repo:   moacyrricardo/fofoca   # issues: `gh issue …`
-GitHub project: "fo-foca", owned by moacyrricardo   # every spec issue is added to it (`gh project item-add`)
-Issue per spec: title `spec-NNN <title>`; the spec's `Issue:` header and CATALOG row hold `#n`;
-               the build PR closes it (`Fixes #n`)
+Tracker:       none — `specs/` and `specs/CATALOG.md` are the tracker (no Linear, no GitHub
+               Projects); specs carry no `Issue:` header
 Branch prefix: spec-only PR `moacyrricardo/spec-NNN-slug`; build on
-               `moacyrricardo/spec-NNN-slug-build` (linked to the issue with
-               `gh issue develop <n> --name …`), stacked on the spec PR
+               `moacyrricardo/spec-NNN-slug-build`, stacked on the spec PR
 Specs dir:     specs/
 Commit/PR division: AGENTS.md "Specs and process" (there is no CONTRIBUTING.md)
 API Modules:   none (`fofoca-core` is only consumed inside this workspace)
