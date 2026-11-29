@@ -9,9 +9,8 @@ Branch prefix: spec-only PR `moacyrricardo/spec-NNN-slug`; build on
 Specs dir:     specs/
 Commit/PR division: AGENTS.md "Specs and process" (there is no CONTRIBUTING.md)
 API Modules:   none (`fofoca-core` is only consumed inside this workspace)
-Version-bump policy: none yet — BOL-936. Raise "bump needed?" as a question, not a finding.
-               The version lives in `Cargo.toml` `[workspace.package]`, `app/package.json` and
-               `app/src-tauri/tauri.conf.json`; a bump changes all three (and the lockfiles).
+Version-bump policy: AGENTS.md "Versions and releases" — only a release PR bumps, all three
+               version files together; spec and fix PRs never bump.
 
 ## Build & test
 

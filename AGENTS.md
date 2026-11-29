@@ -75,6 +75,33 @@ Tests that need real models or real audio are `#[ignore]` and take their inputs 
 - The release card reads the GitHub releases API in the browser. Nothing in `docs/` needs editing
   when a release is published.
 
+## Versions and releases
+
+- **One version, three files.** `Cargo.toml` `[workspace.package]`, `app/package.json` and
+  `app/src-tauri/tauri.conf.json` always hold the same version. A bump changes all three plus
+  `Cargo.lock` and `app/package-lock.json`, in one commit, `Bump the version to X.Y.Z`.
+- **Only a release PR bumps.** Spec and fix PRs never change the version. A release is its own
+  branch and PR, `moacyrricardo/release-X.Y.Z`, holding the bump commit; its body lists the specs
+  it ships.
+- **Which number.** Pre-1.0: a release that ships a spec bumps the minor (`0.2.0 → 0.3.0`); a
+  release with only fixes bumps the patch (`0.2.0 → 0.2.1`).
+- **Building and publishing** is done by hand by the maintainer, after the release PR is merged,
+  from `main` on the reference laptop. There is no CI workflow.
+  ```bash
+  cd app && npm ci && cargo tauri build           # AppImage + .deb in target/release/bundle/
+  cd ../target/release/bundle
+  cp ../../../scripts/fofoca-setup.sh .
+  sha256sum appimage/fo-foca_X.Y.Z_amd64.AppImage deb/fo-foca_X.Y.Z_amd64.deb fofoca-setup.sh \
+    | sed 's#[^ ]*/##' > SHA256SUMS
+  gh release create vX.Y.Z --target main --title "fo-foca X.Y.Z" --notes-file <notes.md> \
+    appimage/fo-foca_X.Y.Z_amd64.AppImage deb/fo-foca_X.Y.Z_amd64.deb fofoca-setup.sh SHA256SUMS
+  ```
+  The notes say what's new per spec and repeat the Install steps with the release's file names.
+- **Test builds from a PR** (before it merges) are pre-releases: tag `vX.Y.Z-prN` on the PR's head
+  commit, `gh release create … --prerelease`, version files unchanged, same four assets.
+- Publishing a release changes nothing in the repo: the README links the Releases page and the
+  `docs/` release card reads the API.
+
 ## Reference hardware
 
 Tuned for a 4-core laptop with a **2 GB NVIDIA MX230**: Whisper large-v3-turbo and the notes LLM
