@@ -83,8 +83,11 @@ Tests that need real models or real audio are `#[ignore]` and take their inputs 
 - **Only a release PR bumps.** Spec and fix PRs never change the version. A release is its own
   branch and PR, `moacyrricardo/release-X.Y.Z`, holding the bump commit; its body lists the specs
   it ships.
-- **Which number.** Pre-1.0: a release that ships a spec bumps the minor (`0.2.0 → 0.3.0`); a
-  release with only fixes bumps the patch (`0.2.0 → 0.2.1`).
+- **Which number** in `X.Y.Z`:
+  - **X**, a major set of changes, including any that break a contract: the meetings folder
+    layout and file formats, `config.toml`, the `fofoca-cli` commands, `fofoca-setup.sh` flags.
+  - **Y**, improvements that break no contract (new features, specs shipped).
+  - **Z**, fixes only.
 - **Building and publishing** is done by hand by the maintainer, after the release PR is merged,
   from `main` on the reference laptop. There is no CI workflow.
   ```bash
