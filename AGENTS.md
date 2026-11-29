@@ -40,8 +40,11 @@ Tests that need real models or real audio are `#[ignore]` and take their inputs 
   Status (`todo` → `doing` → `done`, or `concern`) changes by renaming the file; numbers are
   permanent. A resolved concern gets a WARNING pointing to its spec. Reviewers leave `#comment:`
   lines in specs to be acted on and removed.
-- One branch and one PR per spec: `moacyrricardo/spec-NNN-slug`. PRs may be **stacked** on each
-  other; don't wait for merges.
+- The catalog is the tracker: work is planned as specs and concerns, with no separate issue
+  tracker.
+- Two branches and PRs per spec: the spec-only PR on `moacyrricardo/spec-NNN-slug`, and the build
+  stacked on it on `moacyrricardo/spec-NNN-slug-build`. PRs may be **stacked** on each other;
+  don't wait for merges.
 - Commit sequence per spec: (1) the spec as `todo` (spec-only PR), (2) the `todo → doing` rename
   on its own, (3) the feature commit(s), (4) close-out: rename to `done`, `Status`/`Branch`
   header, **Implementation Notes** (how the build differed, what was measured, what is *not*
@@ -71,6 +74,36 @@ Tests that need real models or real audio are `#[ignore]` and take their inputs 
   the `.md` (with `/rich-html`) only for a redesign, and start that from a new mock.
 - The release card reads the GitHub releases API in the browser. Nothing in `docs/` needs editing
   when a release is published.
+
+## Versions and releases
+
+- **One version, three files.** `Cargo.toml` `[workspace.package]`, `app/package.json` and
+  `app/src-tauri/tauri.conf.json` always hold the same version. A bump changes all three plus
+  `Cargo.lock` and `app/package-lock.json`, in one commit, `Bump the version to X.Y.Z`.
+- **Only a release PR bumps.** Spec and fix PRs never change the version. A release is its own
+  branch and PR, `moacyrricardo/release-X.Y.Z`, holding the bump commit; its body lists the specs
+  it ships.
+- **Which number** in `X.Y.Z`:
+  - **X**, a major set of changes, including any that break a contract: the meetings folder
+    layout and file formats, `config.toml`, the `fofoca-cli` commands, `fofoca-setup.sh` flags.
+  - **Y**, improvements that break no contract (new features, specs shipped).
+  - **Z**, fixes only.
+- **Building and publishing** is done by hand by the maintainer, after the release PR is merged,
+  from `main` on the reference laptop. There is no CI workflow.
+  ```bash
+  cd app && npm ci && cargo tauri build           # AppImage + .deb in target/release/bundle/
+  cd ../target/release/bundle
+  cp ../../../scripts/fofoca-setup.sh .
+  sha256sum appimage/fo-foca_X.Y.Z_amd64.AppImage deb/fo-foca_X.Y.Z_amd64.deb fofoca-setup.sh \
+    | sed 's#[^ ]*/##' > SHA256SUMS
+  gh release create vX.Y.Z --target main --title "fo-foca X.Y.Z" --notes-file <notes.md> \
+    appimage/fo-foca_X.Y.Z_amd64.AppImage deb/fo-foca_X.Y.Z_amd64.deb fofoca-setup.sh SHA256SUMS
+  ```
+  The notes say what's new per spec and repeat the Install steps with the release's file names.
+- **Test builds from a PR** (before it merges) are pre-releases: tag `vX.Y.Z-prN` on the PR's head
+  commit, `gh release create … --prerelease`, version files unchanged, same four assets.
+- Publishing a release changes nothing in the repo: the README links the Releases page and the
+  `docs/` release card reads the API.
 
 ## Reference hardware
 
