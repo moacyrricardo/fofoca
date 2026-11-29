@@ -40,8 +40,11 @@ Tests that need real models or real audio are `#[ignore]` and take their inputs 
   Status (`todo` → `doing` → `done`, or `concern`) changes by renaming the file; numbers are
   permanent. A resolved concern gets a WARNING pointing to its spec. Reviewers leave `#comment:`
   lines in specs to be acted on and removed.
-- One branch and one PR per spec: `moacyrricardo/spec-NNN-slug`. PRs may be **stacked** on each
-  other; don't wait for merges.
+- Each spec has a Linear issue (team BOL, title `FOF: …`), recorded in the spec's `Issue:` header
+  and its CATALOG row.
+- Two branches and PRs per spec: the spec-only PR on `moacyrricardo/spec-NNN-slug`, and the build
+  stacked on it, on the branch Linear generates for the issue (`moacyrricardo/spec-NNN-slug-build`
+  if there is none). PRs may be **stacked** on each other; don't wait for merges.
 - Commit sequence per spec: (1) the spec as `todo` (spec-only PR), (2) the `todo → doing` rename
   on its own, (3) the feature commit(s), (4) close-out: rename to `done`, `Status`/`Branch`
   header, **Implementation Notes** (how the build differed, what was measured, what is *not*
