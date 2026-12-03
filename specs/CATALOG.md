@@ -24,4 +24,4 @@
 | 022 | done   | diarization-fixes           | moacyrricardo/spec-022-diarization-fixes-build | —     | ort optimizer corrupts CAM++ embeddings; segmentation timing drift; small-cluster cleanup, no forced merges, threshold 0.4 |
 | 023 | done   | export-meeting              | moacyrricardo/spec-023-export-meeting-build | —     | mock in 023-assets; folder (+ optional zip) with transcript md/srt, notes, tasks, audio |
 | 024 | done   | github-pages                | moacyrricardo/spec-024-github-pages-build | —     | mock in 024-assets; docs/ served by Pages; roadmap follows the catalog |
-| 025 | todo   | mic-speaker-separation      | —                                        | —     | mock in 025-assets; after recording: also separate the mic (in-room / room + remote); CLI first, then Speakers tab |
+| 025 | done   | mic-speaker-separation      | moacyrricardo/spec-025-mic-speaker-separation-build | —     | mock in 025-assets; after recording: also separate the mic (in-room / room + remote); CLI first, then Speakers tab |

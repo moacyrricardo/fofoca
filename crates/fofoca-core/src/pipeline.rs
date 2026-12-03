@@ -25,7 +25,8 @@ pub fn mark_done(store: &Store, id: &str, step: &str) -> Result<()> {
 }
 
 pub enum StepResult {
-    Done { speakers: usize, took_s: f64 },
+    /// Voices found per track: `mic` is `None` when the mic track isn't separated (spec 025).
+    Done { call: usize, mic: Option<usize>, took_s: f64 },
     /// Nothing to do or not possible right now — the message says why (shown as a notice).
     Skipped(String),
 }
@@ -89,7 +90,7 @@ pub fn finish_transcript(store: &Store, cfg: &Config, id: &str, hooks: &Hooks, a
         hooks.wait_for_gpu();
         (hooks.progress)(STEP_SPEAKERS, 0.);
         match separate_speakers(store, cfg, id) {
-            Ok(StepResult::Done { speakers: n, .. }) => speakers = format!("{n} voices"),
+            Ok(StepResult::Done { call, mic, .. }) => speakers = voice_counts(call, mic),
             Ok(StepResult::Skipped(reason)) => { ok = false; speakers = reason; }
             Err(e) => { ok = false; speakers = format!("failed ({e})"); }
         }
@@ -134,32 +135,61 @@ pub fn write_notes(store: &Store, cfg: &Config, id: &str) -> Result<()> {
     mark_done(store, id, STEP_NOTES)
 }
 
-/// Separate the voices on the call track (CPU) and put them on the transcript. Re-running starts
-/// again from the selected base transcript; names already given to `s1`, `s2`, … are kept.
+/// "2 voices on the call" / "2 voices on the call, 3 on the mic" — counts only, never names.
+pub fn voice_counts(call: usize, mic: Option<usize>) -> String {
+    let call = format!("{call} voice{} on the call", if call == 1 { "" } else { "s" });
+    match mic {
+        Some(n) => format!("{call}, {n} on the mic"),
+        None => call,
+    }
+}
+
+/// Save whether a meeting separates the voices on the mic track too (spec 025). Callers run
+/// [`separate_speakers`] next; turning it off drops the mic voices and their names on that run.
+pub fn set_separate_mic(store: &Store, id: &str, on: bool) -> Result<()> {
+    store.update_meta(id, |m| m.separate_mic = on)?;
+    Ok(())
+}
+
+/// Separate the voices on the call track (CPU), and on the mic track too when the meeting asks
+/// for it (spec 025), and put them on the transcript. Re-running starts again from the selected
+/// base transcript; names already given to `s1`, `m1`, … are kept by key.
 pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepResult> {
     let dc = &cfg.diarization;
+    let dir = store.dir(id);
+    let call_wav = dir.join("system.wav");
+    if !call_wav.exists() {
+        return Ok(StepResult::Skipped("Speaker separation skipped: the call audio is no longer stored.".into()));
+    }
+    let mic_wav = store.load(id)?.meta.separate_mic.then(|| dir.join("mic.wav"));
+    if mic_wav.as_ref().is_some_and(|w| !w.exists()) {
+        return Ok(StepResult::Skipped("Speaker separation skipped: the mic audio is no longer stored.".into()));
+    }
     if !dc.segmentation_model.exists() || !dc.embedding_model.exists() {
         return Ok(StepResult::Skipped(format!(
             "Speaker separation skipped: models not found in {}.",
             dc.segmentation_model.parent().map(|p| p.display().to_string()).unwrap_or_default()
         )));
     }
-    let wav = store.dir(id).join("system.wav");
-    if !wav.exists() {
-        return Ok(StepResult::Skipped("Speaker separation skipped: the call audio is no longer stored.".into()));
-    }
     let t0 = Instant::now();
-    let samples = audio::read_wav(&wav)?;
     // No speaker cap: the attendee-based one was unreliable and its floor of 4 hid bad clustering
     // (spec 022). Small clusters are folded instead.
     let opts = diarize::Options { threshold: dc.threshold, max_speakers: None, min_cluster_s: diarize::MIN_CLUSTER_S };
-    let turns = diarize::separate(&samples, &dc.segmentation_model, &dc.embedding_model, &opts)?;
-    let segments = speakers::assign(&store.base_transcript(id)?, &turns);
+    let turns_of = |wav: &std::path::Path| diarize::separate(&audio::read_wav(wav)?, &dc.segmentation_model, &dc.embedding_model, &opts);
+    let call_turns = turns_of(&call_wav)?;
+    // Each track on its own: they hold different people, so no voice is matched across them.
+    let mic_turns = mic_wav.as_deref().map(turns_of).transpose()?;
+    let segments = speakers::assign(&store.base_transcript(id)?, &call_turns, mic_turns.as_deref());
     let roster = speakers::roster(&segments, &store.speakers(id));
     store.replace_transcript(id, &segments)?;
     store.save_speakers(id, &roster)?;
     mark_done(store, id, STEP_SPEAKERS)?;
-    Ok(StepResult::Done { speakers: roster.len(), took_s: t0.elapsed().as_secs_f64() })
+    let count = |prefix: &str| roster.keys().filter(|k| k.starts_with(prefix)).count();
+    Ok(StepResult::Done {
+        call: count(speakers::CALL_PREFIX),
+        mic: mic_turns.is_some().then(|| count(speakers::MIC_PREFIX)),
+        took_s: t0.elapsed().as_secs_f64(),
+    })
 }
 
 #[cfg(test)]
@@ -168,40 +198,108 @@ mod tests {
     use crate::model::{Segment, StartInfo, Track};
     use crate::whisper::approx_words;
 
+    fn scratch(name: &str) -> (std::path::PathBuf, Store) {
+        let root = std::env::temp_dir().join(format!("fofoca-pipeline-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        (root, store)
+    }
+
+    #[test]
+    fn mic_separation_without_mic_audio_is_skipped_and_touches_nothing() {
+        let (root, store) = scratch("nomic");
+        let meta = store.create(&StartInfo { title: "room".into(), ..Default::default() }).unwrap();
+        std::fs::write(store.dir(&meta.id).join("system.wav"), b"").unwrap();
+        let seg = Segment { start: 0.0, end: 1.0, words: vec![], text: "oi".into(), track: Track::You, speaker: None };
+        store.append_segment(&meta.id, &seg).unwrap();
+        set_separate_mic(&store, &meta.id, true).unwrap();
+        let before = store.load(&meta.id).unwrap();
+        match separate_speakers(&store, &Config::default(), &meta.id).unwrap() {
+            StepResult::Skipped(msg) => assert!(msg.contains("mic audio"), "{msg}"),
+            StepResult::Done { .. } => panic!("ran without mic.wav"),
+        }
+        let after = store.load(&meta.id).unwrap();
+        assert!(after.meta.separate_mic);
+        assert_eq!(after.segments, before.segments);
+        assert!(after.speakers.is_empty());
+        assert!(!after.meta.steps_done.contains(&STEP_SPEAKERS.to_string()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn set_separate_mic_saves_the_flag_and_counts_read_per_track() {
+        let (root, store) = scratch("flag");
+        let meta = store.create(&StartInfo::default()).unwrap();
+        assert!(!meta.separate_mic);
+        set_separate_mic(&store, &meta.id, true).unwrap();
+        assert!(store.load(&meta.id).unwrap().meta.separate_mic);
+        set_separate_mic(&store, &meta.id, false).unwrap();
+        assert!(!store.load(&meta.id).unwrap().meta.separate_mic);
+        assert_eq!(voice_counts(1, None), "1 voice on the call");
+        assert_eq!(voice_counts(2, Some(3)), "2 voices on the call, 3 on the mic");
+        assert_eq!(voice_counts(0, Some(1)), "0 voices on the call, 1 on the mic");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Runs the real models. `FOFOCA_DIAR_WAV=<16 kHz mono wav> cargo test -- --ignored speakers_step`
     /// (pyannote-rs' public `6_speakers.wav` works); models from the default config paths.
     #[test]
     #[ignore]
     fn speakers_step_on_a_real_recording() {
+        real_recording(false);
+    }
+
+    /// Spec 025: the same WAV also as `mic.wav`, fake lines on both tracks, the mic separated too.
+    #[test]
+    #[ignore]
+    fn speakers_step_on_a_real_recording_with_the_mic_separated() {
+        real_recording(true);
+    }
+
+    fn real_recording(separate_mic: bool) {
         let wav = std::env::var("FOFOCA_DIAR_WAV").expect("set FOFOCA_DIAR_WAV");
-        let root = std::env::temp_dir().join(format!("fofoca-pipeline-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = Store::new(&root).unwrap();
+        let (root, store) = scratch(if separate_mic { "real-mic" } else { "real" });
         let meta = store.create(&StartInfo { title: "diar".into(), ..Default::default() }).unwrap();
         std::fs::copy(&wav, store.dir(&meta.id).join("system.wav")).unwrap();
+        let mut tracks = vec![Track::Call];
+        if separate_mic {
+            std::fs::copy(&wav, store.dir(&meta.id).join("mic.wav")).unwrap();
+            set_separate_mic(&store, &meta.id, true).unwrap();
+            tracks.push(Track::You);
+        }
         let secs = audio::read_wav(std::path::Path::new(&wav)).unwrap().len() as f64 / audio::SAMPLE_RATE as f64;
-        // a fake live transcript: one 5 s Call line after another
-        let mut t = 0.0;
-        while t < secs {
-            let end = (t + 5.0).min(secs);
-            let text = "palavra ".repeat(10);
-            let seg = Segment { start: t, end, words: approx_words(t, end, &text), text, track: Track::Call, speaker: None };
-            store.append_segment(&meta.id, &seg).unwrap();
-            t = end;
+        // a fake live transcript: one 5 s line after another, on each track
+        for track in tracks {
+            let mut t = 0.0;
+            while t < secs {
+                let end = (t + 5.0).min(secs);
+                let text = "palavra ".repeat(10);
+                let seg = Segment { start: t, end, words: approx_words(t, end, &text), text, track, speaker: None };
+                store.append_segment(&meta.id, &seg).unwrap();
+                t = end;
+            }
         }
         let before = store.load(&meta.id).unwrap().segments.len();
         let cfg = Config::default();
         match separate_speakers(&store, &cfg, &meta.id).unwrap() {
-            StepResult::Done { speakers, took_s } => {
+            StepResult::Done { call, mic, took_s } => {
                 let m = store.load(&meta.id).unwrap();
-                eprintln!("{speakers} voices in {took_s:.1}s; {before} lines -> {}", m.segments.len());
+                eprintln!("{} in {took_s:.1}s; {before} lines -> {}", voice_counts(call, mic), m.segments.len());
                 for s in &m.segments {
                     eprintln!("{:6.1}-{:6.1} {:?}", s.start, s.end, s.speaker);
                 }
-                assert!(speakers >= 2, "a multi-speaker file has more than one voice");
+                assert!(call >= 2, "a multi-speaker file has more than one voice");
                 assert!(m.segments.iter().all(|s| s.speaker.is_some()));
                 assert!(m.meta.steps_done.contains(&STEP_SPEAKERS.to_string()));
                 assert_eq!(store.live_transcript(&meta.id).unwrap().len(), before);
+                if separate_mic {
+                    // the same audio on both tracks finds the same number of voices on each
+                    assert_eq!(mic, Some(call));
+                    assert!(m.segments.iter().all(|s| s.speaker.as_deref() != Some(speakers::YOU)));
+                    assert!(m.segments.iter().filter(|s| s.track == Track::You).all(|s| s.speaker.as_deref().unwrap().starts_with('m')));
+                } else {
+                    assert_eq!(mic, None);
+                }
             }
             StepResult::Skipped(msg) => panic!("skipped: {msg}"),
         }

@@ -56,7 +56,8 @@ Pipeline: Mic + System (PipeWire, 2 tracks) → 30 s chunks (voice detection) �
 
 **After the call**
 - **Speakers**: the system track is split per speaker (*Pessoa 1*, *Pessoa 2*…) by a small CPU
-  model, then aligned with the transcript. Rename them; calendar names are suggested.
+  model, then aligned with the transcript. Rename them; calendar names are suggested. For a
+  meeting in a room, the mic track can be split too.
 - **Final summary & tasks** over the full, speaker-labelled transcript.
 
 **Small GPU? It swaps.** When both models fit in VRAM they stay loaded. When they don't, Whisper
@@ -115,6 +116,7 @@ Follows [`specs/CATALOG.md`](https://github.com/moacyrricardo/fofoca/blob/main/s
 - ✓ Live transcript — mic and call on separate tracks, voice detection, adaptive chunks (001, 010)
 - ✓ Summary so far, and a final summary and tasks checked against the transcript (001, 005)
 - ✓ Speaker separation after the call, with names suggested from the invite (003, 022)
+- ✓ Speaker separation on the mic too, for meetings in a room (025)
 - ✓ After the call, mic and call transcribed separately, re-run on demand (020)
 - ✓ Calendar via a private iCal link (004)
 - ✓ Meeting labels, set automatically from the calendar (007, 009)
