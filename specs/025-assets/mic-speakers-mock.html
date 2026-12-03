@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fo-foca — Speakers on the mic (mock, spec 025)</title>
+<title>fo-foca — Separate the mic too (mock, spec 025)</title>
 <style>
 /* ---- fo-foca app.css (verbatim tokens) ---- */
 :root {
@@ -94,7 +94,7 @@ input[type="text"]:focus { outline: none; border-color: var(--teal); }
 
 /* ---- the change (spec 025) ---- */
 .sure { display: inline-flex; gap: 6px; align-items: center; }
-.srcnote { font-size: 12.5px; }
+.grp { font-weight: 800; font-size: 13px; color: var(--ink-2); margin-top: 6px; }
 
 /* ---- presentation shell (outside the product) ---- */
 .shell { position: fixed; right: 16px; top: 16px; display: flex; gap: 8px; z-index: 50; font: 12px system-ui, sans-serif; }
@@ -110,31 +110,31 @@ input[type="text"]:focus { outline: none; border-color: var(--teal); }
 <div class="shell">
   <select id="scenario" title="Mock scenario">
     <option value="room">Scenario: in-room meeting (call track empty)</option>
-    <option value="call">Scenario: call meeting, a voice already named</option>
+    <option value="hybrid">Scenario: room + remote (Bruno named on the call)</option>
   </select>
   <button id="annbtn">ⓘ annotations</button>
 </div>
 
 <aside class="ann" id="ann">
-  <b>Spec 025, step 2: separate voices on the mic (mock)</b>
+  <b>Spec 025, step 2: separate the mic too (mock)</b>
   <h4>Fidelity basis</h4>
   <ul>
     <li>Based on <code>app/src/screens/MeetingView.svelte</code> (Speakers + Transcript tabs) and the <code>app/src/app.css</code> tokens, plus the spec 025 change. The window shell is reused from the spec 023 mock.</li>
-    <li>Speaker colours and names follow <code>speakerColor</code> / <code>speakerName</code> in <code>lib/format.ts</code>.</li>
+    <li>Colours and <i>Person N</i> follow <code>speakerColor</code> / <code>speakerName</code> in <code>lib/format.ts</code>, with spec 025's numbering: call voices first, then mic voices.</li>
   </ul>
   <h4>Changed or invented (spec 025)</h4>
   <ul>
-    <li><b>Separate voices on the mic</b>: a ghost button next to <i>Separate again</i>, shown while the source is the call track. Tooltip text as in the spec.</li>
-    <li>With source = mic: the main button reads <b>↻ Separate again (mic)</b>, plus <b>Separate the call instead</b>.</li>
-    <li><b>Confirmation</b> when changing the source and any voice has a name. It uses the same inline <i>"…? Action · Cancel"</i> pattern as <i>Delete audio now</i> (not a dialog). The wording is a guess.</li>
-    <li><b>Invented, not in the spec:</b> a hint in the empty state ("In a room with several people? …"), and a one-line note above the voices saying which track they came from ("Voices on the mic"). Both are proposals: keep or drop.</li>
-    <li>The toast reads "Found N voice(s) on the mic." The real toast says "on the call" today.</li>
-    <li>Transcript: with source = mic, mic lines show <i>Person N</i> in voice colours, and call lines (if any) show plain <i>Call</i> in coral.</li>
+    <li><b>Also separate voices on the mic</b>: a checkbox next to <i>Separate again</i>, in the style of the <i>Keep it regardless…</i> checkbox. Changing it runs separation at once.</li>
+    <li>When it's on, the voices are grouped under <b>🎧 On the call</b> and <b>🎙 On the mic</b>. An empty group says so in one line.</li>
+    <li>Turning it <b>off</b> when a mic voice has a name asks first, using the same inline pattern as <i>Delete audio now</i>. Call names are never touched.</li>
+    <li>Empty state hint: "In a room with several people? Separate the voices on the mic too."</li>
+    <li>Toast: "Found N voice(s) on the call and M on the mic."</li>
+    <li>Transcript: when it's on, mic lines show <i>Person N</i> in voice colours instead of <i>You</i>.</li>
   </ul>
   <h4>Try</h4>
   <ul>
-    <li>In-room: Speakers → <i>Separate voices on the mic</i> → name a voice → Transcript → back → <i>Separate the call instead</i> (asks first, because a voice has a name).</li>
-    <li>Call meeting: <i>Separate voices on the mic</i> asks first (Bruno is named). It finds 1 voice (you) and the call lines become plain "Call", which shows why it's the wrong choice for a call.</li>
+    <li>In-room: tick the checkbox → 3 voices on the mic, none on the call → name one → Transcript → untick (asks first).</li>
+    <li>Room + remote: Bruno is already named on the call. Tick → 2 room voices become <i>Person 2–3</i>, and Bruno keeps his name.</li>
   </ul>
   <h4>Stubbed / omitted</h4>
   <ul>
@@ -186,18 +186,23 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const mmss = (t) => `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 const minutes = (s) => (s < 60 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
 
-// lib/format.ts (real)
+// lib/format.ts, with spec 025's numbering: s keys first, then m keys, each by number
 const COLORS = ["#f6a27f", "#c8a2f0", "#8fd694", "#f2d26b", "#7fb8f6", "#f28fb1", "#9be0d4", "#d9b38c"];
+const keyOrder = (k) => (k[0] === "s" ? 0 : 1000) + parseInt(k.slice(1), 10);
+function displayIndex(key, speakers) {
+  const keys = Object.keys(speakers).sort((a, b) => keyOrder(a) - keyOrder(b));
+  const i = keys.indexOf(key);
+  return i < 0 ? 1 : i + 1;
+}
 function speakerName(seg, speakers) {
   if (seg.speaker === "you" || (!seg.speaker && seg.track === "you")) return "You";
-  if (seg.speaker) return (speakers[seg.speaker] && speakers[seg.speaker].name) || `Person ${seg.speaker.replace(/^s/, "")}`;
+  if (seg.speaker) return (speakers[seg.speaker] && speakers[seg.speaker].name) || `Person ${displayIndex(seg.speaker, speakers)}`;
   return "Call";
 }
-function speakerColor(seg) {
+function speakerColor(seg, speakers) {
   if (seg.speaker === "you" || (!seg.speaker && seg.track === "you")) return "var(--teal)";
   if (!seg.speaker) return "var(--coral)";
-  const n = parseInt(seg.speaker.replace(/^s/, ""), 10) || 1;
-  return COLORS[(n - 1) % COLORS.length];
+  return COLORS[(displayIndex(seg.speaker, speakers) - 1) % COLORS.length];
 }
 
 // Invented lines. `v` = the true voice on that track (what separation would find).
@@ -215,27 +220,27 @@ const SCENARIOS = {
       [57, 63, "you", 2, "Só lembrar que o ambiente de teste sai do ar na quinta."],
     ],
     // after the call: speakers ran on system.wav and found nobody
-    initial: { source: "call", separated: true, speakers: {} },
+    speakers: {},
   },
-  call: {
-    title: "1:1 com Bruno", started: "Dec 1, 3:30 PM", invited: "Bruno Reis", labels: ["trabalho"],
+  hybrid: {
+    title: "Planejamento com o time remoto", started: "Dec 1, 3:30 PM", invited: "Bruno Reis", labels: ["trabalho"],
     lines: [
-      [2, 7, "you", 1, "Oi Bruno, tudo bem? Como foi a semana?"],
-      [8, 15, "call", 1, "Tudo certo. Terminei a migração do relatório, falta só revisar os números."],
-      [16, 21, "you", 1, "Ótimo. Você consegue me mandar até amanhã?"],
-      [22, 28, "call", 1, "Consigo sim, mando de manhã."],
-      [29, 36, "you", 1, "Combinado. E sobre a apresentação de sexta, precisa de ajuda?"],
-      [37, 44, "call", 1, "Talvez com os gráficos, mas eu te aviso na quarta."],
+      [2, 8, "you", 1, "Oi Bruno, estamos aqui eu e a Carla na sala. Pode começar."],
+      [9, 16, "call", 1, "Beleza. Terminei a migração do relatório, falta só revisar os números."],
+      [17, 23, "you", 2, "Eu posso revisar hoje à tarde, me manda o link?"],
+      [24, 29, "call", 1, "Mando agora no chat."],
+      [30, 37, "you", 1, "E sobre a apresentação de sexta, quem fica com os gráficos?"],
+      [38, 44, "you", 2, "Eu fico, já tenho os dados da semana passada."],
+      [45, 51, "call", 1, "Ótimo, então eu fecho o texto até quinta."],
     ],
-    initial: { source: "call", separated: true, speakers: { s1: { name: "Bruno" } } },
+    speakers: { s1: { name: "Bruno" } },
   },
 };
 
 let S; // UI state
 function load(name) {
   const sc = SCENARIOS[name];
-  S = { sc, tab: "speakers", source: sc.initial.source, separated: sc.initial.separated,
-        speakers: JSON.parse(JSON.stringify(sc.initial.speakers)), separating: false, confirm: null };
+  S = { sc, tab: "speakers", separateMic: false, speakers: JSON.parse(JSON.stringify(sc.speakers)), separating: false, confirm: false };
   $("title").textContent = sc.title;
   $("metaline").textContent = `${sc.started} · ${minutes(sc.lines.at(-1)[1])} · ${sc.lines.length} lines`;
   $("invited").textContent = sc.invited ? `Invited: ${sc.invited}` : "";
@@ -243,25 +248,23 @@ function load(name) {
   render();
 }
 
-// speakers::assign with the stored source (spec 025)
+// speakers::assign (spec 025): call always separated, mic too when the flag is on
 function segments() {
-  return S.sc.lines.map(([start, end, track, v, text]) => {
-    let speaker = null;
-    if (S.separated && S.source === "call") speaker = track === "you" ? "you" : `s${v}`;
-    if (S.separated && S.source === "mic") speaker = track === "you" ? `s${v}` : null;
-    return { start, end, track, text, speaker };
-  });
+  return S.sc.lines.map(([start, end, track, v, text]) => ({
+    start, end, track, text,
+    speaker: track === "call" ? `s${v}` : S.separateMic ? `m${v}` : "you",
+  }));
 }
 function voices() {
   const segs = segments();
-  return Object.keys(S.speakers).sort().map((key) => {
+  return Object.keys(S.speakers).sort((a, b) => keyOrder(a) - keyOrder(b)).map((key) => {
     const lines = segs.filter((s) => s.speaker === key);
     const talk = lines.reduce((t, s) => t + (s.end - s.start), 0);
     const samples = [...lines].sort((a, b) => b.text.length - a.text.length).slice(0, 2);
     return { key, name: S.speakers[key].name || "", talk, samples, first: lines[0] };
   });
 }
-const named = () => Object.values(S.speakers).some((s) => s.name);
+const micNamed = () => Object.entries(S.speakers).some(([k, s]) => k[0] === "m" && s.name);
 
 function render() {
   const vs = voices();
@@ -271,44 +274,46 @@ function render() {
   $("pane").innerHTML = S.tab === "speakers" ? speakersPane(vs) : S.tab === "transcript" ? transcriptPane() : S.tab === "tasks" ? tasksPane() : summaryPane();
 }
 
+function voiceCard(v) {
+  return `<div class="voice card"><span class="swatch" style="background:${speakerColor({ speaker: v.key, track: "call" }, S.speakers)}"></span><div class="vtxt">
+    <input type="text" data-key="${v.key}" value="${esc(v.name)}" placeholder="Person ${displayIndex(v.key, S.speakers)}">
+    <div class="faint small">talks ${minutes(v.talk)}${v.first ? ` · first at ${mmss(v.first.start)}` : ""}</div>
+    ${v.samples.map((s) => `<div class="sample">“${esc(s.text)}”</div>`).join("")}</div></div>`;
+}
+
 function speakersPane(vs) {
-  const mic = S.source === "mic";
   let h = `<div class="voices">`;
   if (!vs.length) {
-    h += `<p class="faint">${S.separated ? (mic ? "No voices were found on the mic track." : "No other voices were found on the call track.") : "Voices on the call haven't been separated for this meeting yet."}`;
-    if (!mic) h += `<br>In a room with several people? Separate the voices on the mic instead.`;
+    h += `<p class="faint">No other voices were found on the call track.`;
+    if (!S.separateMic) h += `<br>In a room with several people? Separate the voices on the mic too.`;
     h += `</p>`;
   } else {
     h += `<p class="muted small">Name each voice once — the name is used everywhere in this meeting.${S.sc.invited ? " Suggestions come from the calendar invite." : ""}</p>`;
-    h += `<div class="faint srcnote">${mic ? "🎙 Voices on the mic — for a meeting in a room." : "🎧 Voices on the call."}</div>`;
-    for (const v of vs) {
-      h += `<div class="voice card"><span class="swatch" style="background:${speakerColor({ speaker: v.key, track: "call" })}"></span><div class="vtxt">
-        <input type="text" data-key="${v.key}" value="${esc(v.name)}" placeholder="Person ${v.key.replace(/^s/, "")}">
-        <div class="faint small">talks ${minutes(v.talk)}${v.first ? ` · first at ${mmss(v.first.start)}` : ""}</div>
-        ${v.samples.map((s) => `<div class="sample">“${esc(s.text)}”</div>`).join("")}</div></div>`;
+    if (S.separateMic) {
+      const call = vs.filter((v) => v.key[0] === "s"), mic = vs.filter((v) => v.key[0] === "m");
+      h += `<div class="grp">🎧 On the call</div>` + (call.length ? call.map(voiceCard).join("") : `<div class="faint small">No voices on the call track.</div>`);
+      h += `<div class="grp">🎙 On the mic</div>` + (mic.length ? mic.map(voiceCard).join("") : `<div class="faint small">No voices on the mic track.</div>`);
+    } else {
+      h += vs.map(voiceCard).join("");
     }
   }
   h += `<div class="again">`;
   if (S.confirm) {
-    const to = S.confirm === "mic" ? "Separate the voices on the mic" : "Separate the call instead";
-    h += `<span class="sure faint small">Speaker names will be cleared. ${to}? <button class="link danger" data-act="go">Separate</button> · <button class="link" data-act="cancel">Cancel</button></span>`;
+    h += `<span class="sure faint small">Names given to voices on the mic will be cleared. Stop separating the mic? <button class="link danger" data-act="go">Stop</button> · <button class="link" data-act="cancel">Cancel</button></span>`;
   } else if (S.separating) {
-    h += `<button class="btn ghost sm" disabled><span class="spin"></span>${S.separating === "mic" ? "Separating voices on the mic…" : "Separating voices…"}</button>`;
+    h += `<button class="btn ghost sm" disabled><span class="spin"></span>Separating voices…</button>`;
   } else {
-    const main = mic ? "↻ Separate again (mic)" : vs.length ? "↻ Separate again" : "Separate speakers";
-    h += `<button class="btn ghost sm" data-act="again">${main}</button>`;
+    h += `<button class="btn ghost sm" data-act="again">${vs.length ? "↻ Separate again" : "Separate speakers"}</button>`;
     if (vs.length) h += `<span class="faint small">keeps the names given above</span>`;
-    h += mic
-      ? `<button class="btn ghost sm" data-act="call" title="Separate the voices on the call track, as for a call with headphones">Separate the call instead</button>`
-      : `<button class="btn ghost sm" data-act="mic" title="For a meeting in a room: several people on the laptop's mic">Separate voices on the mic</button>`;
   }
+  h += `<label class="keep small" title="For a meeting in a room: several people on the laptop's mic"><input type="checkbox" data-act="mic" ${S.separateMic ? "checked" : ""} ${S.separating || S.confirm ? "disabled" : ""}> Also separate voices on the mic <span class="faint">· for a meeting in a room</span></label>`;
   return h + `</div></div>`;
 }
 
 function transcriptPane() {
   const segs = segments();
   return `<button class="btn ghost sm">Transcribe again from the audio</button><div class="card tx">` +
-    segs.map((s) => `<div class="line"><span class="ts">${mmss(s.start)}</span><span class="who" style="color:${speakerColor(s)}">${esc(speakerName(s, S.speakers))}</span><span>${esc(s.text)}</span></div>`).join("") + `</div>`;
+    segs.map((s) => `<div class="line"><span class="ts">${mmss(s.start)}</span><span class="who" style="color:${speakerColor(s, S.speakers)}">${esc(speakerName(s, S.speakers))}</span><span>${esc(s.text)}</span></div>`).join("") + `</div>`;
 }
 function summaryPane() {
   return `<div class="notes body"><h3>Summary</h3><ul><li>Stub: the Summary tab is unchanged by spec 025.<span class="tchip">00:03</span></li></ul></div>
@@ -321,32 +326,33 @@ function toast(t) {
   clearTimeout(toast.h); toast.h = setTimeout(() => ($("toast").hidden = true), 2600);
 }
 
-function separate(source) {
-  if (source !== S.source) S.speakers = {}; // changing the source clears the names (spec 025 §3)
-  S.source = source; S.confirm = null; S.separating = source; render();
+function separate(mic) {
+  S.separateMic = mic; S.confirm = false; S.separating = true; render();
   setTimeout(() => {
-    S.separating = false; S.separated = true;
-    const keys = [...new Set(segments().map((s) => s.speaker).filter((k) => k && k !== "you"))];
+    S.separating = false;
+    const keys = [...new Set(segments().map((s) => s.speaker).filter((k) => k !== "you"))];
     const next = {};
-    for (const k of keys) next[k] = S.speakers[k] || {}; // same source: names kept by key
+    for (const k of keys) next[k] = S.speakers[k] || {}; // names kept by key; dropped keys lose theirs
     S.speakers = next;
     render();
-    toast(`Found ${keys.length} voice(s) on the ${source === "mic" ? "mic" : "call"}.`);
+    const c = keys.filter((k) => k[0] === "s").length, m = keys.filter((k) => k[0] === "m").length;
+    toast(mic ? `Found ${c} voice(s) on the call and ${m} on the mic.` : `Found ${c} voice(s) on the call.`);
   }, 1200);
 }
 
 $("pane").addEventListener("click", (e) => {
   const act = e.target.closest("[data-act]")?.dataset.act;
-  if (!act) return;
-  if (act === "again") return separate(S.source);
-  if (act === "mic" || act === "call") {
-    if (named()) { S.confirm = act; return render(); }
-    return separate(act);
-  }
-  if (act === "go") return separate(S.confirm);
-  if (act === "cancel") { S.confirm = null; render(); }
+  if (!act || act === "mic") return;
+  if (act === "again") return separate(S.separateMic);
+  if (act === "go") return separate(false);
+  if (act === "cancel") { S.confirm = false; render(); }
 });
 $("pane").addEventListener("change", (e) => {
+  if (e.target.dataset.act === "mic") {
+    const on = e.target.checked;
+    if (!on && micNamed()) { S.confirm = true; return render(); }
+    return separate(on);
+  }
   const k = e.target.dataset.key;
   if (k) { S.speakers[k] = { name: e.target.value.trim() }; render(); }
 });
