@@ -68,6 +68,7 @@ flowchart LR
 - **Speakers:** the system-audio track is split per speaker (*Pessoa 1*, *Pessoa 2*, …) with a small
   CPU diarization model ([pyannote-rs](https://github.com/thewh1teagle/pyannote-rs)), then aligned
   with the transcript. Rename speakers afterwards — participant names from the calendar invite are suggested.
+  For a meeting in a room, the mic track can be split per speaker too.
 - **Final summary & tasks** over the full, speaker-labelled transcript.
 
 Models run as **separate local server processes**, so fo-foca can load, unload and swap them
@@ -110,6 +111,7 @@ Mirrors [`specs/CATALOG.md`](specs/CATALOG.md) — `done` is checked, `todo` is 
 - [x] Live transcript — mic and call on separate tracks, voice detection, adaptive chunks (001, 010)
 - [x] Summary so far, and a final summary and tasks checked against the transcript (001, 005)
 - [x] Speaker separation after the call, with names suggested from the invite (003, 022)
+- [x] Speaker separation on the mic too, for meetings in a room (025)
 - [x] After the call, mic and call transcribed separately, re-run on demand (020)
 - [x] Calendar via a private iCal link (004)
 - [x] Meeting labels, set automatically from the calendar (007, 009)
