@@ -1,5 +1,8 @@
 # 025 — Speaker separation on the mic track
 
+> **Design reference:** [`025-assets/mic-speakers-mock.html`](025-assets/mic-speakers-mock.html), the
+> Speakers tab with step 2 applied (source of truth for the UI).
+
 ## Context
 
 Speaker separation (003, fixed by 022) runs only on `system.wav`, the call track. Every line from
@@ -75,8 +78,7 @@ Related: 003 / 022 (separation), 012 (imports already separate their single trac
 
 ### Step 2: UI
 
-- **Mock first** (AGENTS.md): `specs/025-assets/` holds a facsimile of the Speakers tab with only
-  this change, before any `.svelte` edit.
+- **Mock:** `specs/025-assets/mic-speakers-mock.html` (AGENTS.md: mock before any `.svelte` edit).
 - Tauri: `separate_speakers(id, source: Option<String>)`. `Some("mic" | "call")` →
   `set_speakers_source` then separate. `None` → today's behaviour. Refused while the meeting is
   recording, as today.
