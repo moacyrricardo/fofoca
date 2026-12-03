@@ -1,3 +1,6 @@
+Status: doing
+Branch: moacyrricardo/spec-025-mic-speaker-separation-build
+
 # 025 — Speaker separation on the mic track too
 
 > **Design reference:** [`025-assets/mic-speakers-mock.html`](025-assets/mic-speakers-mock.html), the
