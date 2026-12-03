@@ -114,6 +114,14 @@ pub struct MeetingMeta {
     /// File name it was imported from (spec 012); `None` for meetings recorded in fo-foca.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Separate the voices on the mic track too (spec 025), not only on the call track. Off: every
+    /// mic line is **You**. Set after recording, read by every later run of the speakers step.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub separate_mic: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
