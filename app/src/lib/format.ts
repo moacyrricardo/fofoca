@@ -73,18 +73,37 @@ export function pausesBefore(pauses: number[], segs: { start: number }[], i: num
   return pauses.filter((p) => p > lo && p <= hi);
 }
 
+type Speakers = Record<string, { name?: string | null }>;
+
+/** Sort order of voice keys for display: call voices (`s1`…) first, then mic voices (`m1`…),
+ *  each by number (spec 025). */
+function displayOrder(key: string): number {
+  const n = parseInt(key.slice(1), 10);
+  const group = key[0] === "s" ? 0 : key[0] === "m" ? 1 : 2;
+  return group * 1e6 + (Number.isFinite(n) ? n : 1e6 - 1);
+}
+
+/** The N of "Person N": the voice's 1-based position in the meeting, call voices first, then mic
+ *  voices, each by key number. Mirrors fofoca-core `speakers::display_index`. */
+export function displayIndex(key: string, speakers: Speakers = {}): number {
+  const keys = Object.keys(speakers).filter((k) => k !== "you");
+  if (!keys.includes(key)) keys.push(key);
+  keys.sort((a, b) => displayOrder(a) - displayOrder(b));
+  return keys.indexOf(key) + 1;
+}
+
 /** Who said a line: the given name, "Person N" for an unnamed voice, else You / Call (spec 003). */
-export function speakerName(seg: { speaker?: string | null; track: string }, speakers: Record<string, { name?: string | null }> = {}): string {
+export function speakerName(seg: { speaker?: string | null; track: string }, speakers: Speakers = {}): string {
   if (seg.speaker === "you" || (!seg.speaker && seg.track === "you")) return "You";
-  if (seg.speaker) return speakers[seg.speaker]?.name || `Person ${seg.speaker.replace(/^s/, "")}`;
+  if (seg.speaker) return speakers[seg.speaker]?.name || `Person ${displayIndex(seg.speaker, speakers)}`;
   return "Call";
 }
 
 const SPEAKER_COLORS = ["#f6a27f", "#c8a2f0", "#8fd694", "#f2d26b", "#7fb8f6", "#f28fb1", "#9be0d4", "#d9b38c"];
-/** Stable colour per voice; the mic stays teal and unseparated call lines coral (as before). */
-export function speakerColor(seg: { speaker?: string | null; track: string }): string {
+/** Colour per voice, by the same index as "Person N"; the unseparated mic stays teal and
+ *  unseparated call lines coral (as before). */
+export function speakerColor(seg: { speaker?: string | null; track: string }, speakers: Speakers = {}): string {
   if (seg.speaker === "you" || (!seg.speaker && seg.track === "you")) return "var(--teal)";
   if (!seg.speaker) return "var(--coral)";
-  const n = parseInt(seg.speaker.replace(/^s/, ""), 10) || 1;
-  return SPEAKER_COLORS[(n - 1) % SPEAKER_COLORS.length];
+  return SPEAKER_COLORS[(displayIndex(seg.speaker, speakers) - 1) % SPEAKER_COLORS.length];
 }

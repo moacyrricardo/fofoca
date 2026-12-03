@@ -192,6 +192,8 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     }
     case "separate_speakers": {
       const m = meetings.find((x) => x.meta.id === args?.id)!;
+      if (typeof args?.separateMic === "boolean") m.meta = { ...m.meta, separate_mic: args.separateMic };
+      fakeSeparate(m);
       return new Promise((r) => setTimeout(() => r(structuredClone(m) as T), 900));
     }
     case "list_meetings": return meetings.map((m) => m.meta).filter((m) => !args?.label || m.labels?.includes(String(args.label))) as T;
@@ -298,6 +300,16 @@ function tone(segments: Segment[], pick: (s: Segment) => number | null): string 
     }
   }
   return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
+
+/** Spec 025: with the mic separated, the You lines alternate between two room voices (m1, m2);
+ *  off, they are You again. Names are kept by key; voices no longer present lose theirs. */
+function fakeSeparate(m: Meeting) {
+  let micIdx = 0;
+  m.segments = m.segments.map((s) => (s.track === "you" ? { ...s, speaker: m.meta.separate_mic ? `m${(micIdx++ % 2) + 1}` : "you" } : s));
+  const keys = [...new Set(m.segments.map((s) => s.speaker).filter((k): k is string => !!k && k !== "you"))];
+  m.speakers = Object.fromEntries(keys.map((k) => [k, m.speakers?.[k] ?? {}]));
+  m.meta = { ...m.meta, steps_done: [...new Set([...(m.meta.steps_done ?? []), "speakers"])] };
 }
 
 export function audioTracks(id: string): { mic: string | null; call: string | null } {

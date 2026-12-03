@@ -131,12 +131,17 @@ fn rename_speaker(state: State<AppState>, id: String, speaker: String, name: Str
 }
 
 /// (Re-)run speaker separation on a stored meeting. CPU-bound, so it runs on a blocking thread.
+/// `separate_mic: Some(b)` first saves whether the mic track is separated too (spec 025); `None`
+/// uses the stored choice.
 #[tauri::command]
-async fn separate_speakers(app: AppHandle, id: String) -> CmdResult<Meeting> {
+async fn separate_speakers(app: AppHandle, id: String, separate_mic: Option<bool>) -> CmdResult<Meeting> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         if state.session.lock().unwrap().as_ref().is_some_and(|s| s.meeting.id == id) {
             return Err("this meeting is still being recorded".to_string());
+        }
+        if let Some(on) = separate_mic {
+            fofoca_core::pipeline::set_separate_mic(&state.store, &id, on).map_err(err)?;
         }
         match fofoca_core::pipeline::separate_speakers(&state.store, &state.cfg(), &id).map_err(err)? {
             fofoca_core::pipeline::StepResult::Done { .. } => state.store.load(&id).map_err(err),
