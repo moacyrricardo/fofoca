@@ -39,20 +39,33 @@ test("micNamed asks before turning off only when a mic voice has a name", () => 
 });
 
 test("micToggle: hidden without mic audio, disabled like Separate again and while asking", () => {
-  assert.deepEqual(micToggle(meta, true, false, false), { shown: true, checked: false, disabled: false });
+  assert.deepEqual(micToggle(meta, true, false, false), { shown: true, checked: false, disabled: false, reason: "" });
   assert.equal(micToggle({ ...meta, separate_mic: true }, true, false, false).checked, true);
   assert.equal(micToggle({ ...meta, imported_from: "call.m4a" }, undefined, false, false).shown, false);
   assert.equal(micToggle(meta, false, false, false).shown, false);
   assert.equal(micToggle(meta, undefined, false, false).shown, true); // not known yet
   assert.equal(micToggle(meta, true, true, false).disabled, true);
   assert.equal(micToggle(meta, true, false, true).disabled, true);
-  assert.equal(micToggle({ ...meta, audio_deleted_at: "2026-11-20T10:00:00-03:00" }, undefined, false, false).disabled, true);
+});
+
+test("micToggle after the audio is deleted: can't turn on (and says why), can still turn off", () => {
+  const gone = { ...meta, audio_deleted_at: "2026-11-20T10:00:00-03:00" };
+  for (const hasMic of [undefined, false]) {
+    const off = micToggle(gone, hasMic, false, false);
+    assert.equal(off.shown, true);
+    assert.equal(off.disabled, true);
+    assert.match(off.reason, /deleted.*Settings → Storage/);
+  }
+  const on = micToggle({ ...gone, separate_mic: true }, false, false, false);
+  assert.deepEqual([on.shown, on.checked, on.disabled, on.reason], [true, true, false, ""]);
+  assert.equal(micToggle({ ...gone, imported_from: "call.m4a" }, undefined, false, false).shown, false);
 });
 
 test("empty state suggests the mic only when it's off and can be turned on", () => {
   assert.deepEqual(emptyVoicesText(meta, true), ["No other voices were found on the call track.", "In a room with several people? Separate the voices on the mic too."]);
   assert.equal(emptyVoicesText({ ...meta, separate_mic: true }, true).length, 1);
   assert.equal(emptyVoicesText(meta, false).length, 1);
+  assert.equal(emptyVoicesText({ ...meta, audio_deleted_at: "2026-11-20T10:00:00-03:00" }, true).length, 1);
   assert.equal(emptyVoicesText({ steps_done: [] }, false)[0], "Voices on the call haven't been separated for this meeting yet.");
 });
 

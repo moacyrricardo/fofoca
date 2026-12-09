@@ -367,7 +367,8 @@
             {#if voices.length && !separating}<span class="faint small">keeps the names given above</span>{/if}
           {/if}
           {#if mic?.shown}
-            <label class="keep small" title="For a meeting in a room: several people on the laptop's mic"><input type="checkbox" checked={mic.checked} disabled={mic.disabled} onchange={toggleMic} /> Also separate voices on the mic <span class="faint">· for a meeting in a room</span></label>
+            <label class="keep small" title={mic.reason || "For a meeting in a room: several people on the laptop's mic"}><input type="checkbox" checked={mic.checked} disabled={mic.disabled} onchange={toggleMic} /> Also separate voices on the mic <span class="faint">· for a meeting in a room</span></label>
+            {#if mic.reason}<span class="faint small">{mic.reason}</span>{/if}
           {/if}
         </div>
       </div>

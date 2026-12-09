@@ -42,20 +42,29 @@ export function micNamed(speakers: Record<string, SpeakerInfo> = {}): boolean {
   return Object.entries(speakers).some(([k, s]) => isMicVoice(k) && !!s.name?.trim());
 }
 
-/** The "Also separate voices on the mic" checkbox: hidden when the meeting has no mic audio
- *  (imports, or `mic` known to be missing), disabled like "Separate again" and while asking. */
+/** Why the mic can't be separated once the audio is deleted (spec 011 retention). */
+export const MIC_AUDIO_GONE = "The audio of this meeting was deleted, so the mic can't be separated. To keep audio longer, change Settings → Storage.";
+
+/** The "Also separate voices on the mic" checkbox: hidden when the meeting has no mic track
+ *  (imports, or `mic` known to be missing), disabled like "Separate again" and while asking.
+ *  Once the audio is deleted it can't be turned on (`reason` says why), but it can still be
+ *  turned off: that needs no audio. */
 export function micToggle(meta: Pick<MeetingMeta, "imported_from" | "audio_deleted_at" | "separate_mic">, hasMicAudio: boolean | undefined, busy: boolean, asking: boolean) {
+  const checked = meta.separate_mic === true;
+  const gone = !!meta.audio_deleted_at;
   return {
-    shown: !meta.imported_from && hasMicAudio !== false,
-    checked: meta.separate_mic === true,
-    disabled: busy || asking || !!meta.audio_deleted_at,
+    shown: !meta.imported_from && (hasMicAudio !== false || gone || checked),
+    checked,
+    disabled: busy || asking || (gone && !checked),
+    reason: gone && !checked ? MIC_AUDIO_GONE : "",
   };
 }
 
-/** Lines shown when there are no voices at all. */
-export function emptyVoicesText(meta: Pick<MeetingMeta, "steps_done" | "separate_mic">, micShown: boolean): string[] {
+/** Lines shown when there are no voices at all. The "in a room?" hint only while the mic can
+ *  still be separated. */
+export function emptyVoicesText(meta: Pick<MeetingMeta, "steps_done" | "separate_mic" | "audio_deleted_at">, micShown: boolean): string[] {
   const out = [meta.steps_done?.includes("speakers") ? "No other voices were found on the call track." : "Voices on the call haven't been separated for this meeting yet."];
-  if (!meta.separate_mic && micShown) out.push("In a room with several people? Separate the voices on the mic too.");
+  if (!meta.separate_mic && micShown && !meta.audio_deleted_at) out.push("In a room with several people? Separate the voices on the mic too.");
   return out;
 }
 
