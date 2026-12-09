@@ -41,11 +41,16 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 3. **Keys per track:** call voices keep the existing keys `s1`, `s2`, … (no migration). Mic voices
    are `m1`, `m2`, …. Names are kept by key on re-runs, as today. Turning the option on or off
    never touches call voices' names.
-4. **One numbering for display:** unnamed voices show *Person N* (*Pessoa N*), numbered across both
-   tracks: call voices first, then mic voices, each by key number. A meeting with 2 call voices and
-   3 mic voices shows *Person 1–5*. Colours follow the same index.
+4. **One numbering for display:** unnamed voices show *Person N* (*Pessoa N*). A call voice keeps
+   its own number, as before this spec (`s3` is *Person 3*), so existing meetings and the notes and
+   exports already written from them read the same. Mic voices come after the highest call voice:
+   with `s1`, `s2` and `m1`–`m3` the meeting shows *Person 1–5*. Colours follow the same number.
 5. **The choice is stored,** so every later run of the speakers step uses it (re-run button,
-   `Job::Retranscribe`, `transcript use`).
+   `Job::Retranscribe`, `transcript use`). It can only be **turned on** while the meeting has its
+   mic audio (not an import, `mic.wav` still stored); otherwise it's refused and nothing is saved.
+   **Turning it off needs no audio:** the mic voices and their names are dropped at once and the
+   mic lines are **You** again. If the mic audio disappears while the option is on, the next run
+   still separates the call, turns the option off and says why.
 6. **Built in two steps, each its own commit:**
    - **Step 1, CLI:** `fofoca-cli diarize <id> --mic` (and `--no-mic` to turn it off). This is
      what gets measured first.
@@ -74,8 +79,8 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 - `roster` is unchanged: it skips `you` and keeps every other key, `s` and `m` alike. Names come
   from the previous `speakers.json` by key.
 - `display_name(seg, speakers, language)`: an unnamed `s` or `m` key shows *Person N* /
-  *Pessoa N*. `N` comes from `display_index(key, speakers)` (new, pure): the 1-based position of
-  the key in the roster, ordered `s` keys first, then `m` keys, each by number.
+  *Pessoa N*. `N` comes from `display_index(key, speakers)` (new, pure): an `s` key's own
+  number; an `m` key's number plus the highest `s` number in the roster.
 - `app/src/lib/format.ts`: `speakerName` and `speakerColor` use the same ordering (a
   `displayIndex` helper with a test), so the transcript, Speakers tab and notes agree.
 
@@ -87,11 +92,12 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
     stored")`. It's run through `diarize::separate` with the same options.
   - `speakers::assign(&base, &call_turns, mic_turns.as_deref())`, then the roster and files as
     today.
-- `set_separate_mic(store, id, on: bool) -> Result<()>` (new): saves the flag. Callers run it,
-  then `separate_speakers`. When it's turned off, the `m` keys disappear from the roster on the
-  next run, and so do their names.
+- `set_separate_mic(store, id, on: bool) -> Result<()>` (new): turning on fails without the mic
+  audio (import, or no `mic.wav`) and saves nothing; turning off drops the `m` keys and their names
+  right away (mic lines back to `you`) and needs no audio. Callers run it, then
+  `separate_speakers`.
 - `StepResult::Done` reports the voices per track: `Done { call: usize, mic: Option<usize>,
-  took_s }`. Update the callers that print or show the count (session notice, job event, CLI,
+  took_s, note: Option<String> }`; `note` says why the mic wasn't separated when it was asked for. Update the callers that print or show the count (session notice, job event, CLI,
   Tauri toast).
 - Everything that already calls `separate_speakers` (session end, `Job::Retranscribe`, imports,
   `transcript use`) reads the stored flag, with no change at the call site. Imports have no
@@ -133,8 +139,10 @@ Rust:
 
 - `assign` with `mic = Some(turns)`: You lines split into `m` keys, Call lines into `s` keys, no
   `you` key. With `mic = None`: today's tests pass unchanged.
-- `display_index`: `s1, s2, m1` → 1, 2, 3; a room-only meeting (`m1, m2`) → 1, 2; numbering
-  follows key number, not insertion order.
+- `display_index`: `s1, s2, m1` → 1, 2, 3; a room-only meeting (`m1, m2`) → 1, 2; `s2, s3` keep
+  2, 3; `s1, s3, m1, m2` → 1, 3, 4, 5; numbering follows key number, not insertion order.
+- The flag: refused without the mic audio and not saved; turned off without any audio, with the
+  `m` names dropped and the `s` names kept.
 - Turning the flag off then re-running drops the `m` keys and their names, and keeps `s` names.
   Turning it on keeps `s` names.
 - `meta.json` round trip with the flag on and off; an old file without the field reads as off.
@@ -174,8 +182,14 @@ Speakers tab's grouping and checkbox state.
 - **No choice at start:** the option is turned on after recording. Live lines during an in-room
   meeting still say **You**.
 - **The user isn't recognised:** they appear as one of the mic voices until renamed.
-- **Display numbers can shift:** *Person N* is a position, so a re-run that finds a different
-  number of call voices renumbers the mic voices. Names are kept by key and don't shift.
+- **Mic numbers can shift:** a re-run that finds a higher call voice renumbers the mic voices
+  (they come after it). Call voices never shift, and names are kept by key.
+- **Default retention deletes the audio first (open, owner decision).** `AudioConfig` defaults to
+  `AfterProcessing`: once the after-call chain succeeds, `mic.wav` and `system.wav` are deleted,
+  before the user opens the meeting. Under default settings the option can't be turned on for a
+  recorded meeting; the Speakers tab says so and points to Settings → Storage. The same default
+  already blocks replay (014) and re-runs (020, 022). Fixing it (keep audio a few days by default,
+  ask at the end of recording, or keep it until the meeting was opened) is a separate spec.
 - **The notes prompt** loses the "You" labels when the option is on. Notes see names, or
   *Person N*, as for call voices.
 
@@ -230,6 +244,30 @@ checkbox separates the mic, the 🎧 / 🎙 groups and *Person 1–4* appear, an
 counts. Unticking with a named mic voice asks inline: *Cancel* keeps it on, *Stop* turns it off.
 The transcript shows You again.
 
+### Review fixes (2026-12-09)
+
+The Dec 4 review of #47/#48 (S1, S2, numbering) was checked against the code; all three held.
+
+- **S2, the flag lifecycle.** `set_separate_mic(true)` refused nothing and the flag was saved
+  before the run. With the flag on and no `mic.wav` the whole step was skipped, call track
+  included, so `processed` stayed false and retention never ran; `--no-mic` couldn't undo it
+  without audio. Now: turning on is refused without the mic audio (nothing saved); turning off
+  drops the mic voices at once, no audio needed (the Tauri command returns the meeting even when
+  the re-run that follows is skipped); a run that finds the mic audio gone separates the call,
+  turns the option off and reports it in `Done.note` (CLI prints it, the chain report appends it).
+  The models check now comes before that, so the option is only turned off on a run that really
+  separates. This replaces the "skip order" note above.
+- **Numbering.** *Person N* as a position renumbered existing meetings (`s2, s3` showed *Person
+  1, 2*). Notes are written with these display names (`notes.rs`), so earlier notes, tasks and
+  exports no longer matched the transcript. Call voices now keep their own number; mic voices
+  follow the highest call voice (Decision 4). Rust and TS changed together.
+- **S1.** When the audio is deleted the checkbox stays visible but disabled, with the reason and a
+  pointer to Settings → Storage; it can still be unticked. The "in a room?" hint is hidden once
+  the audio is gone. The retention default itself is a Known Gap.
+- **Measured:** `cargo test -p fofoca-core` 95 passed (5 ignored); the 3 ignored real-model speaker
+  tests pass on pyannote-rs's public `6_speakers.wav`, including the new
+  `speakers_step_when_the_mic_audio_is_gone`; `npm test` 32 passed; clippy clean; build OK.
+
 ### Not verified yet
 
 - **Acceptance 1's speech-correct %**: it needs `diarize-mix` built from single-speaker WAVs
@@ -239,7 +277,8 @@ The transcript shows You again.
   The 0.4 threshold on distant, reverberant room voices is still unmeasured (Known Gaps).
 - **The UI in the real desktop app** (`cargo tauri dev`): only the browser preview was driven.
   The Tauri command's new `separate_mic` argument compiles and passes clippy but wasn't called
-  from the native window.
+  from the native window. The review fixes' UI states (reason text, unticking after deletion)
+  were checked by tests only, not driven in the preview.
 
 ### Change division
 
