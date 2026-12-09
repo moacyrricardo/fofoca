@@ -126,28 +126,27 @@ pub fn roster(segments: &[Segment], previous: &BTreeMap<String, SpeakerInfo>) ->
         .collect()
 }
 
-/// Sort order of keys for display: call voices first, then mic voices, each by number.
-fn display_order(key: &str) -> (u8, u32) {
-    let number = |rest: &str| rest.parse().unwrap_or(u32::MAX);
-    if let Some(n) = key.strip_prefix(CALL_PREFIX) {
-        (0, number(n))
-    } else if let Some(n) = key.strip_prefix(MIC_PREFIX) {
-        (1, number(n))
-    } else {
-        (2, u32::MAX)
-    }
+/// Whether a speaker key is a voice on the mic track (`m1`, `m2`, …; spec 025).
+pub fn is_mic_key(key: &str) -> bool {
+    key.strip_prefix(MIC_PREFIX).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The `N` of "Person N" (spec 025): the 1-based position of `key` among the meeting's voices,
-/// call voices first, then mic voices, each by key number. A key not in `speakers` counts as if
-/// it were.
+fn key_number(key: &str, prefix: &str) -> Option<usize> {
+    key.strip_prefix(prefix)?.parse().ok()
+}
+
+/// The `N` of "Person N" (spec 025). A call voice keeps its own number (`s3` is Person 3, as
+/// before 025), so existing meetings, their notes and their exports read the same. Mic voices
+/// come after the highest call voice in the meeting: with `s1`, `s3` and `m1`, `m2`, the mic
+/// voices are Persons 4 and 5. A key not in `speakers` counts as if it were.
 pub fn display_index(key: &str, speakers: &BTreeMap<String, SpeakerInfo>) -> usize {
-    let mut keys: Vec<&str> = speakers.keys().map(String::as_str).filter(|k| *k != YOU).collect();
-    if !keys.contains(&key) {
-        keys.push(key);
+    if let Some(n) = key_number(key, CALL_PREFIX) {
+        return n.max(1);
     }
-    keys.sort_by_key(|k| display_order(k));
-    keys.iter().position(|k| *k == key).map_or(1, |i| i + 1)
+    match key_number(key, MIC_PREFIX) {
+        Some(n) => speakers.keys().filter_map(|k| key_number(k, CALL_PREFIX)).max().unwrap_or(0) + n.max(1),
+        None => 1,
+    }
 }
 
 /// Display name for a segment's speaker: the given name, else "Person N" / "Pessoa N" (numbered
@@ -223,8 +222,8 @@ mod tests {
         let r = roster(&segs, &prev);
         assert_eq!(r.keys().collect::<Vec<_>>(), vec!["s2"]);
         assert_eq!(display_name(&segs[0], &r, "pt"), "Fernanda");
-        // "Person N" is the voice's position (spec 025): s2 is the only voice, so it's the first
-        assert_eq!(display_name(&segs[0], &BTreeMap::new(), "pt"), "Pessoa 1");
+        // a call voice keeps its own number, even when it's the only one left (spec 025)
+        assert_eq!(display_name(&segs[0], &BTreeMap::new(), "pt"), "Pessoa 2");
         assert_eq!(display_name(&segs[1], &r, "en"), "You");
     }
 
@@ -256,14 +255,22 @@ mod tests {
     }
 
     #[test]
-    fn display_index_puts_call_voices_first_then_mic_voices_by_number() {
+    fn display_index_keeps_call_numbers_and_puts_mic_voices_after_the_highest() {
         let both = unnamed(&["m1", "s1", "s2"]);
         assert_eq!(["s1", "s2", "m1"].map(|k| display_index(k, &both)), [1, 2, 3]);
         let room = unnamed(&["m1", "m2"]);
         assert_eq!(["m1", "m2"].map(|k| display_index(k, &room)), [1, 2]);
+        // a call voice keeps its number when others were folded away (as before spec 025),
+        // so notes and exports written earlier still match the transcript
+        let gaps = unnamed(&["s2", "s3"]);
+        assert_eq!(["s2", "s3"].map(|k| display_index(k, &gaps)), [2, 3]);
         // by key number, not by the map's string order (s10 sorts before s2 as text)
         let many = unnamed(&["s10", "s2", "m3", "m11"]);
-        assert_eq!(["s2", "s10", "m3", "m11"].map(|k| display_index(k, &many)), [1, 2, 3, 4]);
+        assert_eq!(["s2", "s10", "m3", "m11"].map(|k| display_index(k, &many)), [2, 10, 13, 21]);
+        // no two voices share a number
+        let mixed = unnamed(&["s1", "s3", "m1", "m2"]);
+        assert_eq!(["s1", "s3", "m1", "m2"].map(|k| display_index(k, &mixed)), [1, 3, 4, 5]);
+        assert!(is_mic_key("m2") && !is_mic_key("s2") && !is_mic_key("you") && !is_mic_key("m"));
         let mut named = both.clone();
         named.insert("s1".into(), SpeakerInfo { name: Some("Ana".into()) });
         let m1 = Segment { speaker: Some("m1".into()), ..seg(0.0, 1.0, "oi", Track::You) };

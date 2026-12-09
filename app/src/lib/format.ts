@@ -77,19 +77,22 @@ type Speakers = Record<string, { name?: string | null }>;
 
 /** Sort order of voice keys for display: call voices (`s1`…) first, then mic voices (`m1`…),
  *  each by number (spec 025). */
-function displayOrder(key: string): number {
-  const n = parseInt(key.slice(1), 10);
-  const group = key[0] === "s" ? 0 : key[0] === "m" ? 1 : 2;
-  return group * 1e6 + (Number.isFinite(n) ? n : 1e6 - 1);
+/** The number in a voice key: `s3` → 3 for prefix "s"; null for another prefix. */
+function keyNumber(key: string, prefix: "s" | "m"): number | null {
+  if (!key.startsWith(prefix) || !/^\d+$/.test(key.slice(1))) return null;
+  return parseInt(key.slice(1), 10);
 }
 
-/** The N of "Person N": the voice's 1-based position in the meeting, call voices first, then mic
- *  voices, each by key number. Mirrors fofoca-core `speakers::display_index`. */
+/** The N of "Person N" (spec 025). A call voice keeps its own number (`s3` is Person 3, as before
+ *  025), so existing meetings, notes and exports read the same; mic voices come after the highest
+ *  call voice in the meeting. Mirrors fofoca-core `speakers::display_index`. */
 export function displayIndex(key: string, speakers: Speakers = {}): number {
-  const keys = Object.keys(speakers).filter((k) => k !== "you");
-  if (!keys.includes(key)) keys.push(key);
-  keys.sort((a, b) => displayOrder(a) - displayOrder(b));
-  return keys.indexOf(key) + 1;
+  const call = keyNumber(key, "s");
+  if (call !== null) return Math.max(call, 1);
+  const mic = keyNumber(key, "m");
+  if (mic === null) return 1;
+  const highestCall = Math.max(0, ...Object.keys(speakers).map((k) => keyNumber(k, "s") ?? 0));
+  return highestCall + Math.max(mic, 1);
 }
 
 /** Who said a line: the given name, "Person N" for an unnamed voice, else You / Call (spec 003). */
