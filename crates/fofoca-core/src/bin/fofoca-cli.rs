@@ -206,7 +206,12 @@ fn diarize_meeting(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         pipeline::set_separate_mic(store, id, on)?;
     }
     match pipeline::separate_speakers(store, cfg, id)? {
-        pipeline::StepResult::Done { call, mic, took_s } => println!("{}, {took_s:.1}s", pipeline::voice_counts(call, mic)),
+        pipeline::StepResult::Done { call, mic, took_s, note } => {
+            println!("{}, {took_s:.1}s", pipeline::voice_counts(call, mic));
+            if let Some(note) = note {
+                eprintln!("Note: {note}.");
+            }
+        }
         pipeline::StepResult::Skipped(msg) => eprintln!("{msg}"),
     }
     Ok(())

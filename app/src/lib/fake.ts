@@ -192,7 +192,16 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     }
     case "separate_speakers": {
       const m = meetings.find((x) => x.meta.id === args?.id)!;
+      // Mirrors pipeline::set_separate_mic (spec 025): on needs the mic audio; off needs none.
+      if (args?.separateMic === true && (m.meta.imported_from || m.meta.audio_deleted_at)) {
+        throw new Error(`Can't separate the voices on the mic: ${m.meta.imported_from ? "an imported recording has no mic track" : "the mic audio is no longer stored"}.`);
+      }
       if (typeof args?.separateMic === "boolean") m.meta = { ...m.meta, separate_mic: args.separateMic };
+      if (m.meta.audio_deleted_at) {
+        if (args?.separateMic !== false) throw new Error("Speaker separation skipped: the call audio is no longer stored.");
+        dropMicVoices(m);
+        return structuredClone(m) as T;
+      }
       fakeSeparate(m);
       return new Promise((r) => setTimeout(() => r(structuredClone(m) as T), 900));
     }
@@ -310,6 +319,12 @@ function fakeSeparate(m: Meeting) {
   const keys = [...new Set(m.segments.map((s) => s.speaker).filter((k): k is string => !!k && k !== "you"))];
   m.speakers = Object.fromEntries(keys.map((k) => [k, m.speakers?.[k] ?? {}]));
   m.meta = { ...m.meta, steps_done: [...new Set([...(m.meta.steps_done ?? []), "speakers"])] };
+}
+
+/** Mic lines back to You, mic voices and their names dropped (pipeline::drop_mic_voices). */
+function dropMicVoices(m: Meeting) {
+  m.segments = m.segments.map((s) => (s.speaker?.startsWith("m") ? { ...s, speaker: "you" } : s));
+  m.speakers = Object.fromEntries(Object.entries(m.speakers ?? {}).filter(([k]) => !k.startsWith("m")));
 }
 
 export function audioTracks(id: string): { mic: string | null; call: string | null } {

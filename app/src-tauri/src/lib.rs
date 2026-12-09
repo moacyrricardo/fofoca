@@ -145,6 +145,8 @@ async fn separate_speakers(app: AppHandle, id: String, separate_mic: Option<bool
         }
         match fofoca_core::pipeline::separate_speakers(&state.store, &state.cfg(), &id).map_err(err)? {
             fofoca_core::pipeline::StepResult::Done { .. } => state.store.load(&id).map_err(err),
+            // Turning the mic off already took effect (no audio needed, spec 025).
+            fofoca_core::pipeline::StepResult::Skipped(_) if separate_mic == Some(false) => state.store.load(&id).map_err(err),
             fofoca_core::pipeline::StepResult::Skipped(msg) => Err(msg),
         }
     })
