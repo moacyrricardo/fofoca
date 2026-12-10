@@ -12,6 +12,9 @@ a choice, not the default by accident.
 
 ## Decision
 
+> **Update (2026-12-10):** new installs default to `days` with N = 7, so the audio is still there to
+> replay or re-run. `after_processing` stays available.
+
 - Setting **Keep meeting audio**: `always` | `after_processing` (**default**) | `days` (N, default
   30).
   - `after_processing`: audio is deleted once the post-call pipeline (transcription drain, 003

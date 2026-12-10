@@ -181,11 +181,15 @@ impl Config {
 pub enum KeepAudio {
     Always,
     /// Delete once speaker separation and the notes step have both succeeded.
-    #[default]
     AfterProcessing,
-    /// Delete `keep_days` after the meeting started.
+    /// Delete `keep_days` after the meeting started. The default: a week to replay or re-run
+    /// a meeting before its audio goes.
+    #[default]
     Days,
 }
+
+/// Days a new install keeps meeting audio (spec 011).
+pub const DEFAULT_KEEP_DAYS: u32 = 7;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioConfig {
@@ -195,7 +199,7 @@ pub struct AudioConfig {
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        AudioConfig { keep: KeepAudio::AfterProcessing, keep_days: 30 }
+        AudioConfig { keep: KeepAudio::Days, keep_days: DEFAULT_KEEP_DAYS }
     }
 }
 
@@ -581,6 +585,21 @@ mod tests {
         doc["diarization"]["embedding_model"] = toml_edit::value("e");
         doc["diarization"]["threshold"] = toml_edit::value(0.55);
         assert_eq!(toml::from_str::<Config>(&doc.to_string()).unwrap().diarization.threshold, 0.55);
+    }
+
+    #[test]
+    fn new_installs_keep_audio_a_week_and_a_saved_choice_is_kept() {
+        assert_eq!(Config::default().audio, AudioConfig { keep: KeepAudio::Days, keep_days: 7 });
+        let mut doc: toml_edit::DocumentMut = toml::to_string_pretty(&Config::default()).unwrap().parse().unwrap();
+        // a file without an [audio] table gets the new default
+        doc.remove("audio");
+        assert_eq!(toml::from_str::<Config>(&doc.to_string()).unwrap().audio.keep, KeepAudio::Days);
+        // a file that has one (every install since 011 wrote it) keeps what it says
+        doc["audio"] = toml_edit::table();
+        doc["audio"]["keep"] = toml_edit::value("after_processing");
+        doc["audio"]["keep_days"] = toml_edit::value(30);
+        let audio = toml::from_str::<Config>(&doc.to_string()).unwrap().audio;
+        assert_eq!(audio, AudioConfig { keep: KeepAudio::AfterProcessing, keep_days: 30 });
     }
 
     #[test]
