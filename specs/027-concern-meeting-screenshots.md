@@ -169,8 +169,9 @@ Copying happens only on **export** (§5), when the user asks for it.
 - **Inline in the transcript** (mock `#transcript`): a small row of thumbnails between the lines at
   its time, styled like the existing "— paused at 12:00 —" marker. That's where "as you can see on
   this slide" is read. Clicking opens the same viewer.
-- **Replay (014):** no change beyond the inline row scrolling with Follow. Popping the picture up as
-  playback passes it is possible later, but it's intrusive. Out of scope.
+- **Replay (014):** the inline row scrolls with Follow. Showing the picture as playback reaches its
+  time (in the transcript or another view) is being shaped by the user, together with a review step
+  for choosing which screenshots stay. See §6 and open questions 8–9.
 - The tab is hidden when the feature is off and the meeting has no `screenshots.json`. When it's on
   and nothing matched, the tab doesn't show either. An empty tab is noise.
 
@@ -186,8 +187,9 @@ A **Screenshots** card under the audio card (mock `#settings`):
 
 ### Out of scope
 
-- **Notes / summary (005)** using the screenshots: the summary model is text-only, so this would
-  need a vision model and GPU budget (MX230, spec 015). Not trivial, so it's left out.
+- **Notes / summary (005)** using the screenshots: today the notes server is text-only. Letting the
+  model *see* screenshots is explored only for triage (§6); feeding them into the summary is still
+  left out.
 - OCR of screenshots, screen recordings (`~/Videos/Screencasts`), clipboard-only screenshots.
 - Adding pictures to a meeting by hand (drag & drop). It would be a natural follow-up (Q6).
 
@@ -224,6 +226,115 @@ A **Screenshots** card under the audio card (mock `#settings`):
   default).
 - **GPU budget:** none. A folder listing and a few header reads.
 
+## 6. Option: auto-triage with a local vision model
+
+> **An option, not part of the first build.** It depends on a review step the user is still
+> shaping (open questions 8–11). It's decided by the bake-off below, not here.
+
+Time matching (§1) finds *when* a screenshot was taken, not *whether it's about the call*. A
+screenshot of an unrelated chat or a shopping page taken mid-call matches just as well. Auto-triage
+would pre-fill the review step with a suggestion per screenshot. The user confirms or changes each
+one.
+
+### How it would work
+
+- **Per screenshot**, send the image and the transcript lines around its meeting time (for example
+  ±90 s, capped at ~40 lines) to a local model. Ask: *"Is this picture related to this
+  conversation?"* The answer is JSON: `{ "keep": true|false, "reason": "<one line>" }`, at
+  temperature 0.
+- **Suggestions only.** A "leave out" suggestion never sets `excluded` by itself. The user's choice
+  in the review step does. Files are **never** deleted or moved, whatever the model says.
+- **Stored** next to the user's choice in `screenshots.json`:
+  `"suggestion": { "keep": false, "reason": "…", "model": "…", "at": "<RFC 3339>" }`. The
+  `excluded` flag stays the user's decision alone.
+- **When it runs:** as its own post-call step after notes (`pipeline.rs`, e.g. `STEP_TRIAGE =
+  "screenshots"`), recorded in `steps_done` so it can be re-run alone. It's skipped with a notice when
+  nothing matched. It uses the same job queue (a recording pauses it). It doesn't need the audio, so
+  it **doesn't gate `processed`** (011). Retention never waits for it.
+- **Off unless turned on.** A second toggle in the Screenshots card: "Suggest which screenshots
+  belong to the call (reads them with the local model)". Whether to ask once on first match instead
+  is open question 10.
+
+### What exists to build on (checked 2026-12-10)
+
+- The notes model is **Qwen3.5-2B** (Q4_K_M, 1,221 MB file). It reads images only with its **vision
+  projector** (`mmproj`, F16, 637 MB). The projector is already downloaded on the reference laptop,
+  in the user's models folder.
+- The installed **llama.cpp** build has `libmtmd`. Its `llama-server --help` lists `--mmproj`,
+  `--no-mmproj-offload` / `--mmproj-device` (keep the projector on the CPU) and
+  `--image-min-tokens` / `--image-max-tokens` (cap the tokens per image).
+- **fo-foca starts `llama-server` without `--mmproj`** (`servers.rs`: `-c`, `-ctk/-ctv q8_0`,
+  `-fa on`, `--jinja`). The server is text-only today.
+- **Memory (spec 015):** Qwen3.5-2B measured ~1,414 MiB at 8K context. The user's config uses
+  32,768 tokens, which isn't measured. The projector adds up to ~640 MB, so the total is **about 2 GB,
+  at the MX230's limit**. Whisper never shares the GPU with the notes model, so it doesn't add to
+  this. One screenshot is roughly **1,000–3,000 image tokens**, depending on resolution.
+
+### Variants
+
+| Variant | How | For | Against |
+|---|---|---|---|
+| **A. Qwen3.5-2B + its projector** | Restart the notes server with `--mmproj` for this step | One model the user already has; judges image and conversation together | ~2 GB on the GPU, at the limit; the server must be restarted (the projector loads at start) |
+| **B. OCR model + text judge** | GLM-OCR (~0.9 GB + 0.46 GB projector) pulls the text from each image, then the text-only Qwen3.5-2B judges text vs transcript | OCR text is reusable later (search, notes); the judge stays the existing text setup | Two models loaded one after the other; blind to pictures without text (photos, diagrams, faces) |
+| **C. Smaller model: Qwen3.5-0.8B + its projector** (195 MB) | A separate small server for triage only | Fits beside anything and is fast; easiest on the CPU-only layout | Weaker judgment; another model to download (015 workflow) |
+| D. Another small VLM (LFM3-VL-2B) | Like C | A second opinion in the bake-off | Another model family to package and maintain |
+| *Baseline: no model* | Keep everything that matched by time | Free | Same as today's proposal; the bar every variant must beat |
+
+**Running it, whatever the variant** (spec 015 layouts):
+- **Context:** triage needs little. One image (≤ 3,000 tokens) plus ~40 lines fits in **8K**. So the
+  triage server starts with `-c 8192` and an `--image-max-tokens` cap even if notes use 32K. That
+  keeps A at the measured ~1.4 GB plus the projector.
+- **GPU vs CPU projector:** on the swap layout, run after notes on the GPU. Where the GPU is
+  already full, or on the CPU-only layout, use `--no-mmproj-offload`. It's slower, by an amount the
+  bake-off measures.
+- **One server per meeting run:** start it once, triage all the screenshots, stop it. Don't restart
+  per image.
+
+### Next step: a bake-off on invented images
+
+**Only invented inputs.** No real screenshot is ever opened, sent to a model or copied. The test set
+is generated and can be committed (e.g. `specs/027-assets/triage-bench/`):
+- **~30 synthetic screenshots**, rendered from HTML/SVG with invented content:
+  - **related to a call:** slides, a spreadsheet, a board, a diagram whose words match the
+    transcript snippet;
+  - **unrelated:** an invented personal chat, a shopping page, a code editor on another topic, a
+    weather widget;
+  - **hard cases:** related but with no text (a chart), unrelated but sharing a word with the
+    conversation, a mostly blank screen.
+- **For each picture, an invented transcript snippet** (pt-BR and English), and the expected label
+  `keep` / `leave out`.
+- A runner, `fofoca-cli triage-bench <dir> --variant A|B|C|D [--image-max-tokens N]
+  [--cpu-projector]`. It prints per-image results and a summary. The test set has no real data, so
+  printing paths and reasons is fine.
+
+**What it measures** (each variant, real binaries on the reference laptop):
+- **Accuracy:** precision and recall of "leave out", with **wrongly leaving out a relevant
+  screenshot counted as the worse error**. Agreement with the "keep all" baseline. pt-BR vs English
+  split.
+- **Reason quality:** does the line point at something actually in the picture or the lines?
+  Checked by hand, with a count of reasons judged wrong.
+- **Speed:** seconds per image (image encoding, prompt, generation), split out. Server load time.
+  Projector on GPU vs CPU (`--no-mmproj-offload`). For B, OCR time plus judge time.
+- **Memory:** peak VRAM (`nvidia-smi`) and RAM, at 8K and at 32K context, with and without the
+  projector offloaded. Whether it fits the 2 GB MX230 at all.
+- **Image tokens:** tokens per image at typical screenshot sizes, and accuracy vs speed for
+  `--image-max-tokens` 512 / 1024 / 2048.
+- **Robustness:** the same answer on a repeat run, and well-formed JSON every time.
+- **A meeting's cost:** total step time for 1, 6 and 20 screenshots, the figure the user feels.
+
+### Privacy
+
+- Images and transcript lines go only to the **local** `llama-server` on 127.0.0.1. Nothing leaves
+  the computer.
+- The model reads the screenshot's content, so its **reason text is derived from other people's
+  messages and documents**. It is stored only in the meeting's `screenshots.json`. It must not be
+  logged. The server's output goes to `logs/llama-server.log` (`servers.rs`), so the triage server
+  never runs with llama-server's verbose or prompt-logging flags. The reason isn't printed by the
+  CLI by default and isn't included in exports (023).
+- Turning triage on is the user's explicit choice (the toggle), and the setting says the model will
+  read the pictures.
+- The bake-off and tests use invented images and lines only.
+
 ## Recommendation
 
 Match by **file name first** (then the PNG creation time, birth time, mtime) in the local zone, in a
@@ -233,6 +344,11 @@ except a copy on export. Show them in a **Screenshots tab** with a viewer and in
 row in the transcript**. Add a **Screenshots card in Settings → Storage** (toggle + folder). Serve
 the pictures through the existing loopback media server. Build `wall → meeting time` as one
 function, so spec 021's map slots in when it lands.
+
+**Auto-triage (§6)** stays an option, off by default, until its review step is shaped and the
+bake-off on invented images shows a variant that beats "keep everything" without leaving out
+relevant screenshots and fits the MX230. If it does, variant A (the notes model with its projector,
+8K context) is the first to try, because it needs nothing new downloaded.
 
 ## Open questions for the user
 
@@ -247,3 +363,14 @@ function, so spec 021's map slots in when it lands.
 5. **Imports**: never match, or offer a manual "Find screenshots from <date, time>"?
 6. **Add a picture by hand** (drag & drop onto the meeting) as a follow-up, or not needed?
 7. **Inline row in the transcript**: wanted, or the tab alone?
+8. **Review step:** where and when is it shown? Options: a banner after processing ("Review 6
+   screenshots"), the Screenshots tab itself, or a step in the meeting's first opening. Until
+   reviewed, are screenshots shown as kept, or held back?
+9. **Pictures during replay:** shown in the transcript as playback reaches their time, or in another
+   view (a side panel, a picture-in-picture)?
+10. **Triage on or off by default**, or ask once the first time screenshots match?
+11. **Show the model's reason** next to each suggestion, or only keep / leave out?
+12. **Which variant** if the bake-off is close: one model for everything (A), OCR text that is
+    reusable later (B), or the fastest (C)?
+13. **Time budget:** how long may triage take per meeting before it isn't worth it (say, 1 min for
+    6 screenshots)? And should it fall back to the CPU projector when the GPU is busy, or wait?
