@@ -78,7 +78,7 @@ const events: CalendarEvent[] = [
 ];
 let calSettings: CalendarSettings = { sources: [{ id: "cal-1", kind: "link", label: "Trabalho", location: "calendar.google.com", default_labels: ["trabalho"] }], only_with_call_link: true, notify_before: true, auto_record: false };
 
-let audio: { keep: "always" | "after_processing" | "days"; keep_days: number } = { keep: "after_processing", keep_days: 30 };
+let audio: { keep: "always" | "after_processing" | "days"; keep_days: number } = { keep: "days", keep_days: 7 };
 let listener: ((e: SessionEvent) => void) | null = null;
 let timers: number[] = [];
 let live: MeetingMeta | null = null;
