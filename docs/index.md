@@ -129,6 +129,7 @@ Follows [`specs/CATALOG.md`](https://github.com/moacyrricardo/fofoca/blob/main/s
 - ☐ Auto setup: hardware probe, layout planner, first-run benchmark (002)
 - ☐ Engines bundled in the package; then Windows and macOS (006)
 - ? Local MCP server so assistants can read your meetings (008)
+- ? Screenshots taken during a call, shown with the meeting (027)
 
 ## Footer
 
