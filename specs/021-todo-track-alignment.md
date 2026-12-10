@@ -1,134 +1,239 @@
 Status: todo
 Branch: —
 
-# 021 — Keep the mic and call tracks on one timeline
+# 021 — Wall-clock time as the meeting's shared timeline
 
 ## Context
 
 Each meeting records two tracks with two separate `pw-record` processes (`capture.rs`, started one
-after the other in `session.rs`): `mic.wav` and `system.wav`. Everything that joins the two by time
-assumes they share t = 0 and run at the same rate:
-- the live You/Call guess;
-- replay's re-sync (014);
-- the after-call per-track transcript, **shipped as 020**: `pipeline/tracks.rs` `merge_tracks` joins
-  each track's lines by their own recorded times, and 020's Known Gaps point here for alignment;
-- live per-track transcription (**018 + 019**, todo), which places lines from both tracks by start
-  time as they arrive.
+after the other in `session.rs`): `mic.wav` and `system.wav`. Everything that relates the tracks to
+each other, or the transcript to the audio, assumes the two files share t = 0 and run at the same
+rate:
+- the live You/Call guess (`audio::attribute` on the mixed chunk);
+- replay (014): the call element is the master clock, and the mic element is forced to the call's
+  position every 250 ms; the transcript highlight follows that same clock;
+- the after-call per-track transcript (020): `pipeline/tracks.rs` `merge_tracks` joins each track's
+  lines by their own file times;
+- speaker separation (003/022, and 025 on the mic): diarization turns are in track-file time and
+  are matched to transcript lines by time;
+- live per-track transcription (018 + 019, todo), which places lines from both tracks by start time
+  as they arrive.
 
-Three measurements disagree on how far apart the tracks are:
+That assumption is false. What has been measured:
 
 - **Start lag: 85 ms, constant.** Two captures started with `capture.rs`'s own arguments (audio
-  discarded) showed the call track starting 84–85 ms after the mic. It stayed constant over 5
-  minutes, with no drift. That's harmless for joining lines, but it's a systematic offset.
-- **A 2.2 s length difference, cause unknown.** On a real 10:38 call, `mic.wav` is 636.0 s and
-  `system.wav` 638.2 s. That recording can't show the cause: the two people took turns with no
-  bleed between tracks, so there is no shared sound to line them up on. The possible causes look
-  different:
-  - **Late start** of one capture (constant offset): lines near turn changes are misordered by up to
-    2.2 s.
-  - **Drift or dropped samples** (an offset growing over time): late in a long call the tracks are
-    far apart.
-  - **Different stop time** (one capture ends later; offset ≈ 0 throughout): harmless.
-- **Survey of the kept recordings (2026-11-26): the mic track is short, by up to 73 s.** WAV
-  lengths of the 8 meetings that still have both tracks were read in place (numbers only). None of
-  them was paused. In 6 of 8, `mic.wav` is shorter than `system.wav`, by 0.9–73.3 s, which is
-  0.5–6.1 % of the call (for example 73.3 s short on a 47.8-minute call, and 27.6 s on a 7.5-minute
-  one). One is 4.1 s longer, and one is equal. The meeting's `duration_s` always equals the longer
-  track, because the session's clock (`offset_s`) advances by the longer track's chunk.
-  - Gaps this large aren't a start lag or a stop difference. They point to **samples the mic
-    capture never delivered** (drops or stalls), at rates that vary from meeting to meeting rather
-    than a fixed clock difference. The lengths alone can't say whether the loss is spread out or
-    comes in blocks; the timing record (§1) can.
-  - This contradicts the 5-minute probe (no drift), which discarded its audio and may not
-    reproduce a real call's load. Which builds recorded these meetings isn't known.
-  - In replay (014) the call track is the master clock and the mic is forced to the call's
-    position every 250 ms. With the mic short, the You audio no longer plays at the moment its
-    lines are highlighted, and the error grows through the meeting. This matches the drift seen in
-    the Transcript tab.
+  discarded) showed the call track starting 84–85 ms after the mic, constant over 5 minutes.
+- **One call, 2.2 s apart.** On a real 10:38 call, `mic.wav` is 636.0 s and `system.wav` 638.2 s.
+- **Survey of the kept recordings (2026-11-26): the mic track is short, by up to 73 s.** WAV lengths
+  of the 8 meetings that still have both tracks, read in place (numbers only). None was paused.
+  - In 6 of 8, `mic.wav` is shorter than `system.wav`, by 0.9–73.3 s. That's 0.5–6.1 % of the
+    call: for example 73.3 s short on a 47.8-minute call, and 27.6 s on a 7.5-minute one.
+  - One mic track is 4.1 s longer, and one is equal.
+  - `duration_s` always equals the longer track, because the session's clock (`offset_s`) advances
+    by the longer track's chunk.
+- **The loss happens during the call,** not at start or stop. It's estimated from turn-taking (no
+  shared sound between headphone tracks). Separately, one meeting shows a steady clock skew of
+  about 0.13 %. Why the mic capture loses samples is an open question:
+  **[026](026-concern-mic-sample-loss.md)**.
+- **Uneven flush on pause** (found in the code; not the cause above, since none of those meetings
+  was paused). Pausing (010) flushes both buffers at once (`session.rs`, the `stopping || flush`
+  branch). The chunk length is the **longer** buffer's, while `offset_s` advances by that length
+  for both tracks.
 
-A fourth cause is in the code but hasn't been measured:
+The visible result: in replay the You audio no longer plays when its lines are highlighted, and the
+error grows through the meeting. You and Call lines near turn changes can also be misordered.
 
-- **Uneven flush on pause.** Pausing (010) flushes both buffers at once (`session.rs`, the
-  `stopping || flush` branch). The chunk length is the **longer** buffer's, so the shorter track
-  writes fewer samples to its WAV, while the live transcript's clock (`offset_s`) advances by the
-  longer length. Each pause can add a step between the tracks, and the steps add up over a meeting
-  with several pauses. It doesn't explain the survey above (none of those meetings was paused), but
-  it would make one track's audio slide away from its highlighted lines after each pause.
-
-Spec 020 deliberately doesn't align the tracks. Its Known Gaps say a large start lag can misorder
-lines near turn changes until this spec lands (decision D3, 2026-11-22).
+An earlier version of this spec said "measure first, then fix only the measured cause". The survey
+already shows that samples are really lost, so measuring first saves nothing. A timeline that
+doesn't depend on the files' sample positions fixes sync whatever the cause.
 
 ## Decision
 
-1. **Measure first, then fix only what's measured.** This spec has two parts, in order: a
-   measurement (§1–§2) that decides which of the four causes is real, then the matching fix (§3).
-   The fix for a cause that isn't observed is not built.
-2. **Record each capture's timing** in every meeting: when its first sample arrived and how many
-   samples it delivered, against wall-clock time. That's cheap, permanent, and makes every future
-   recording diagnosable.
-3. **Fix by cause:**
-   - **Start lag:** pad the later track's start with silence so both begin at the same wall-clock
-     moment.
-   - **Drift or dropped samples:** record it and correct it in time mapping (when joining lines and in
-     replay), not by resampling the WAVs.
-   - **Uneven flush on pause:** pad the shorter track with silence at the flush, so both WAVs
-     and the transcript clock advance by the same length.
-   - **Stop difference:** nothing to fix.
+1. **Wall-clock time is the meeting's timeline, always.** *Meeting time* is seconds of monotonic
+   wall clock since the session started (`t0`). Every transcript time, pause, duration and player
+   position is in meeting time. The WAVs stay untouched: they are just audio, and a position in a
+   file is never used as a meeting time directly.
+2. **Each track keeps anchors.** Each anchor is a `(meeting time, samples so far)` pair:
+   - one when the track's first sample arrives;
+   - one about every 10 s;
+   - a bracketing pair whenever a block arrives later than its sample count predicts.
+
+   They're saved in `timing.json` next to the WAVs. It's a permanent part of a meeting, with no
+   audio and no text.
+3. **One time map per track absorbs every cause.** A piecewise-linear map between file position and
+   meeting time, built from the anchors:
+   - a late start is an offset at the first anchor;
+   - dropped samples are a jump in meeting time between two anchors;
+   - a pause is a gap, where meeting time passes with no samples;
+   - drift is a slope.
+
+   No cause needs its own fix.
+4. **Transcript lines are anchored to meeting time.** Each `Segment` and `Word` is stored with
+   the meeting time it was spoken, mapped through its own track's map. The fields keep their
+   names and their meaning, "seconds of meeting time". Only the meeting time now comes from the
+   wall clock instead of the file position.
+5. **Every reader that relates tracks, transcript or audio goes through the map:**
+   - the after-call join (020);
+   - speaker turns (003/022/025);
+   - replay's re-sync, seeking and transcript highlight (014);
+   - export (023);
+   - the live path (now, and 018/019 later).
+6. **Without `timing.json`, the map is the identity.** This covers meetings recorded before this
+   spec and imports, so they behave exactly as today.
+7. **The silence padding of the earlier version is dropped,** both at the start and on pause:
+   - **Start:** the first anchor is the start offset.
+   - **Pause:** anchors are taken when samples *arrive*, so how many samples each track writes at
+     the pause flush no longer matters. The flush only broke `offset_s` as a clock, and `offset_s`
+     stops being the timeline.
+8. **The timing report stays as a diagnostic** (`fofoca-cli timing`, `timing-probe`), for
+   [026](026-concern-mic-sample-loss.md) and future bugs. It no longer decides what gets built.
 
 ## Implementation
 
-### 1. Timing record (core: `capture.rs`, `session.rs`, `store.rs`)
+### 1. Timing record (core: `capture.rs`, `session.rs`, new `timing.rs`, `store.rs`)
 
-- `TrackBuffer` records `first_sample_at` (wall clock, `SystemTime`) when its reader thread gets its
-  first bytes, plus a running sample count. Every ~10 s it appends a checkpoint
-  `(wall_clock, samples_so_far)`.
-- On stop, write `timing.json` next to the WAVs:
-  `{ mic: { first_sample_at, samples, checkpoints: [...] }, call: { … }, sample_rate }`. It's small
-  (one checkpoint per 10 s) and has no audio and no text.
-- Pausing (010) is recorded as gaps in the checkpoints, so it isn't mistaken for drift.
-- Each pause flush also appends `(at_s, mic_written, call_written)`: the samples each track wrote
-  at that flush. Their difference is the step that flush added between the tracks.
+- **`t0`:** `Session::start` takes an `Instant` before starting either capture, and records its
+  wall-clock time (RFC 3339 with milliseconds) for `timing.json`. Meeting time is
+  `Instant - t0` in seconds. It's monotonic, so NTP adjustments can't move it.
+- **`TrackBuffer` gains a `TrackClock`:**
+  - On every read, the reader thread updates `(now, kept_samples)`. `kept_samples` counts only
+    the samples actually appended, so audio dropped during a pause isn't counted and a pause shows
+    as a gap.
+  - **First anchor:** at the first appended sample.
+  - **Periodic anchor:** every ~10 s.
+  - **Jump anchors:** define `lag = meeting_time - kept_samples / 16000`. When a read's `lag`
+    differs from the last anchor's by more than **0.25 s**, record an anchor for the previous read
+    and one for this read, bracketing the jump.
+  - **Last anchor:** when the capture stops.
+  - Cost: a few anchors per minute; a 1-hour meeting is a few kB.
+- **`timing.json`:**
+  ```json
+  { "version": 1, "sample_rate": 16000, "t0": "<RFC 3339 ms>",
+    "tracks": { "mic":  { "anchors": [[0.084, 0], [10.09, 160000], …] },
+                "call": { "anchors": [[0.169, 0], …] } } }
+  ```
+  Each anchor is `[meeting_s, samples]`. The session rewrites the file atomically every ~60 s and
+  at stop, so a crash keeps most of it. Retention (011) keeps it when it deletes the audio.
+- **`timing.rs`, `TimeMap`:**
+  - `TimeMap::from_anchors(&[(f64, u64)], rate)` and `TimeMap::identity()`.
+  - `to_meeting(file_s) -> f64` interpolates between anchors and extrapolates at slope 1.0 past
+    the last one.
+  - `to_file(meeting_s) -> Option<f64>` returns `None` inside a gap, where meeting time passes
+    with no samples. A gap is an anchor pair whose meeting-time step exceeds its sample step by
+    more than 0.25 s.
+  - `gaps() -> Vec<(f64, f64)>`.
+  - `Store::time_maps(id) -> TrackMaps { mic, call }` reads `timing.json`, or returns identity
+    maps when it's absent.
+- **`duration_s`:** the meeting time of the last sample of the later-ending track, instead of
+  `offset_s`. `Pause.at_s` is in meeting time too.
 
-### 2. Measurement (CLI)
+### 2. Transcript in meeting time
 
-- `fofoca-cli timing <meeting-id>`: from `timing.json`, print the start lag, each track's rate
-  (samples per wall-clock second) and its deviation from 16 000, any gaps, and the end difference.
-  Give a verdict: start lag / drift / dropped samples / uneven pause flush / stop difference.
-- `fofoca-cli timing-probe --minutes N`: start both captures as a session does (audio discarded),
-  then print the same report. That's the existing 5-minute experiment, made repeatable.
-- **Run:** `timing-probe` 3× for 10 minutes, plus **3 real meetings** recorded with this build (the
-  user records them; the report has numbers only). At least one of the meetings is paused and
-  resumed several times, to measure the pause-flush step. Write the results into Implementation Notes and
-  pick the fix from them.
+- **After the call (020, `pipeline/tracks.rs`):** `transcribe_track` returns lines in file time,
+  as today (`map_segment`, `Window::to_source`). `transcribe_tracks` then maps each track's
+  segments and words through that track's `TimeMap` before `merge_tracks`. `merge_tracks` itself
+  doesn't change. It still sorts by start, but now the starts are comparable. This also covers
+  retranscription (`jobs.rs`, `fofoca-cli retranscribe`).
+- **Speaker separation (`pipeline::separate_speakers`, and 025's mic run):** map the diarization
+  turns from file time to meeting time through the matching track's map, before
+  `speakers::assign`.
+- **Live (mixed, until 018):** the session counts the samples taken from each buffer
+  (`mic_taken`, `sys_taken`). A live segment's time is the call map applied to
+  `sys_taken_at_chunk_start / 16000 + r.start`, because the mixed chunk's audio is positioned by
+  the call track. `offset_s` is kept only to schedule partial summaries. The live You/Call guess
+  inside a chunk is unchanged. Its misplacement of mic audio within a chunk is 018's to remove.
+- **018/019 (later):** each slice carries its file range, and its lines are mapped through their
+  own track's map. They should state this when they're reworked.
 
-### 3. Fix (only the measured cause)
+### 3. Replay and highlight (014: `app/src-tauri` `audio_tracks`, `lib/replay.ts`, `player.svelte.ts`)
 
-- **Start lag:** in `session.rs`, once both tracks have `first_sample_at`, compute
-  `lag = |mic − call|`. Insert `lag` of silence at the start of the later track's buffer **and** WAV.
-  Log it. Replay needs no change.
-- **Drift or dropped samples:** store a per-track time map in `timing.json` (from the checkpoints).
-  Readers that join tracks by time (020's join, replay's re-sync) convert each track's time to wall
-  time through it. The WAVs stay untouched.
-- **Uneven flush on pause:** in `session.rs`, when the pause flush takes `n` samples, pad the
-  shorter track's chunk with silence up to `n` before appending it to the WAV and transcribing it.
-  Both files then stay the same length as `offset_s`. Replay needs no change.
-- **Stop difference:** nothing beyond the report.
+- **`audio_tracks(id)`** also returns `timing: { mic?: [number, number][], call?: [...] } | null`,
+  the raw anchors. The fake backend (`lib/fake.ts`) returns anchors with a start offset and a
+  1-second dropped block on the mic, so the preview exercises the map.
+- **New pure `lib/timemap.ts`** mirrors `TimeMap`: `toMeeting`, `toFile` (`null` in a gap) and
+  `gaps`. A missing timing gives the identity map. Unit-tested under Node like the rest of
+  `lib/`.
+- **`player.time` is meeting time,** and its clock is driven like this:
+  - The master element is the call track, unless the call has a gap at the current time or there
+    is no call track; then the mic is master.
+  - `player.time = masterMap.toMeeting(master.currentTime)`.
+  - When **both** tracks are in a gap (a pause), the player jumps to the gap's end. Pauses aren't
+    replayed as silence.
+- **Re-sync:** `resync(target, follower.currentTime)` with `target = followerMap.toFile(player.time)`,
+  same 0.08 s tolerance. When the follower is in a gap (`null`), it's paused, which plays silence.
+  It resumes at the mapped position once meeting time leaves the gap.
+- **`seek(t)`:** sets each element to `toFile(t)`. An element inside a gap waits as above.
+- **Duration:** `player.duration` is the meeting time of the last anchor, falling back to today's
+  rule when there's no timing.
+- **Highlight:** `lineAt`, `wordTimes`, `wordAt` and `laneBlocks` are unchanged. They compare
+  `player.time` with segment times, and both are now in meeting time. That comparison is the fix.
 
-### 4. Tests
+### 4. Other readers
 
-- Unit tests: the timing report on synthetic checkpoints shows a constant lag, linear drift, a
-  dropped block, an uneven pause-flush step and a stop difference, each identified correctly. A
-  pause flush with unequal buffers leaves both WAVs the same length after the fix. Padding inserts exactly `lag`
-  samples. The time map round-trips.
-- Checks: `cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets` (no warnings), and in
-  `app/`: `npx svelte-check`, `npm test`, `npm run build`.
+- **Export (023):** copy `timing.json` next to the exported audio. The transcript (`md`/`srt`) is
+  already in meeting time. The exported WAVs are untouched, so in a meeting with lost samples an
+  exported WAV's positions differ from the transcript's times. The export's README line says so.
+- **Imports (012):** one track and no `timing.json`, so the identity map, unchanged.
+
+### 5. Diagnostics (CLI)
+
+- **`fofoca-cli timing <meeting-id>`:** from `timing.json`, print per track:
+  - the start offset;
+  - the rate (samples per meeting second) and its deviation from 16 000;
+  - every gap (start, length);
+  - the total lost time.
+
+  Numbers only. This is the instrument for [026](026-concern-mic-sample-loss.md).
+- **`fofoca-cli timing-probe --minutes N`:** start both captures as a session does (audio
+  discarded), record anchors, print the same report.
+
+### 6. Tests
+
+- **`TimeMap` (unit):**
+  - identity;
+  - constant offset;
+  - a dropped block (jump): `to_file` is `None` inside it, and correct on both sides;
+  - a pause gap;
+  - linear drift;
+  - `to_meeting(to_file(t)) == t` outside gaps;
+  - extrapolation past the last anchor.
+- **Anchor recording (unit, synthetic reads into `TrackClock`):**
+  - steady reads give only periodic anchors;
+  - a 2 s stall gives a bracketing pair;
+  - discarded (paused) reads add no samples, so the pause is a gap.
+- **`timing.json`:** round-trip; a missing file gives identity maps.
+- **Join:** two tracks where the mic lost 5 s at minute 1. After mapping, `merge_tracks` orders
+  You/Call lines by real time; before mapping, the same input misorders them. Also: speaker turns
+  mapped through the call map land on the right lines.
+- **`lib/timemap.ts` and `lib/replay.ts` (`npm test`):**
+  - master switching when the call is in a gap;
+  - the follower's target and pause inside a gap;
+  - jumping over a pause where both tracks are in a gap;
+  - `seek` into a gap;
+  - highlight lookups at meeting times.
+- **Real data (`#[ignore]`, env vars):** a meeting recorded with this build. `fofoca-cli timing`
+  shows its anchors and gaps; replay is checked by ear at the start, middle and end. The numbers
+  go into Implementation Notes.
+- **Checks:** `cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets` (no warnings),
+  and in `app/`: `npm run check`, `npm test`, `npm run build`.
 
 ## Known Gaps
 
-- **Past meetings** have no `timing.json`, so they can't be diagnosed or corrected. Only new
-  recordings are covered.
-- **Imports** (012) have one track. Nothing to align.
-- The cause of the **original 2.2 s** may never be known if it doesn't recur. The recorded timing
-  makes the next occurrence diagnosable.
+- **Past meetings** have no anchors, so they keep the identity map and today's drift. A map
+  estimated from turn-taking alone (as in the survey) is too noisy to ship.
+- **Accuracy is about 0.1–0.25 s.** Anchors use arrival time at the reader (blocks of 0.1 s behind
+  `pw-record`'s 100 ms latency), and the jump threshold is 0.25 s. A drop shorter than that blends
+  into the slope.
+- **Lost audio stays lost.** The map keeps lines and audio in sync and the tracks aligned with each
+  other; it can't bring back what the mic didn't capture. Why samples go missing is
+  [026](026-concern-mic-sample-loss.md).
+- **Suspend during a recording:** the monotonic clock stops while the laptop sleeps, so the sleep
+  doesn't appear as meeting time. Captures stall across it anyway; only the wall-clock display of
+  later lines would be off by the sleep's length.
+- **A mixed live transcript** (record with live text and no after-call rebuild) still places mic
+  speech by the call track inside each chunk, until 018.
 - **Acoustic alignment** (cross-correlating the tracks on shared sound) is out of scope. It needs
   bleed between tracks, which a headphone call doesn't have.
+- **Contract:** segment times keep their field names and meaning ("seconds of meeting time");
+  `timing.json` is a new optional file, readable by older builds as an unknown file. This is a
+  **Y** release under AGENTS.md "Versions and releases".
