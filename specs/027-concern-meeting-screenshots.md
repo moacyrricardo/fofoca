@@ -5,7 +5,7 @@ Branch: moacyrricardo/spec-027-meeting-screenshots
 
 > **Design reference:** [`027-assets/screenshots-mock.html`](027-assets/screenshots-mock.html), a
 > clickable facsimile of the meeting page and Settings → Storage with only this change applied.
-> Its "ⓘ annotations" mark what's invented. `#shots`, `#transcript` and `#settings` land on each
+> Its "ⓘ annotations" mark what's invented. `#shots`, `#viewer`, `#transcript` and `#settings` land on each
 > screen. The pictures in it are generated shapes, not real screenshots.
 
 ## Problem
