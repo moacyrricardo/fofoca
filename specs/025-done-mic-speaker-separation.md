@@ -184,12 +184,13 @@ Speakers tab's grouping and checkbox state.
 - **The user isn't recognised:** they appear as one of the mic voices until renamed.
 - **Mic numbers can shift:** a re-run that finds a higher call voice renumbers the mic voices
   (they come after it). Call voices never shift, and names are kept by key.
-- **Default retention deletes the audio first (open, owner decision).** `AudioConfig` defaults to
+- **Default retention deletes the audio first.** `AudioConfig` defaults to
   `AfterProcessing`: once the after-call chain succeeds, `mic.wav` and `system.wav` are deleted,
   before the user opens the meeting. Under default settings the option can't be turned on for a
   recorded meeting; the Speakers tab says so and points to Settings → Storage. The same default
-  already blocks replay (014) and re-runs (020, 022). Fixing it (keep audio a few days by default,
-  ask at the end of recording, or keep it until the meeting was opened) is a separate spec.
+  already blocks replay (014) and re-runs (020, 022). #50 (spec-011) makes new installs keep audio
+  7 days by default; existing installs keep their saved setting until changed in Settings →
+  Storage.
 - **The notes prompt** loses the "You" labels when the option is on. Notes see names, or
   *Person N*, as for call voices.
 
@@ -263,7 +264,7 @@ The Dec 4 review of #47/#48 (S1, S2, numbering) was checked against the code; al
   follow the highest call voice (Decision 4). Rust and TS changed together.
 - **S1.** When the audio is deleted the checkbox stays visible but disabled, with the reason and a
   pointer to Settings → Storage; it can still be unticked. The "in a room?" hint is hidden once
-  the audio is gone. The retention default itself is a Known Gap.
+  the audio is gone. The retention default itself is changed in #50 (Known Gaps).
 - **Measured:** `cargo test -p fofoca-core` 95 passed (5 ignored); the 3 ignored real-model speaker
   tests pass on pyannote-rs's public `6_speakers.wav`, including the new
   `speakers_step_when_the_mic_audio_is_gone`; `npm test` 32 passed; clippy clean; build OK.
