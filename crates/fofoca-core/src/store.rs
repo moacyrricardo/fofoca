@@ -7,6 +7,7 @@
 //!                     speakers.json    { "s1": SpeakerInfo, … } (spec 003)
 //!                     notes.json       grounded notes: summary, decisions, action items (spec 005)
 //!                     transcript.live.jsonl  the live transcript, kept when speakers are assigned
+//!                     screenshots.json screenshots matched to the meeting and the user's choices (spec 027)
 //!                     mic.wav          microphone track
 //!                     system.wav       system-audio track
 //! ```
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::labels;
 use crate::model::{Meeting, MeetingMeta, Segment, SpeakerInfo, StartInfo, Summary, TranscriptSource};
+use crate::screenshots::ShotList;
 use std::collections::BTreeMap;
 
 /// A meeting's audio files on disk (spec 014); `None` when that track doesn't exist (imports have
@@ -46,6 +48,8 @@ pub struct TaskItem {
 /// Serializes read-modify-write of meta.json files (UI commands and the session worker run on
 /// different threads).
 static META_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes read-modify-write of screenshots.json (the stop scan, re-scans and the UI's choices).
+static SHOTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone)]
 pub struct Store {
@@ -102,6 +106,31 @@ impl Store {
 
     pub fn save_meta(&self, meta: &MeetingMeta) -> Result<()> {
         write_json(&self.dir(&meta.id).join("meta.json"), meta)
+    }
+
+    /// A meeting's `meta.json` alone (no transcript).
+    pub fn meta(&self, id: &str) -> Result<MeetingMeta> {
+        read_json(&self.dir(id).join("meta.json")).with_context(|| format!("meeting {id} not found"))
+    }
+
+    /// The meeting's matched screenshots (spec 027); `None` when none were ever matched.
+    pub fn screenshots(&self, id: &str) -> Option<ShotList> {
+        read_json(&self.dir(id).join("screenshots.json")).ok()
+    }
+
+    pub fn save_screenshots(&self, id: &str, list: &ShotList) -> Result<()> {
+        write_json(&self.dir(id).join("screenshots.json"), list)
+    }
+
+    /// Re-read `screenshots.json`, change it and write it back (when `f` returns a list).
+    pub fn update_screenshots(&self, id: &str, f: impl FnOnce(Option<ShotList>) -> Option<ShotList>) -> Result<Option<ShotList>> {
+        let _w = SHOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(self.dir(id).join("meta.json").is_file(), "meeting {id} not found");
+        let list = f(self.screenshots(id));
+        if let Some(l) = &list {
+            self.save_screenshots(id, l)?;
+        }
+        Ok(list)
     }
 
     /// Re-read `meta.json`, change it and write it back, so fields edited elsewhere meanwhile

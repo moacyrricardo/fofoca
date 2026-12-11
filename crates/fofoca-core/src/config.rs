@@ -30,6 +30,32 @@ pub struct Config {
     pub workflow: Workflow,
     #[serde(default)]
     pub export: ExportConfig,
+    #[serde(default)]
+    pub screenshots: ScreenshotsConfig,
+}
+
+/// Screenshots taken during a meeting (spec 027).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScreenshotsConfig {
+    /// Look for screenshots when a meeting stops and each time it is opened.
+    pub enabled: bool,
+    /// The folder they are taken into; `~` is expanded on read.
+    pub dir: PathBuf,
+}
+
+impl Default for ScreenshotsConfig {
+    fn default() -> Self {
+        ScreenshotsConfig { enabled: true, dir: default_screenshots_dir() }
+    }
+}
+
+/// `~/Pictures/Screenshots`, where GNOME saves them (the pictures folder as XDG names it).
+pub fn default_screenshots_dir() -> PathBuf {
+    dirs::picture_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Screenshots")
 }
 
 /// Meeting export (spec 023).
@@ -279,6 +305,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             workflow: Workflow::default(),
             export: ExportConfig::default(),
+            screenshots: ScreenshotsConfig::default(),
         }
     }
 }
@@ -367,6 +394,19 @@ impl Config {
         })
     }
 
+    /// Change the `[screenshots]` table (spec 027), the folder written with a leading `~` when it
+    /// is under the home folder, keeping the rest of the file as written.
+    pub fn save_screenshots(path: &Path, shots: &ScreenshotsConfig) -> Result<()> {
+        edit_file(path, |doc| {
+            if doc.get("screenshots").is_none() {
+                doc["screenshots"] = toml_edit::table();
+            }
+            doc["screenshots"]["enabled"] = toml_edit::value(shots.enabled);
+            doc["screenshots"]["dir"] = toml_edit::value(collapse_home(&shots.dir));
+            Ok(())
+        })
+    }
+
     /// Where the export dialog starts, and whether that is the remembered folder: the remembered
     /// one while it still exists, else the documents folder (localized, e.g. `~/Documentos`) plus
     /// `fo-foca`, or `~/fo-foca` without one.
@@ -427,6 +467,7 @@ impl Config {
         self.llm.model = expand(&self.llm.model);
         self.meetings_dir = self.meetings_dir.map(|p| expand(&p));
         self.export.dir = self.export.dir.map(|p| expand(&p));
+        self.screenshots.dir = expand(&self.screenshots.dir);
         self
     }
 
@@ -492,7 +533,8 @@ pub fn collapse_home(p: &Path) -> String {
     }
 }
 
-fn expand(p: &Path) -> PathBuf {
+/// A leading `~` expanded to the home folder.
+pub fn expand(p: &Path) -> PathBuf {
     match (p.strip_prefix("~"), dirs::home_dir()) {
         (Ok(rest), Some(home)) => home.join(rest),
         _ => p.to_path_buf(),
@@ -613,6 +655,29 @@ mod tests {
         assert_eq!(Config::load_or_create_at(&path).unwrap().export.dir, Some(home.join("Área de trabalho/fo-foca")));
         assert_eq!(collapse_home(&home), "~");
         assert_eq!(collapse_home(Path::new("/srv/x")), "/srv/x");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn screenshots_default_on_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("fofoca-cfg-shots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        Config::load_or_create_at(&path).unwrap();
+        // older files have no [screenshots] table: on, in the pictures folder
+        let text = std::fs::read_to_string(&path).unwrap();
+        let old = text.split("[screenshots]").next().unwrap().to_string();
+        std::fs::write(&path, format!("# keep me\n{old}")).unwrap();
+        let cfg = Config::load_or_create_at(&path).unwrap();
+        assert_eq!(cfg.screenshots, ScreenshotsConfig::default());
+        assert!(cfg.screenshots.enabled && cfg.screenshots.dir.ends_with("Screenshots"));
+
+        let home = dirs::home_dir().unwrap();
+        Config::save_screenshots(&path, &ScreenshotsConfig { enabled: false, dir: home.join("Imagens/Capturas") }).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("# keep me") && saved.contains("dir = \"~/Imagens/Capturas\""), "{saved}");
+        let cfg = Config::load_or_create_at(&path).unwrap();
+        assert_eq!(cfg.screenshots, ScreenshotsConfig { enabled: false, dir: home.join("Imagens/Capturas") });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
