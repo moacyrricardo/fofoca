@@ -3,6 +3,11 @@ export function mmss(s: number): string {
   return `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
 }
 
+/** Wall-clock time of day, "2:09 PM" (spec 027: when a screenshot was taken). */
+export function clockTime(iso: string): string {
+  return new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
 export function when(iso: string): string {
   const d = new Date(iso);
   const today = new Date();
