@@ -6,14 +6,20 @@
   import settingsIcon from "../assets/settings.png";
   import CalendarsCard from "./CalendarsCard.svelte";
   import StorageCard from "./StorageCard.svelte";
+  import ScreenshotsCard from "./ScreenshotsCard.svelte";
   import ProcessingTab from "./ProcessingTab.svelte";
   import ModelsTab from "./ModelsTab.svelte";
 
-  let { config, notify, onchange }: { config: ConfigView | null; notify: (t: string, e?: boolean) => void; onchange?: () => void } = $props();
+  type Tab = "processing" | "models" | "calendars" | "storage";
+  let { config, notify, onchange, initialTab = "processing" }: {
+    config: ConfigView | null; notify: (t: string, e?: boolean) => void; onchange?: () => void;
+    /** Open on this tab (spec 027: the meeting's Screenshots tab links to Storage). */
+    initialTab?: Tab;
+  } = $props();
 
   // Spec 015: tabs, with the current setup above them on every tab.
-  type Tab = "processing" | "models" | "calendars" | "storage";
-  let tab = $state<Tab>("processing");
+  // svelte-ignore state_referenced_locally
+  let tab = $state<Tab>(initialTab);
   let view = $state<WorkflowView | null>(null);
   let checking = $state(false);
 
@@ -86,6 +92,7 @@
   {:else if config}
     <div class="pane">
       <StorageCard {notify} />
+      <ScreenshotsCard {notify} />
       <div class="card files">
         <div><span class="faint">Config file</span> <code>{config.path}</code></div>
         <div><span class="faint">Meetings folder</span> <code>{config.meetings_dir}</code></div>

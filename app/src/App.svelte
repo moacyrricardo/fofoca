@@ -16,6 +16,8 @@
 
   type Screen = "meetings" | "tasks" | "live" | "processing" | "meeting" | "settings";
   let screen = $state<Screen>("meetings");
+  /** The Settings tab to open on (spec 027: the Screenshots tab links to Storage). */
+  let settingsTab = $state<"processing" | "storage">("processing");
   let openId = $state<string | null>(null);
   let meetings = $state<MeetingMeta[]>([]);
   let config = $state<ConfigView | null>(null);
@@ -217,7 +219,9 @@
         if (h === "live" || h === "processing") {
           await start("Sync semanal — produto");
           if (h === "processing") setTimeout(() => api.stop(true).then(() => (screen = "processing")), 3000);
-        } else if (["meeting", "speakers", "transcript", "tasks", "export"].includes(h)) open("2026-11-19-140200");
+        } else if (["meeting", "speakers", "transcript", "tasks", "export", "review", "replay"].includes(h)) open("2026-11-19-140200");
+        else if (h === "shots" || h === "viewer") open("2026-11-18-103000"); // spec 027: a reviewed meeting
+        else if (h === "storage") { settingsTab = "storage"; screen = "settings"; }
         else if (h === "export-bare") open("2026-11-17-163000"); // spec 023: no summary, audio deleted
         else if (h === "settings") screen = "settings";
         else if (h === "alltasks") screen = "tasks";
@@ -242,6 +246,7 @@
 
   function go(id: Screen) {
     screen = id;
+    if (id === "settings") settingsTab = "processing";
     if (id === "meetings") refresh();
   }
 
@@ -289,11 +294,11 @@
     {:else if screen === "processing"}
       <Processing workflow={config?.config.workflow} onopen={(id) => open(id)} />
     {:else if screen === "meeting" && openId}
-      <MeetingView id={openId} recording={live.meeting?.id === openId} job={jobs[openId]} initialTab={openTab} backLabel={backTo === "tasks" ? "Tasks" : "Meetings"} onback={() => go(backTo)} {notify} />
+      <MeetingView id={openId} recording={live.meeting?.id === openId} job={jobs[openId]} initialTab={openTab} backLabel={backTo === "tasks" ? "Tasks" : "Meetings"} onback={() => go(backTo)} {notify} onsettings={() => { settingsTab = "storage"; screen = "settings"; }} />
     {:else if screen === "tasks"}
       <Tasks onopen={(id) => open(id, "tasks")} {notify} />
     {:else if screen === "settings"}
-      <Settings {config} {notify} onchange={() => api.config().then((c) => (config = c)).catch(() => {})} />
+      {#key settingsTab}<Settings {config} {notify} initialTab={settingsTab} onchange={() => api.config().then((c) => (config = c)).catch(() => {})} />{/key}
     {/if}
   </main>
 </div>
