@@ -285,12 +285,27 @@ impl Store {
     /// The meeting's audio files that exist, for replay (spec 014). Refuses anything that isn't a
     /// plain meeting folder name, so the UI can't be talked into serving other files.
     pub fn audio_tracks(&self, id: &str) -> Result<AudioTracks> {
+        let dir = self.checked_dir(id)?;
+        let file = |name: &str| Some(dir.join(name)).filter(|p| p.is_file());
+        Ok(AudioTracks { mic: file("mic.wav"), call: file("system.wav") })
+    }
+
+    /// The folder of a real meeting: refuses anything that isn't a plain meeting folder name.
+    fn checked_dir(&self, id: &str) -> Result<PathBuf> {
         let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         anyhow::ensure!(plain, "not a meeting id: {id:?}");
         let dir = self.dir(id);
         anyhow::ensure!(dir.join("meta.json").is_file(), "no meeting {id}");
-        let file = |name: &str| Some(dir.join(name)).filter(|p| p.is_file());
-        Ok(AudioTracks { mic: file("mic.wav"), call: file("system.wav") })
+        Ok(dir)
+    }
+
+    /// The picture of item `n` in the meeting's `screenshots.json` (spec 027), when it is an image
+    /// file that exists. Only listed files can be served; left-out items too (the review grid
+    /// and Put back show them).
+    pub fn screenshot_file(&self, id: &str, n: usize) -> Option<PathBuf> {
+        self.checked_dir(id).ok()?;
+        let item = self.screenshots(id)?.items.into_iter().nth(n)?;
+        Some(crate::screenshots::file_of(&item)).filter(|p| crate::screenshots::is_candidate(p))
     }
 
     pub fn load(&self, id: &str) -> Result<Meeting> {
