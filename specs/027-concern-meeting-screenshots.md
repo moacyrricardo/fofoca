@@ -4,9 +4,11 @@ Branch: moacyrricardo/spec-027-meeting-screenshots
 # 027 — Screenshots taken during a meeting
 
 > **Design reference:** [`027-assets/screenshots-mock.html`](027-assets/screenshots-mock.html), a
-> clickable facsimile of the meeting page and Settings → Storage with only this change applied.
-> Its "ⓘ annotations" mark what's invented. `#shots`, `#viewer`, `#transcript` and `#settings` land on each
-> screen. The pictures in it are generated shapes, not real screenshots.
+> clickable facsimile of the meeting page (with replay) and Settings → Storage with only this
+> change applied. It covers the review step with auto-triage suggestions (§6) and screenshots
+> arriving during replay. Its "ⓘ annotations" mark what's invented and label the undecided choices as
+> assumptions A1–A8. `#review`, `#shots`, `#viewer`, `#replay`, `#transcript` and `#settings` land
+> on each screen. The pictures in it are generated shapes, not real screenshots.
 
 ## Problem
 
