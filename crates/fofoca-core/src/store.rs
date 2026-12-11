@@ -122,12 +122,14 @@ impl Store {
         write_json(&self.dir(id).join("screenshots.json"), list)
     }
 
-    /// Re-read `screenshots.json`, change it and write it back (when `f` returns a list).
+    /// Re-read `screenshots.json`, change it and write it back when `f` returns a list that
+    /// differs (opening a meeting re-scans; an unchanged list isn't rewritten).
     pub fn update_screenshots(&self, id: &str, f: impl FnOnce(Option<ShotList>) -> Option<ShotList>) -> Result<Option<ShotList>> {
         let _w = SHOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(self.dir(id).join("meta.json").is_file(), "meeting {id} not found");
-        let list = f(self.screenshots(id));
-        if let Some(l) = &list {
+        let before = self.screenshots(id);
+        let list = f(before.clone());
+        if let Some(l) = list.as_ref().filter(|l| before.as_ref() != Some(*l)) {
             self.save_screenshots(id, l)?;
         }
         Ok(list)

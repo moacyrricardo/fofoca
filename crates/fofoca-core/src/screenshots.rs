@@ -815,6 +815,12 @@ pub(crate) mod tests {
         assert_eq!((list.items.len(), list.version), (2, VERSION));
         assert_eq!(store.screenshots(&m.id).unwrap(), list);
 
+        // opening again with nothing new doesn't rewrite the file
+        let file = store.dir(&m.id).join("screenshots.json");
+        std::fs::write(&file, serde_json::to_vec(&list).unwrap()).unwrap(); // compact: a rewrite would pretty-print it
+        assert_eq!(refresh(&store, &cfg, &m.id, now).unwrap().unwrap(), list);
+        assert_eq!(std::fs::read(&file).unwrap(), serde_json::to_vec(&list).unwrap(), "not rewritten");
+
         // a choice survives a re-scan; a deleted file is dropped; a later one is added
         store.update_screenshots(&m.id, |l| l.map(|mut l| { l.items[0].choice = Some(Choice::LeaveOut); l })).unwrap();
         std::fs::remove_file(shots.join(name(90))).unwrap();
