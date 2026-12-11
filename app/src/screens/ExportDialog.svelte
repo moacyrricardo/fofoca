@@ -47,7 +47,7 @@
 
   async function choose() {
     try {
-      const p = await api.pickExportFolder(dest);
+      const p = await api.pickFolder(dest, "Export to");
       if (!p) return;
       dest = p;
       chosen = true;

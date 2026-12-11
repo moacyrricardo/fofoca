@@ -47,21 +47,6 @@ pub(crate) fn check_export(id: &str, recording_id: Option<&str>, processing: boo
     Ok(())
 }
 
-/// Native folder picker, starting at `start`.
-#[tauri::command]
-pub async fn pick_export_folder(app: AppHandle, start: Option<String>) -> CmdResult<Option<String>> {
-    use tauri_plugin_dialog::DialogExt;
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut d = app.dialog().file().set_title("Export to");
-        if let Some(dir) = start.map(PathBuf::from).filter(|p| p.is_dir()) {
-            d = d.set_directory(dir);
-        }
-        d.blocking_pick_folder().and_then(|f| f.into_path().ok()).map(|p| p.display().to_string())
-    })
-    .await
-    .map_err(err)
-}
-
 /// What an export would write: real sizes, the folder name and which parts the meeting has.
 #[tauri::command]
 pub async fn export_plan(app: AppHandle, id: String, options: ExportOptions) -> CmdResult<ExportPlan> {
