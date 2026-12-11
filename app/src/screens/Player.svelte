@@ -5,8 +5,10 @@
   import { mmss, speakerColor, speakerName } from "../lib/format";
   import type { Segment, SpeakerInfo } from "../lib/types";
 
-  let { segments, speakers = {}, pauses = [], onseek }: {
-    segments: Segment[]; speakers?: Record<string, SpeakerInfo>; pauses?: number[]; onseek?: () => void;
+  let { segments, speakers = {}, pauses = [], shots = [], onseek }: {
+    segments: Segment[]; speakers?: Record<string, SpeakerInfo>; pauses?: number[];
+    /** Kept screenshots as percentages of the bar (spec 027): peach ticks. */
+    shots?: number[]; onseek?: () => void;
   } = $props();
 
   const blocks = $derived(laneBlocks(segments, player.duration));
@@ -58,6 +60,7 @@
         <div class="played" style="width:{pct}%"></div>
       </div>
       {#each pauses as p}{#if player.duration > 0 && p <= player.duration}<div class="pausetick" style="left:{(p / player.duration) * 100}%" title="paused at {mmss(p)}"></div>{/if}{/each}
+      {#each shots as s}<div class="shottick" style="left:{s}%" title="screenshot"></div>{/each}
       <div class="knob" style="left:{pct}%"></div>
       {#if hover}<div class="hovertime" style="left:{hover.x}px">{mmss(hover.t)}</div>{/if}
     </div>
@@ -70,6 +73,7 @@
   </div>
   <div class="legend">
     {#each legend as l}<span style="--c:{l.color}">{l.name}</span>{/each}
+    {#if shots.length}<span style="--c:var(--peach)">screenshot</span>{/if}
     <span class="keys">drag the bar to move · <kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> 5 s · click a line to play from it</span>
   </div>
   {#if player.error}<div class="err small">Couldn't play the audio: {player.error}</div>{/if}
@@ -91,6 +95,7 @@
   .knob { position: absolute; top: 5px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 3px #64bfc455; pointer-events: none; }
   .track.dragging .knob { box-shadow: 0 0 0 5px #64bfc466; }
   .pausetick { position: absolute; top: 4px; width: 2px; height: 18px; background: var(--ink-3); }
+  .shottick { position: absolute; top: 1px; width: 0; height: 0; margin-left: -5px; border: 5px solid transparent; border-top: 7px solid var(--peach); pointer-events: none; }
   .hovertime { position: absolute; top: -22px; transform: translateX(-50%); background: #0f2234; border: 1px solid var(--line); border-radius: 6px; font-size: 11px; font-weight: 800; padding: 1px 6px; pointer-events: none; white-space: nowrap; }
   .speed { background: var(--navy-3); border: 1px solid var(--line); color: var(--ink); border-radius: 8px; font-weight: 800; font-size: 12px; padding: 4px 8px; cursor: pointer; min-width: 46px; }
   .mute { background: transparent; border: 1.5px solid var(--line); color: var(--ink); border-radius: 8px; font-weight: 800; font-size: 12px; padding: 4px 8px; cursor: pointer; white-space: nowrap; }

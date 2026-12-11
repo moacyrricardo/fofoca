@@ -131,6 +131,11 @@
         {#if parts.audio_tracks}<span class="sz">{formatBytes(partBytes(plan.files, "audio", sel.format))}</span>
         {:else}<span class="why">{parts.audio_deleted_at ? `Deleted ${day(parts.audio_deleted_at)}` : "No audio was kept"}</span>{/if}
       </label>
+      <label class="part" class:off={!parts.screenshots_kept}>
+        <input type="checkbox" bind:checked={sel.screenshots} disabled={!parts.screenshots_kept} />
+        <span><span class="lbl">Screenshots</span> <span class="what">— {parts.screenshots_kept ? `${parts.screenshots_kept} picture${parts.screenshots_kept === 1 ? "" : "s"}, linked from the transcript` : "the pictures kept with this meeting"}</span></span>
+        {#if parts.screenshots_kept}<span class="sz">{formatBytes(partBytes(plan.files, "screenshots", sel.format))}</span>{:else}<span class="why">No screenshots kept</span>{/if}
+      </label>
     </div>
 
     <div class="sec">Save to</div>
