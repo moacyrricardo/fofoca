@@ -269,6 +269,25 @@ The Dec 4 review of #47/#48 (S1, S2, numbering) was checked against the code; al
   tests pass on pyannote-rs's public `6_speakers.wav`, including the new
   `speakers_step_when_the_mic_audio_is_gone`; `npm test` 32 passed; clippy clean; build OK.
 
+### Re-review fixes (2026-12-11)
+
+The re-review of #48 (`bd447b0`) confirmed the deleted-audio reason and the call numbering, and
+found three more, all reproduced and fixed with a test each:
+
+- **S2, mic names left behind:** turning the mic off returned early when no line carried a mic key
+  any more (e.g. after `transcript use live`), so a named mic voice stayed in `speakers.json`.
+  `drop_mic_voices` now always removes the `m` entries (call entries kept) and is safe to repeat.
+- **S3, lines out of time order:** splitting a mic line into voices could leave its later pieces
+  after earlier-starting call lines when the tracks overlap (starts 0, 4, 2), so replay picked the
+  wrong line. `speakers::assign` now sorts its output by start (stable). This one predates the
+  review fixes (original build commit).
+- **S4, a failed fallback erased names:** with the mic audio gone, the option was turned off and
+  the mic names dropped before the call was separated, so a failed run had already changed them.
+  The call is now separated first; transcript, speaker list and, last, the flag are written only
+  after it succeeds.
+- **Measured:** `cargo test -p fofoca-core` 98 passed (5 ignored); the 3 ignored real-model speaker
+  tests pass on the public `6_speakers.wav`; clippy clean; `npm test` 32 passed; build OK.
+
 ### Not verified yet
 
 - **Acceptance 1's speech-correct %**: it needs `diarize-mix` built from single-speaker WAVs
