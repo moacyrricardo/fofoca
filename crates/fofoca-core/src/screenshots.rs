@@ -325,12 +325,20 @@ pub fn matchable(meta: &MeetingMeta) -> bool {
 }
 
 /// A margin match that belongs to another meeting instead (D2, back-to-back): one whose core
-/// window holds `t`, or whose margin is nearer.
+/// window holds `t`, or whose margin is nearer. On an exact tie the earlier meeting takes it, so a
+/// picture is never matched twice.
 fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[MeetingMeta]) -> bool {
     let mine = margin_distance(meta, t);
+    let earlier = |o: &MeetingMeta| match (parse(&o.started_at), parse(&meta.started_at)) {
+        (Some(a), Some(b)) => a < b || (a == b && o.id < meta.id),
+        _ => false,
+    };
     others.iter().filter(|o| o.id != meta.id && matchable(o)).any(|o| match meeting_time(o, t) {
         Some(Placement { place: Place::During, .. }) => true,
-        Some(_) => margin_distance(o, t) < mine,
+        Some(_) => {
+            let theirs = margin_distance(o, t);
+            theirs < mine || (theirs == mine && earlier(o))
+        }
         // in the other's pause: the file is not this meeting's either way
         None => parse(&o.started_at).is_some_and(|s| t >= s) && ended_at(o).is_some_and(|e| t <= e),
     })
@@ -707,14 +715,15 @@ pub(crate) mod tests {
         write_named(&dir, "2026-12-10 10-30-50", "png"); // A +50 s, B −10 s → B
         write_named(&dir, "2026-12-10 10-31-30", "png"); // A's margin, B's core → B
         write_named(&dir, "2026-12-10 10-29-00", "png"); // A's core, B's margin → A
+        write_named(&dir, "2026-12-10 10-30-30", "png"); // 30 s from both → the earlier meeting, A
         let all = [a.clone(), b.clone()];
         let times = |m: &MeetingMeta| scan_in(&dir, m, &all, "now", &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>();
-        assert_eq!(times(&a), vec!["2026-12-10T10:29:00-03:00", "2026-12-10T10:30:20-03:00"]);
+        assert_eq!(times(&a), vec!["2026-12-10T10:29:00-03:00", "2026-12-10T10:30:20-03:00", "2026-12-10T10:30:30-03:00"]);
         assert_eq!(times(&b), vec!["2026-12-10T10:30:50-03:00", "2026-12-10T10:31:30-03:00"]);
         // an import next door doesn't claim anything
         let mut imported = b.clone();
         imported.imported_from = Some("call.m4a".into());
-        assert_eq!(scan_in(&dir, &a, &[a.clone(), imported], "now", &tz).len(), 4);
+        assert_eq!(scan_in(&dir, &a, &[a.clone(), imported], "now", &tz).len(), 5);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
