@@ -221,15 +221,21 @@ pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepRe
         )));
     }
     // The mic is asked for but can't be separated any more: separate the call anyway and turn
-    // the mic off, so the meeting doesn't stay stuck on a choice it can't honour.
+    // the mic off, so the meeting doesn't stay stuck on a choice it can't honour. Nothing is
+    // changed until the call has been separated: a failed run leaves the choice and the names as
+    // they were.
     let mut note = None;
+    let mut turn_mic_off = false;
+    let mut mic_wav = None;
     if store.load(id)?.meta.separate_mic {
-        if let Some(why) = mic_unavailable(store, id)? {
-            set_separate_mic(store, id, false)?;
-            note = Some(format!("mic not separated: {why}"));
+        match mic_unavailable(store, id)? {
+            Some(why) => {
+                turn_mic_off = true;
+                note = Some(format!("mic not separated: {why}"));
+            }
+            None => mic_wav = Some(dir.join("mic.wav")),
         }
     }
-    let mic_wav = store.load(id)?.meta.separate_mic.then(|| dir.join("mic.wav"));
     let t0 = Instant::now();
     // No speaker cap: the attendee-based one was unreliable and its floor of 4 hid bad clustering
     // (spec 022). Small clusters are folded instead.
@@ -239,9 +245,14 @@ pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepRe
     // Each track on its own: they hold different people, so no voice is matched across them.
     let mic_turns = mic_wav.as_deref().map(turns_of).transpose()?;
     let segments = speakers::assign(&store.base_transcript(id)?, &call_turns, mic_turns.as_deref());
+    // With the mic off, the mic voices aren't on the new lines, so `roster` drops them and their
+    // names. The flag is cleared last: an interrupted run is simply repeated.
     let roster = speakers::roster(&segments, &store.speakers(id));
     store.replace_transcript(id, &segments)?;
     store.save_speakers(id, &roster)?;
+    if turn_mic_off {
+        store.update_meta(id, |m| m.separate_mic = false)?;
+    }
     mark_done(store, id, STEP_SPEAKERS)?;
     let count = |prefix: &str| roster.keys().filter(|k| k.starts_with(prefix)).count();
     Ok(StepResult::Done {
@@ -336,6 +347,31 @@ mod tests {
             assert_eq!(m.speakers["s1"].name.as_deref(), Some("Ana"));
             assert!(!m.meta.separate_mic);
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_run_with_the_mic_gone_changes_nothing() {
+        let (root, store) = scratch("fail-gone");
+        let id = meeting_with(&store, false, true);
+        set_separate_mic(&store, &id, true).unwrap();
+        let segs = [line(0.0, Track::Call, "s1"), line(1.0, Track::You, "m1")];
+        store.replace_transcript(&id, &segs).unwrap();
+        let named = |n: &str| SpeakerInfo { name: Some(n.into()) };
+        store.save_speakers(&id, &[("s1".to_string(), named("Ana")), ("m1".to_string(), named("Bia"))].into()).unwrap();
+        std::fs::remove_file(store.dir(&id).join("mic.wav")).unwrap();
+        // models "present" (only their existence is checked before decoding); system.wav is empty,
+        // so decoding the call fails
+        let mut cfg = Config::default();
+        for (field, name) in [(&mut cfg.diarization.segmentation_model, "seg.onnx"), (&mut cfg.diarization.embedding_model, "emb.onnx")] {
+            *field = root.join(name);
+            std::fs::write(&*field, b"").unwrap();
+        }
+        assert!(separate_speakers(&store, &cfg, &id).is_err());
+        let m = store.load(&id).unwrap();
+        assert!(m.meta.separate_mic, "choice changed by a failed run");
+        assert_eq!(m.speakers["m1"].name.as_deref(), Some("Bia"));
+        assert_eq!(m.segments, segs);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
