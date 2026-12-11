@@ -26,7 +26,7 @@
 //!                                           import a recording made elsewhere (spec 012)
 //! fofoca-cli retention [--dry-run]          delete meeting audio per the [audio] policy
 //! fofoca-cli label <meeting-id> add|rm <label>
-//! fofoca-cli export <id> [--to DIR] [--parts transcript,notes,tasks,audio] [--format md|srt|both] [--zip]
+//! fofoca-cli export <id> [--to DIR] [--parts transcript,notes,tasks,audio,screenshots] [--format md|srt|both] [--zip]
 //!                                           export a meeting to a folder (spec 023)
 //! fofoca-cli calendar <list|add LINK|PATH|remove ID|upcoming [DAYS]|labels ID [LABEL…]>
 //! ```
@@ -576,7 +576,7 @@ fn import(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
 /// every text part the meeting has; audio only when asked for.
 fn export(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
     use fofoca_core::export::{self, ExportOptions, ExportStep, TranscriptFormat};
-    const USAGE: &str = "usage: export <id> [--to DIR] [--parts transcript,notes,tasks,audio] [--format md|srt|both] [--zip]";
+    const USAGE: &str = "usage: export <id> [--to DIR] [--parts transcript,notes,tasks,audio,screenshots] [--format md|srt|both] [--zip]";
     let id = args.first().filter(|a| !a.starts_with("--")).context(USAGE)?;
     let flag = |name: &str| args.iter().position(|a| a == name).map(|i| args.get(i + 1).context(USAGE)).transpose();
     for a in args.iter().skip(1).filter(|a| a.starts_with("--")) {
@@ -591,15 +591,16 @@ fn export(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         Some(other) => bail!("unknown format {other}\n{USAGE}"),
     };
     let dest = flag("--to")?.map(std::path::PathBuf::from).unwrap_or_else(|| cfg.export_dir().0);
-    let mut opts = ExportOptions { transcript: Some(format), notes: true, tasks: true, audio: false, zip: args.iter().any(|a| a == "--zip"), dest };
+    let mut opts = ExportOptions { transcript: Some(format), notes: true, tasks: true, audio: false, screenshots: false, zip: args.iter().any(|a| a == "--zip"), dest };
     match flag("--parts")? {
         Some(list) => {
             let parts: Vec<&str> = list.split(',').map(str::trim).collect();
-            if let Some(bad) = parts.iter().find(|p| !["transcript", "notes", "tasks", "audio"].contains(p)) {
+            if let Some(bad) = parts.iter().find(|p| !["transcript", "notes", "tasks", "audio", "screenshots"].contains(p)) {
                 bail!("unknown part {bad}\n{USAGE}");
             }
             opts.transcript = parts.contains(&"transcript").then_some(format);
             (opts.notes, opts.tasks, opts.audio) = (parts.contains(&"notes"), parts.contains(&"tasks"), parts.contains(&"audio"));
+            opts.screenshots = parts.contains(&"screenshots");
         }
         None => {
             let p = export::plan(store, cfg, id, &opts)?.parts;
