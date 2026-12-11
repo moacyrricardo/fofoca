@@ -337,9 +337,22 @@ are kept on Done.
   Portuguese, RFC 3339 and RFC 2822. A time without an offset is skipped.
 - **D2:** when a picture is exactly as far from one meeting's end as from the next one's start,
   the **earlier** meeting takes it. Found in the eval; before that fix both meetings matched it.
+- **D2, a meeting still recording (review fix):** only finished meetings used to claim pictures.
+  So a meeting opened while the next call was recording took that call's early pictures, and
+  the stop scan took them as well: both matched. Now an unfinished meeting that isn't an import
+  and started less than **12 h** ago counts as recording. It claims every picture from its start,
+  plus its own 1-min margin before it on the nearer-margin rule. Its end isn't known yet
+  (`duration_s` is written only at Stop). An older unfinished meeting never stopped cleanly and
+  claims nothing, so it can't swallow later calls' margin pictures.
 - **D5 / D6:** when the folder is missing (e.g. unmounted), the list is left as it is instead of
   dropping every item, so choices aren't lost. Single files that are gone are still dropped.
-  Items from a previously set folder stay while their files exist. No `screenshots.json` is
+  Items from a previously set folder stay while their files exist. **On a re-scan, an item the
+  user hasn't chosen that the scan no longer matches is dropped** when it's in the scanned folder,
+  so a picture another meeting has since claimed leaves this one. Items chosen Keep or Leave out
+  are never dropped, and Done gives every reviewed picture a choice. A picture taken in the
+  minute before the next call starts can still stay with the earlier meeting. That happens if the
+  earlier meeting was scanned before the next call existed and the user chose it before the next
+  call's scan. No `screenshots.json` is
   written for a meeting where nothing ever matched. Since the eval fix, the file isn't rewritten
   when a re-scan changes nothing.
 - **D10:** the default folder is `<XDG pictures dir>/Screenshots`, which is `~/Pictures/Screenshots`
@@ -358,7 +371,9 @@ are kept on Done.
 
 ### What was measured and checked
 
-- `cargo test -p fofoca-core`: 104 passed (17 new). `npm test`: 32 passed (10 new). Clippy and
+- `cargo test -p fofoca-core`: 106 passed (19 new, two of them from the review fix: a meeting
+  scanned while the next one records, with the control order; and the re-scan dropping what a
+  recording meeting claimed). `npm test`: 32 passed (10 new). Clippy and
   `svelte-check` have no warnings. All fixtures are invented: PNGs written byte by byte in temp
   folders, and generated SVG pictures in the fake backend.
 - **Browser preview only** (fake backend, headless Chromium): each route was rendered and compared
