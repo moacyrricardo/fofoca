@@ -41,6 +41,10 @@ pub fn assign(segments: &[Segment], call: &[Turn], mic: Option<&[Turn]>) -> Vec<
             (Track::Call, _) => split(seg, call, key, &mut out),
         }
     }
+    // Splitting a line can put its later pieces after lines of the other track that start earlier
+    // (overlapping speech). Replay and export expect start order; the sort is stable, so lines that
+    // start together keep their order.
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
     out
 }
 
@@ -198,6 +202,20 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:#?}");
         assert_eq!(out[0].speaker.as_deref(), Some(YOU));
         assert_eq!(out[1].speaker.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn split_pieces_stay_in_time_order_with_overlapping_tracks() {
+        // a mic line over 0–8 s split at 4 s, and a call line starting at 2 s during it
+        let you = seg(0.0, 8.0, "um dois três quatro cinco seis sete oito", Track::You);
+        let call = seg(2.0, 3.0, "sim", Track::Call);
+        let mic = [Turn { start: 0.0, end: 4.0, speaker: 1 }, Turn { start: 4.0, end: 8.0, speaker: 2 }];
+        let call_turns = [Turn { start: 2.0, end: 3.0, speaker: 1 }];
+        let out = assign(&[you, call], &call_turns, Some(&mic));
+        let starts: Vec<f64> = out.iter().map(|s| s.start).collect();
+        assert!(starts.windows(2).all(|w| w[0] <= w[1]), "out of order: {starts:?}");
+        let who: Vec<_> = out.iter().map(|s| s.speaker.as_deref().unwrap()).collect();
+        assert_eq!(who, ["m1", "s1", "m2"]);
     }
 
     #[test]
