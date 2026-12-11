@@ -223,6 +223,22 @@ fn set_audio_policy(state: State<AppState>, audio: fofoca_core::config::AudioCon
     storage(state)
 }
 
+/// Native folder picker, starting at `start` when it exists, with `title` on the window. Used by
+/// the export dialog (spec 023) and the screenshots folder setting (spec 027).
+#[tauri::command]
+async fn pick_folder(app: AppHandle, start: Option<String>, title: Option<String>) -> CmdResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut d = app.dialog().file().set_title(title.unwrap_or_else(|| "Choose a folder".into()));
+        if let Some(dir) = start.map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
+            d = d.set_directory(dir);
+        }
+        d.blocking_pick_folder().and_then(|f| f.into_path().ok()).map(|p| p.display().to_string())
+    })
+    .await
+    .map_err(err)
+}
+
 /// Native file picker for an audio/video file to import (spec 012).
 #[tauri::command]
 async fn pick_recording(app: AppHandle) -> CmdResult<Option<String>> {
@@ -550,7 +566,7 @@ pub fn run() {
             storage,
             set_audio_policy,
             pick_recording,
-            export::pick_export_folder,
+            pick_folder,
             export::export_plan,
             export::export_meeting,
             export::cancel_export,

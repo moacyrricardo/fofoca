@@ -169,7 +169,7 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       }, 600 + i * 1100));
       return meta as T;
     }
-    case "pick_export_folder": return "/home/you/Desktop" as T;
+    case "pick_folder": return (args?.title === "Screenshots folder" ? "/home/you/Pictures" : "/home/you/Desktop") as T;
     case "export_plan": return fakePlan(String(args?.id), args?.options as ExportOptions) as T;
     case "export_meeting": fakeExport(String(args?.id), args?.options as ExportOptions); return undefined as T;
     case "cancel_export": if (exporting) exporting.cancelled = true; return undefined as T;

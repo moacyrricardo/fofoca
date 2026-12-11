@@ -46,8 +46,9 @@ export const api = {
   pickRecording: () => call<string | null>("pick_recording"),
   importRecording: (path: string, title: string | null = null, labels: string[] = []) => call<MeetingMeta>("import_recording", { path, title, labels }),
   setAudioPolicy: (audio: AudioConfig) => call<StorageView>("set_audio_policy", { audio }),
+  /** Native folder picker (the export dialog, spec 023; the screenshots folder, spec 027). */
+  pickFolder: (start: string | null, title: string | null = null) => call<string | null>("pick_folder", { start, title }),
   /** Meeting export (spec 023). */
-  pickExportFolder: (start: string | null) => call<string | null>("pick_export_folder", { start }),
   exportPlan: (id: string, options: ExportOptions) => call<ExportPlan>("export_plan", { id, options }),
   exportMeeting: (id: string, options: ExportOptions) => call<void>("export_meeting", { id, options }),
   cancelExport: () => call<void>("cancel_export"),
