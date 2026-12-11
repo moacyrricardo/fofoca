@@ -180,22 +180,27 @@ pub fn set_separate_mic(store: &Store, id: &str, on: bool) -> Result<()> {
 }
 
 /// Put the mic lines back on You and forget the mic voices (`m…` keys) and their names. Call
-/// voices and their names are untouched.
+/// voices and their names are untouched. Safe to repeat: the speaker list is cleaned even when no
+/// line carries a mic key any more (e.g. after `transcript use live`), and a retry after a failure
+/// finishes the job.
 fn drop_mic_voices(store: &Store, id: &str) -> Result<()> {
     let segments = store.load(id)?.segments;
-    if !segments.iter().any(|s| s.speaker.as_deref().is_some_and(speakers::is_mic_key)) {
-        return Ok(());
+    if segments.iter().any(|s| s.speaker.as_deref().is_some_and(speakers::is_mic_key)) {
+        let segments: Vec<Segment> = segments
+            .into_iter()
+            .map(|s| match s.speaker.as_deref() {
+                Some(k) if speakers::is_mic_key(k) => Segment { speaker: Some(speakers::YOU.into()), ..s },
+                _ => s,
+            })
+            .collect();
+        store.replace_transcript(id, &segments)?;
     }
-    let segments: Vec<Segment> = segments
-        .into_iter()
-        .map(|s| match s.speaker.as_deref() {
-            Some(k) if speakers::is_mic_key(k) => Segment { speaker: Some(speakers::YOU.into()), ..s },
-            _ => s,
-        })
-        .collect();
-    let roster = speakers::roster(&segments, &store.speakers(id));
-    store.replace_transcript(id, &segments)?;
-    store.save_speakers(id, &roster)?;
+    let mut roster = store.speakers(id);
+    let before = roster.len();
+    roster.retain(|k, _| !speakers::is_mic_key(k));
+    if roster.len() != before {
+        store.save_speakers(id, &roster)?;
+    }
     Ok(())
 }
 
@@ -311,6 +316,26 @@ mod tests {
         assert_eq!(who, ["s1", speakers::YOU, speakers::YOU]);
         assert_eq!(m.speakers.keys().collect::<Vec<_>>(), ["s1"]);
         assert_eq!(m.speakers["s1"].name.as_deref(), Some("Ana"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn turning_the_mic_off_drops_mic_names_even_with_no_mic_lines_left() {
+        let (root, store) = scratch("off-nolines");
+        let id = meeting_with(&store, false, true);
+        set_separate_mic(&store, &id, true).unwrap();
+        // the transcript was switched back to lines without mic voices (e.g. `transcript use live`)
+        store.replace_transcript(&id, &[line(0.0, Track::Call, "s1"), line(1.0, Track::You, speakers::YOU)]).unwrap();
+        let named = |n: &str| SpeakerInfo { name: Some(n.into()) };
+        store.save_speakers(&id, &[("s1".to_string(), named("Ana")), ("m1".to_string(), named("Bia"))].into()).unwrap();
+        for _ in 0..2 {
+            // the second run is a retry: same result, no error
+            set_separate_mic(&store, &id, false).unwrap();
+            let m = store.load(&id).unwrap();
+            assert_eq!(m.speakers.keys().collect::<Vec<_>>(), ["s1"]);
+            assert_eq!(m.speakers["s1"].name.as_deref(), Some("Ana"));
+            assert!(!m.meta.separate_mic);
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
