@@ -12,7 +12,7 @@ const files: PlannedFile[] = [
   { part: "audio", path: "audio/mic.wav", bytes: 21_500_000 },
   { part: "audio", path: "audio/call.wav", bytes: 21_600_000 },
 ];
-const parts: ExportParts = { transcript_lines: 64, notes: "checked", tasks: 3, audio_tracks: 2, audio_deleted_at: null, imported: false };
+const parts: ExportParts = { transcript_lines: 64, notes: "checked", tasks: 3, audio_tracks: 2, audio_deleted_at: null, imported: false, screenshots_kept: 0 };
 const sel = { ...defaults(parts) };
 
 test("sizes read like a file manager's", () => {
@@ -24,10 +24,10 @@ test("sizes read like a file manager's", () => {
 });
 
 test("defaults: the text parts the meeting has, no audio, no zip", () => {
-  assert.deepEqual(defaults(parts), { transcript: true, format: "markdown", notes: true, tasks: true, audio: false, zip: false });
-  assert.deepEqual(defaults({ ...parts, transcript_lines: 0, notes: null, tasks: 0 }), { transcript: false, format: "markdown", notes: false, tasks: false, audio: false, zip: false });
-  assert.deepEqual(everything("/d"), { transcript: "both", notes: true, tasks: true, audio: true, zip: false, dest: "/d" });
-  assert.deepEqual(options({ ...sel, transcript: false, zip: true }, "/d"), { transcript: null, notes: true, tasks: true, audio: false, zip: true, dest: "/d" });
+  assert.deepEqual(defaults(parts), { transcript: true, format: "markdown", notes: true, tasks: true, audio: false, screenshots: false, zip: false });
+  assert.deepEqual(defaults({ ...parts, transcript_lines: 0, notes: null, tasks: 0 }), { transcript: false, format: "markdown", notes: false, tasks: false, audio: false, screenshots: false, zip: false });
+  assert.deepEqual(everything("/d"), { transcript: "both", notes: true, tasks: true, audio: true, screenshots: true, zip: false, dest: "/d" });
+  assert.deepEqual(options({ ...sel, transcript: false, zip: true }, "/d"), { transcript: null, notes: true, tasks: true, audio: false, screenshots: false, zip: true, dest: "/d" });
   assert.deepEqual(options({ ...sel, format: "srt" }, "/d").transcript, "srt");
 });
 
@@ -101,4 +101,23 @@ test("audio description and folder names", () => {
   assert.equal(audioWhat([{ part: "audio", path: "audio/cliente.wav", bytes: 1 }], true), "the imported recording, as WAV");
   assert.equal(baseName("/home/you/Documentos/fo-foca/2026-11-20 Sync (2)"), "2026-11-20 Sync (2)");
   assert.equal(baseName("C:\\x\\F\\"), "F");
+});
+
+test("screenshots: off by default, picked by their switch, their own folder in the tree", () => {
+  const withShots: PlannedFile[] = [...files, { part: "screenshot", path: "screenshots/09-45.png", bytes: 145_000 }, { part: "screenshot", path: "screenshots/after.png", bytes: 98_000 }];
+  assert.equal(defaults({ ...parts, screenshots_kept: 2 }).screenshots, false);
+  const s = { ...sel, audio: true, screenshots: true };
+  assert.deepEqual(picked(withShots, { ...sel, screenshots: true }).map((f) => f.path).slice(-2), ["screenshots/09-45.png", "screenshots/after.png"]);
+  assert.equal(picked(withShots, sel).some((f) => f.part === "screenshot"), false);
+  assert.equal(partBytes(withShots, "screenshots", "markdown"), 243_000);
+  assert.equal(options(s, "/d").screenshots, true);
+  const t = tree("~/fo-foca", "2026-11-20 Sync", picked(withShots, s), false);
+  assert.deepEqual(t.map((l) => l.prefix + l.name).slice(5), [
+    "   ├─ audio/",
+    "   │  ├─ mic.wav",
+    "   │  └─ call.wav",
+    "   └─ screenshots/",
+    "      ├─ 09-45.png",
+    "      └─ after.png",
+  ]);
 });

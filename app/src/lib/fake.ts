@@ -1,7 +1,7 @@
 // Scripted stand-in for the Rust backend, used only outside Tauri (browser preview).
 
 import { normalizeLabels } from "./format";
-import type { DownloadEvent, ExportEvent, ExportOptions, ExportPlan, JobEvent, ModelsView, PlannedFile, Workflow, WorkflowView } from "./types";
+import type { DownloadEvent, ExportEvent, ExportOptions, ExportPlan, JobEvent, ModelsView, PlannedFile, ShotChoice, ShotItem, ShotSettings, ShotView, Workflow, WorkflowView } from "./types";
 import type { CalendarEvent, CalendarSettings, ConfigView, Meeting, MeetingMeta, Segment, SessionEvent } from "./types";
 
 const LINES: [string, "you" | "call"][] = [
@@ -168,6 +168,26 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
         jobListener?.({ meeting_id: id, step, progress });
       }, 600 + i * 1100));
       return meta as T;
+    }
+    case "meeting_screenshots": return shotView(String(args?.id)) as T;
+    case "set_screenshot_choice": {
+      const it = shotsOf(String(args?.id))?.items[Number(args?.n)];
+      if (!it) throw new Error("that screenshot isn't listed for this meeting any more");
+      it.choice = (args?.choice as ShotChoice | null) ?? null;
+      return shotView(String(args?.id)) as T;
+    }
+    case "keep_all_screenshots": shotsOf(String(args?.id))?.items.forEach((i) => (i.choice = "keep")); return shotView(String(args?.id)) as T;
+    case "finish_screenshot_review": {
+      const l = shotsOf(String(args?.id));
+      if (l) { l.items.forEach((i) => (i.choice ??= i.suggestion && !i.suggestion.keep ? "leave_out" : "keep")); l.reviewed_at = new Date().toISOString(); }
+      return shotView(String(args?.id)) as T;
+    }
+    case "screenshot_settings": return { ...shotSettings } as T;
+    case "set_screenshot_settings": {
+      const dir = String(args?.dir ?? "").replace(/^\/home\/you/, "~") || shotSettings.default_dir;
+      const other = dir !== shotSettings.default_dir;
+      shotSettings = { ...shotSettings, enabled: Boolean(args?.enabled), dir, exists: true, count: other ? 48 : 128, newest: other ? "2026-12-08T11:20:00-03:00" : at(14, 42) };
+      return { ...shotSettings } as T;
     }
     case "pick_folder": return (args?.title === "Screenshots folder" ? "/home/you/Pictures" : "/home/you/Desktop") as T;
     case "export_plan": return fakePlan(String(args?.id), args?.options as ExportOptions) as T;
@@ -362,6 +382,65 @@ function fakeDownload(id: string) {
   }, 250);
 }
 
+// Meeting screenshots (spec 027): generated pictures (shapes, never real screenshots), one
+// meeting waiting for review, one reviewed (one picture left out), one with none.
+function svg(inner: string, bg = "#e9eef2"): string {
+  return "data:image/svg+xml;utf8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200"><rect width="320" height="200" fill="${bg}"/>${inner}</svg>`);
+}
+const PICS = {
+  bars: () => {
+    let s = '<rect x="20" y="18" width="150" height="12" rx="3" fill="#3d5a73"/><rect x="20" y="36" width="90" height="7" rx="3" fill="#9fb3c3"/>';
+    [60, 95, 72, 120, 140, 105].forEach((h, i) => { s += `<rect x="${40 + i * 42}" y="${180 - h}" width="26" height="${h}" rx="3" fill="${i === 4 ? "#fd8f6e" : "#64bfc4"}"/>`; });
+    return svg(s + '<rect x="30" y="180" width="270" height="2" fill="#9fb3c3"/>');
+  },
+  grid: () => {
+    let s = '<rect x="0" y="0" width="320" height="22" fill="#cfd9e1"/>';
+    for (let r = 0; r < 9; r++) for (let c = 0; c < 6; c++) s += `<rect x="${8 + c * 52}" y="${30 + r * 18}" width="${c === 0 ? 46 : 40}" height="8" rx="2" fill="${r === 3 && c > 2 ? "#f3c56b" : "#a8b8c6"}"/>`;
+    return svg(s);
+  },
+  board: () => {
+    let s = "";
+    ["#64bfc4", "#f6a27f", "#7fd69a"].forEach((col, i) => {
+      s += `<rect x="${14 + i * 102}" y="14" width="94" height="172" rx="8" fill="#d6dee5"/><rect x="${22 + i * 102}" y="22" width="60" height="8" rx="3" fill="#56708a"/>`;
+      for (let k = 0; k < 3 - (i % 2); k++) s += `<rect x="${22 + i * 102}" y="${40 + k * 44}" width="78" height="36" rx="5" fill="#fff"/><rect x="${28 + i * 102}" y="${48 + k * 44}" width="44" height="6" rx="3" fill="${col}"/>`;
+    });
+    return svg(s);
+  },
+  diagram: () => svg('<rect x="24" y="70" width="70" height="44" rx="8" fill="#64bfc4"/><rect x="126" y="30" width="70" height="44" rx="8" fill="#9fb3c3"/><rect x="126" y="112" width="70" height="44" rx="8" fill="#9fb3c3"/><rect x="228" y="70" width="70" height="44" rx="8" fill="#fd8f6e"/><path d="M94 92 L126 52 M94 92 L126 134 M196 52 L228 92 M196 134 L228 92" stroke="#3d5a73" stroke-width="3" fill="none"/>'),
+  chat: () => {
+    let s = '<rect x="0" y="0" width="86" height="200" fill="#cfd9e1"/>';
+    for (let i = 0; i < 5; i++) s += `<circle cx="22" cy="${24 + i * 36}" r="11" fill="#9fb3c3"/><rect x="40" y="${18 + i * 36}" width="36" height="6" rx="3" fill="#7e9cab"/>`;
+    [[110, 24, 120, "#fff"], [170, 62, 130, "#bfe6e8"], [110, 100, 90, "#fff"], [150, 138, 150, "#bfe6e8"]].forEach((b) => { s += `<rect x="${b[0]}" y="${b[1]}" width="${b[2]}" height="28" rx="12" fill="${b[3]}"/>`; });
+    return svg(s);
+  },
+  slide: () => svg('<rect x="0" y="0" width="320" height="200" fill="#1d3b55"/><rect x="28" y="40" width="200" height="16" rx="4" fill="#eaf3f6"/><rect x="28" y="66" width="140" height="9" rx="4" fill="#a9c4d0"/><circle cx="250" cy="130" r="40" fill="#64bfc4"/><path d="M250 130 L250 90 A40 40 0 0 1 288 142 Z" fill="#fd8f6e"/><rect x="28" y="110" width="120" height="7" rx="3" fill="#7e9cab"/><rect x="28" y="124" width="100" height="7" rx="3" fill="#7e9cab"/><rect x="28" y="138" width="110" height="7" rx="3" fill="#7e9cab"/>'),
+};
+type FakeShot = Omit<ShotItem, "n">;
+const fakeShots: Record<string, { reviewed_at: string | null; items: FakeShot[] }> = {};
+function addShots(id: string, reviewed: boolean, list: [number, ShotItem["place"], keyof typeof PICS, ShotItem["source"], ShotChoice | null, number?][]) {
+  const m = meetings.find((x) => x.meta.id === id)!;
+  const start = Date.parse(m.meta.started_at);
+  fakeShots[id] = {
+    reviewed_at: reviewed ? new Date(start + (m.meta.duration_s + 600) * 1000).toISOString() : null,
+    items: list.map(([at_s, place, pic, source, choice, wall]) => ({
+      url: PICS[pic](), taken_at: new Date(start + (wall ?? at_s) * 1000).toISOString(), at_s, place, source, choice, suggestion: null,
+    })),
+  };
+}
+// Meeting 1 (lines every 8 s): waiting for review — one just before, four during.
+addShots("2026-11-19-140200", false, [[0, "before", "chat", "name", null, -40], [14, "during", "slide", "name", null], [30, "during", "bars", "name", null], [47, "during", "grid", "png", null], [63, "during", "board", "name", null]]);
+// Meeting 2: reviewed — one kept, one left out, one just after.
+addShots("2026-11-18-103000", true, [[5, "during", "diagram", "name", "keep"], [12, "during", "chat", "created", "leave_out"], [1920, "after", "board", "name", "keep", 2030]]);
+const shotsOf = (id: string) => fakeShots[id];
+function shotView(id: string): ShotView {
+  const l = shotsOf(id);
+  const enabled = shotSettings.enabled;
+  if (!l) return { items: [], reviewed: false, pending: 0, enabled };
+  const pending = l.reviewed_at ? 0 : l.items.filter((i) => !i.choice).length; // fakes are never re-scanned
+  return { items: l.items.map((i, n) => ({ ...i, n })), reviewed: !!l.reviewed_at, pending, enabled };
+}
+let shotSettings: ShotSettings = { enabled: true, dir: "~/Pictures/Screenshots", default_dir: "~/Pictures/Screenshots", exists: true, count: 128, newest: at(14, 42) };
+
 // Meeting export (spec 023): plans from the fake meetings, a scripted run with progress and cancel.
 const takenFolders = new Set<string>();
 let exporting: { cancelled: boolean } | null = null;
@@ -383,21 +462,25 @@ function fakePlan(id: string, o: ExportOptions): ExportPlan {
   const audio = !m.meta.audio_deleted_at && m.meta.finished && m.segments.length > 0;
   const stem = m.meta.imported_from?.replace(/\.[^.]*$/, "");
   const track = Math.round(m.meta.duration_s * 32_000); // 16 kHz, 16-bit mono
+  const shots = (shotsOf(id)?.items ?? []).filter((i) => i.choice !== "leave_out");
+  const mm = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}-${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  const shotFiles: PlannedFile[] = shots.map((i, k) => ({ part: "screenshot", path: `screenshots/${i.place === "during" ? mm(i.at_s) : i.place}.png`, bytes: 98_000 + k * 21_000 }));
   const all: PlannedFile[] = [
     { part: "transcript_md", path: "transcript.md", bytes: 240 + m.segments.reduce((t, s) => t + s.text.length + 24, 0) },
     { part: "transcript_srt", path: "transcript.srt", bytes: m.segments.reduce((t, s) => t + s.text.length + 48, 0) },
     ...(notes ? [{ part: "notes" as const, path: "notes.md", bytes: notes === "checked" ? 1_400 : 300 + (final?.text.length ?? 0) }] : []),
     ...(tasks ? [{ part: "tasks" as const, path: "tasks.md", bytes: 260 + tasks * 70 }] : []),
     ...(audio ? (stem ? [{ part: "audio" as const, path: `audio/${stem}.wav`, bytes: track }] : [{ part: "audio" as const, path: "audio/mic.wav", bytes: track }, { part: "audio" as const, path: "audio/call.wav", bytes: track + 4_000 }]) : []),
+    ...shotFiles,
   ];
   const files = all.filter((f) =>
     f.part === "transcript_md" ? o.transcript === "markdown" || o.transcript === "both"
     : f.part === "transcript_srt" ? o.transcript === "srt" || o.transcript === "both"
-    : f.part === "notes" ? o.notes : f.part === "tasks" ? o.tasks : o.audio);
+    : f.part === "notes" ? o.notes : f.part === "tasks" ? o.tasks : f.part === "screenshot" ? o.screenshots : o.audio);
   return {
     dest: o.dest, dest_display: o.dest.replace(/^\/home\/you/, "~"), folder_name: name, folder: `${o.dest}/${name}`,
     zip: o.zip ? `${o.dest}/${name}.zip` : null, files,
-    parts: { transcript_lines: m.segments.length, notes, tasks, audio_tracks: audio ? (stem ? 1 : 2) : 0, audio_deleted_at: m.meta.audio_deleted_at ?? null, imported: !!stem },
+    parts: { transcript_lines: m.segments.length, notes, tasks, audio_tracks: audio ? (stem ? 1 : 2) : 0, audio_deleted_at: m.meta.audio_deleted_at ?? null, imported: !!stem, screenshots_kept: shots.length },
   };
 }
 
@@ -414,7 +497,7 @@ function fakeExport(id: string, o: ExportOptions) {
   let done = 0;
   for (const f of plan.files) {
     const n = f.part === "audio" ? 4 : 1;
-    for (let i = 0; i < n; i++) { ticks.push({ step: f.part === "audio" ? "copying" : "writing", file: f.path, done }); done += f.bytes / n; }
+    for (let i = 0; i < n; i++) { ticks.push({ step: f.part === "audio" || f.part === "screenshot" ? "copying" : "writing", file: f.path, done }); done += f.bytes / n; }
   }
   if (o.zip) for (let i = 0; i < 4; i++) { ticks.push({ step: "zipping", file: `${plan.folder_name}.zip`, done }); done += sum / 4; }
   const emit = (e: Partial<ExportEvent> & Pick<ExportEvent, "state">) =>

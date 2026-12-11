@@ -7,7 +7,7 @@ export interface Word { start: number; end: number; text: string; p: number }
 export interface Segment { start: number; end: number; text: string; track: Track; words: Word[]; speaker?: string | null }
 export interface SpeakerInfo { name?: string | null }
 export interface Summary { kind: "partial" | "final"; at_s: number; text: string; model: string; gen_tokens_per_s: number }
-export interface MeetingMeta { id: string; title: string; started_at: string; duration_s: number; finished: boolean; attendees?: string[]; labels?: string[]; calendar_uid?: string; pauses?: Pause[]; steps_done?: string[]; processed?: boolean; keep_audio?: boolean | null; audio_deleted_at?: string | null; imported_from?: string | null }
+export interface MeetingMeta { id: string; title: string; started_at: string; duration_s: number; ended_at?: string | null; finished: boolean; attendees?: string[]; labels?: string[]; calendar_uid?: string; pauses?: Pause[]; steps_done?: string[]; processed?: boolean; keep_audio?: boolean | null; audio_deleted_at?: string | null; imported_from?: string | null }
 export interface Pause { at_s: number; from: string; to: string | null }
 export interface Meeting { meta: MeetingMeta; segments: Segment[]; summaries: Summary[]; speakers?: Record<string, SpeakerInfo>; notes?: Notes | null }
 /** Grounded notes (spec 005): every item cites transcript line start times (s). */
@@ -76,15 +76,25 @@ export interface DownloadEvent { id: string; done: number; total: number; state:
 
 /** Meeting export (spec 023). */
 export type TranscriptFormat = "markdown" | "srt" | "both";
-export interface ExportOptions { transcript: TranscriptFormat | null; notes: boolean; tasks: boolean; audio: boolean; zip: boolean; dest: string }
-export type FilePart = "transcript_md" | "transcript_srt" | "notes" | "tasks" | "audio";
+export interface ExportOptions { transcript: TranscriptFormat | null; notes: boolean; tasks: boolean; audio: boolean; screenshots: boolean; zip: boolean; dest: string }
+export type FilePart = "transcript_md" | "transcript_srt" | "notes" | "tasks" | "audio" | "screenshot";
 export interface PlannedFile { part: FilePart; path: string; bytes: number }
-export interface ExportParts { transcript_lines: number; notes: "checked" | "summary" | null; tasks: number; audio_tracks: number; audio_deleted_at: string | null; imported: boolean }
+export interface ExportParts { transcript_lines: number; notes: "checked" | "summary" | null; tasks: number; audio_tracks: number; audio_deleted_at: string | null; imported: boolean; screenshots_kept: number }
 export interface ExportPlan { dest: string; dest_display: string; folder_name: string; folder: string; zip: string | null; files: PlannedFile[]; parts: ExportParts }
 export interface ExportEvent {
   meeting_id: string; state: "running" | "done" | "failed" | "cancelled"; step: "writing" | "copying" | "zipping" | null;
   file: string; done: number; total: number; folder: string | null; zip: string | null; error: string | null;
 }
+
+/** Meeting screenshots (spec 027). */
+export type ShotPlace = "before" | "during" | "after";
+export type ShotSource = "name" | "png" | "created" | "modified";
+export type ShotChoice = "keep" | "leave_out";
+/** Auto-triage (phase 2); always null in phase 1. */
+export interface ShotSuggestion { keep: boolean; reason: string; model: string; at: string }
+export interface ShotItem { n: number; url: string; taken_at: string; at_s: number; place: ShotPlace; source: ShotSource; choice: ShotChoice | null; suggestion: ShotSuggestion | null }
+export interface ShotView { items: ShotItem[]; reviewed: boolean; pending: number; enabled: boolean }
+export interface ShotSettings { enabled: boolean; dir: string; default_dir: string; exists: boolean; count: number; newest: string | null }
 
 export interface ConfigView {
   path: string;

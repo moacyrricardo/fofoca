@@ -15,7 +15,7 @@
   let dest = $state("");
   let remembered = $state(false);
   let chosen = $state(false);
-  let sel = $state<Selection>({ transcript: true, format: "markdown", notes: true, tasks: true, audio: false, zip: false });
+  let sel = $state<Selection>({ transcript: true, format: "markdown", notes: true, tasks: true, audio: false, screenshots: false, zip: false });
   let progress = $state<ExportEvent | null>(null);
   let result = $state<{ folder: string; zip: string | null } | null>(null);
   let opened = $state(false);

@@ -1,7 +1,7 @@
 // Backend bridge. Inside Tauri it calls the Rust commands; in a plain browser (`npm run dev`
 // without Tauri) it falls back to a scripted fake so the UI can be developed and screenshotted.
 
-import type { AudioConfig, DownloadEvent, ExportEvent, ExportOptions, ExportPlan, TaskItem, ModelSetting, ModelsView, Workflow, WorkflowView, JobEvent, StorageView, CalendarSettings, CalendarSource, ConfigView, LabelCount, Meeting, MeetingMeta, SessionEvent, Upcoming } from "./types";
+import type { ShotChoice, ShotSettings, ShotView, AudioConfig, DownloadEvent, ExportEvent, ExportOptions, ExportPlan, TaskItem, ModelSetting, ModelsView, Workflow, WorkflowView, JobEvent, StorageView, CalendarSettings, CalendarSource, ConfigView, LabelCount, Meeting, MeetingMeta, SessionEvent, Upcoming } from "./types";
 import * as fake from "./fake";
 import type { TrackUrls } from "./player.svelte";
 
@@ -53,6 +53,13 @@ export const api = {
   exportMeeting: (id: string, options: ExportOptions) => call<void>("export_meeting", { id, options }),
   cancelExport: () => call<void>("cancel_export"),
   openExportFolder: (path: string) => call<void>("open_export_folder", { path }),
+  /** Meeting screenshots (spec 027): the list re-scans the folder first. */
+  meetingScreenshots: (id: string) => call<ShotView>("meeting_screenshots", { id }),
+  setScreenshotChoice: (id: string, n: number, choice: ShotChoice | null) => call<ShotView>("set_screenshot_choice", { id, n, choice }),
+  keepAllScreenshots: (id: string) => call<ShotView>("keep_all_screenshots", { id }),
+  finishScreenshotReview: (id: string) => call<ShotView>("finish_screenshot_review", { id }),
+  screenshotSettings: () => call<ShotSettings>("screenshot_settings"),
+  setScreenshotSettings: (enabled: boolean, dir: string) => call<ShotSettings>("set_screenshot_settings", { enabled, dir }),
   activeSession: () => call<MeetingMeta | null>("active_session"),
   start: (title: string, attendees: string[] = [], labels: string[] = [], calendarUid: string | null = null) =>
     call<MeetingMeta>("start_session", { title, attendees, labels, calendarUid }),
