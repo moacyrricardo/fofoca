@@ -1,3 +1,6 @@
+Status: doing
+Branch: moacyrricardo/spec-027-meeting-screenshots-build
+
 # 027 — Meeting screenshots
 
 > **Design reference:** [`027-assets/screenshots-mock.html`](027-assets/screenshots-mock.html), the
