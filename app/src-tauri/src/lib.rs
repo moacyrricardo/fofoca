@@ -1,6 +1,7 @@
 //! Tauri shell: exposes fofoca-core to the UI as commands and forwards session events.
 
 mod export;
+mod screenshots;
 mod settings;
 mod tray;
 
@@ -571,6 +572,12 @@ pub fn run() {
             export::export_meeting,
             export::cancel_export,
             export::open_export_folder,
+            screenshots::meeting_screenshots,
+            screenshots::set_screenshot_choice,
+            screenshots::keep_all_screenshots,
+            screenshots::finish_screenshot_review,
+            screenshots::screenshot_settings,
+            screenshots::set_screenshot_settings,
             import_recording,
             retranscribe,
             active_session,
