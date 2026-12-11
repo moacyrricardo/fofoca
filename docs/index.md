@@ -126,10 +126,10 @@ Follows [`specs/CATALOG.md`](https://github.com/moacyrricardo/fofoca/blob/main/s
 - ✓ Tray icon: start, stop, show / hide (017)
 - ✓ Export a meeting: transcript, notes, tasks, audio (023)
 - ☐ Live transcript per track during the call (018)
+- ☐ Screenshots taken during a call, reviewed and shown with the meeting and in replay (027)
 - ☐ Auto setup: hardware probe, layout planner, first-run benchmark (002)
 - ☐ Engines bundled in the package; then Windows and macOS (006)
 - ? Local MCP server so assistants can read your meetings (008)
-- ? Screenshots taken during a call, shown with the meeting (027)
 
 ## Footer
 
