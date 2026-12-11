@@ -3,20 +3,21 @@
 
 import type { ExportEvent, ExportOptions, ExportParts, ExportPlan, PlannedFile, TranscriptFormat } from "./types";
 
-export interface Selection { transcript: boolean; format: TranscriptFormat; notes: boolean; tasks: boolean; audio: boolean; zip: boolean }
+export interface Selection { transcript: boolean; format: TranscriptFormat; notes: boolean; tasks: boolean; audio: boolean; screenshots: boolean; zip: boolean }
 
 /** Options that ask for everything, so the plan lists every file the meeting can export. */
 export function everything(dest: string): ExportOptions {
-  return { transcript: "both", notes: true, tasks: true, audio: true, zip: false, dest };
+  return { transcript: "both", notes: true, tasks: true, audio: true, screenshots: true, zip: false, dest };
 }
 
-/** What the dialog opens with: every text part the meeting has; audio and zip off. */
+/** What the dialog opens with: every text part the meeting has; audio, screenshots and zip off
+ *  (copies of files are made only when asked). */
 export function defaults(parts: ExportParts): Selection {
-  return { transcript: parts.transcript_lines > 0, format: "markdown", notes: parts.notes !== null, tasks: parts.tasks > 0, audio: false, zip: false };
+  return { transcript: parts.transcript_lines > 0, format: "markdown", notes: parts.notes !== null, tasks: parts.tasks > 0, audio: false, screenshots: false, zip: false };
 }
 
 export function options(sel: Selection, dest: string): ExportOptions {
-  return { transcript: sel.transcript ? sel.format : null, notes: sel.notes, tasks: sel.tasks, audio: sel.audio, zip: sel.zip, dest };
+  return { transcript: sel.transcript ? sel.format : null, notes: sel.notes, tasks: sel.tasks, audio: sel.audio, screenshots: sel.screenshots, zip: sel.zip, dest };
 }
 
 /** The planned files the selection picks. */
@@ -28,6 +29,7 @@ export function picked(files: PlannedFile[], sel: Selection): PlannedFile[] {
       case "notes": return sel.notes;
       case "tasks": return sel.tasks;
       case "audio": return sel.audio;
+      case "screenshot": return sel.screenshots;
     }
   });
 }
@@ -41,31 +43,34 @@ export function formatBytes(n: number): string {
 
 const sum = (files: PlannedFile[]) => files.reduce((t, f) => t + f.bytes, 0);
 
-/** Rough zip size: WAV is stored as is, text deflates to about 40 %. */
+/** Rough zip size: WAV and pictures are stored as they are, text deflates to about 40 %. */
 export function zipEstimate(files: PlannedFile[]): string {
-  const wav = sum(files.filter((f) => f.path.endsWith(".wav")));
-  return `≈ ${formatBytes(wav + 0.4 * (sum(files) - wav))}`;
+  const stored = sum(files.filter((f) => f.path.endsWith(".wav") || f.part === "screenshot"));
+  return `≈ ${formatBytes(stored + 0.4 * (sum(files) - stored))}`;
 }
 
 /** The size shown next to a part: what it would add with the current format. */
-export function partBytes(files: PlannedFile[], part: "transcript" | "notes" | "tasks" | "audio", format: TranscriptFormat): number {
-  const sel: Selection = { transcript: part === "transcript", format, notes: part === "notes", tasks: part === "tasks", audio: part === "audio", zip: false };
+export function partBytes(files: PlannedFile[], part: "transcript" | "notes" | "tasks" | "audio" | "screenshots", format: TranscriptFormat): number {
+  const sel: Selection = { transcript: part === "transcript", format, notes: part === "notes", tasks: part === "tasks", audio: part === "audio", screenshots: part === "screenshots", zip: false };
   return sum(picked(files, sel));
 }
 
 export interface TreeLine { prefix: string; name: string; kind: "dir" | "file" | "zip"; size?: string }
 
-/** The "You'll get" tree: the destination, the meeting's folder with its files, the zip next to it. */
+/** The "You'll get" tree: the destination, the meeting's folder with its files, then its
+ *  subfolders (`audio/`, `screenshots/`), the zip next to it. */
 export function tree(destDisplay: string, folder: string, files: PlannedFile[], zip: boolean): TreeLine[] {
   const out: TreeLine[] = [{ prefix: "", name: `${destDisplay}/`, kind: "dir" }, { prefix: zip ? "├─ " : "└─ ", name: `${folder}/`, kind: "dir" }];
   const bar = zip ? "│  " : "   ";
   const top = files.filter((f) => !f.path.includes("/"));
-  const audio = files.filter((f) => f.path.startsWith("audio/"));
-  top.forEach((f, i) => out.push({ prefix: bar + (i === top.length - 1 && !audio.length ? "└─ " : "├─ "), name: f.path, kind: "file", size: formatBytes(f.bytes) }));
-  if (audio.length) {
-    out.push({ prefix: `${bar}└─ `, name: "audio/", kind: "dir" });
-    audio.forEach((f, i) => out.push({ prefix: `${bar}   ${i === audio.length - 1 ? "└─ " : "├─ "}`, name: f.path.slice("audio/".length), kind: "file", size: formatBytes(f.bytes) }));
-  }
+  const dirs = [...new Set(files.filter((f) => f.path.includes("/")).map((f) => f.path.slice(0, f.path.indexOf("/") + 1)))];
+  top.forEach((f, i) => out.push({ prefix: bar + (i === top.length - 1 && !dirs.length ? "└─ " : "├─ "), name: f.path, kind: "file", size: formatBytes(f.bytes) }));
+  dirs.forEach((dir, d) => {
+    const last = d === dirs.length - 1;
+    const inside = files.filter((f) => f.path.startsWith(dir));
+    out.push({ prefix: `${bar}${last ? "└─ " : "├─ "}`, name: dir, kind: "dir" });
+    inside.forEach((f, i) => out.push({ prefix: `${bar}${last ? "   " : "│  "}${i === inside.length - 1 ? "└─ " : "├─ "}`, name: f.path.slice(dir.length), kind: "file", size: formatBytes(f.bytes) }));
+  });
   if (zip) out.push({ prefix: "└─ ", name: `${folder}.zip`, kind: "zip", size: zipEstimate(files) });
   return out;
 }
