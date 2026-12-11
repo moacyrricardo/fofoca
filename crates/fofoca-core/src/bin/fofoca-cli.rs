@@ -28,6 +28,9 @@
 //! fofoca-cli label <meeting-id> add|rm <label>
 //! fofoca-cli export <id> [--to DIR] [--parts transcript,notes,tasks,audio,screenshots] [--format md|srt|both] [--zip]
 //!                                           export a meeting to a folder (spec 023)
+//! fofoca-cli screenshots <id> [--rescan] [--json]
+//!                                           screenshots matched to a meeting (spec 027): counts,
+//!                                           times, sources and choices; paths only with --json
 //! fofoca-cli calendar <list|add LINK|PATH|remove ID|upcoming [DAYS]|labels ID [LABEL…]>
 //! ```
 
@@ -97,6 +100,7 @@ fn run() -> Result<()> {
         Some("label") => label(&store, &args[1..]),
         Some("import") => import(&cfg, &store, &args[1..]),
         Some("export") => export(&cfg, &store, &args[1..]),
+        Some("screenshots") => screenshots(&cfg, &store, &args[1..]),
         Some("retention") => {
             let dry = args.iter().any(|a| a == "--dry-run");
             let done = fofoca_core::retention::apply(&store, &cfg.audio, chrono::Local::now().fixed_offset(), None, dry)?;
@@ -109,7 +113,7 @@ fn run() -> Result<()> {
         _ => {
             eprintln!(
                 "usage: fofoca-cli <config|transcribe|bench-latency|record|transcript|retranscribe|summarize|diarize|notes|\
-                 eval-notes|diarize-wav|diarize-mix|diarize-score|list|labels|label|import|export|retention|calendar> …\n\
+                 eval-notes|diarize-wav|diarize-mix|diarize-score|list|labels|label|import|export|screenshots|retention|calendar> …\n\
                  (details at the top of src/bin/fofoca-cli.rs)"
             );
             Ok(())
@@ -619,6 +623,58 @@ fn export(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         println!("{}", z.display());
     }
     eprintln!("{} file(s), {:.1} MB", done.files, done.bytes as f64 / 1e6);
+    Ok(())
+}
+
+fn screenshots(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
+    use fofoca_core::screenshots::{self, Choice, Place};
+    const USAGE: &str = "usage: screenshots <id> [--rescan] [--json]";
+    let id = args.first().filter(|a| !a.starts_with("--")).context(USAGE)?;
+    if let Some(bad) = args.iter().skip(1).find(|a| !["--rescan", "--json"].contains(&a.as_str())) {
+        bail!("unknown option {bad}\n{USAGE}");
+    }
+    let list = if args.iter().any(|a| a == "--rescan") {
+        // asked for explicitly: scans even with the setting off
+        let shots = fofoca_core::config::ScreenshotsConfig { enabled: true, ..cfg.screenshots.clone() };
+        let t = Instant::now();
+        let list = screenshots::refresh(store, &shots, id, chrono::Local::now().fixed_offset())?;
+        eprintln!("scanned {} in {:.0} ms", fofoca_core::config::collapse_home(&shots.dir), t.elapsed().as_secs_f64() * 1000.0);
+        list
+    } else {
+        store.meta(id)?;
+        store.screenshots(id)
+    };
+    let Some(list) = list else {
+        println!("No screenshots matched this meeting.");
+        return Ok(());
+    };
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    let out = list.items.iter().filter(|i| i.choice == Some(Choice::LeaveOut)).count();
+    println!(
+        "{} screenshot(s) · {} kept · {} left out · {} waiting for review{}",
+        list.items.len(),
+        list.items.len() - out,
+        out,
+        screenshots::review_pending(&list),
+        list.reviewed_at.as_deref().map(|r| format!(" · reviewed {r}")).unwrap_or_default()
+    );
+    for i in &list.items {
+        let when = match i.place {
+            Place::Before => "just before".to_string(),
+            Place::After => "just after".to_string(),
+            Place::During => mmss(i.at_s),
+        };
+        let choice = match i.choice {
+            None => "not chosen",
+            Some(Choice::Keep) => "keep",
+            Some(Choice::LeaveOut) => "leave out",
+        };
+        let source = serde_json::to_value(i.source)?.as_str().unwrap_or_default().to_string();
+        println!("  {when:>11}  taken {}  by {source:<8}  {choice}", i.taken_at);
+    }
     Ok(())
 }
 
