@@ -20,6 +20,10 @@ use crate::store::Store;
 pub const BEFORE_S: i64 = 60;
 /// Pictures taken up to this long after the end belong to the meeting ("just after").
 pub const AFTER_S: i64 = 180;
+/// An unfinished meeting that started less than this long ago is taken to be recording now, and
+/// claims every picture from its start (its end isn't known yet). Older unfinished meetings are
+/// ones that never stopped cleanly (a crash) and claim nothing.
+pub const LIVE_MAX_S: i64 = 12 * 3600;
 /// File types matched (lowercase extensions), directly in the folder.
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 /// Format version of `screenshots.json`.
@@ -324,16 +328,33 @@ pub fn matchable(meta: &MeetingMeta) -> bool {
     meta.finished && meta.imported_from.is_none()
 }
 
+/// A meeting being recorded now: unfinished, not an import, started less than [`LIVE_MAX_S`]
+/// before `now`.
+fn recording_now(meta: &MeetingMeta, now: DateTime<FixedOffset>) -> bool {
+    !meta.finished
+        && meta.imported_from.is_none()
+        && parse(&meta.started_at).is_some_and(|s| s <= now && now - s < Duration::seconds(LIVE_MAX_S))
+}
+
 /// A margin match that belongs to another meeting instead (D2, back-to-back): one whose core
-/// window holds `t`, or whose margin is nearer. On an exact tie the earlier meeting takes it, so a
-/// picture is never matched twice.
-fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[MeetingMeta]) -> bool {
+/// window holds `t`, or whose margin is nearer. A meeting still recording claims everything from
+/// its start, and its own 1-min margin before that. On an exact tie the earlier meeting takes it,
+/// so a picture is never matched twice.
+fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[MeetingMeta], now: DateTime<FixedOffset>) -> bool {
     let mine = margin_distance(meta, t);
     let earlier = |o: &MeetingMeta| match (parse(&o.started_at), parse(&meta.started_at)) {
         (Some(a), Some(b)) => a < b || (a == b && o.id < meta.id),
         _ => false,
     };
-    others.iter().filter(|o| o.id != meta.id && matchable(o)).any(|o| match meeting_time(o, t) {
+    let live = others.iter().filter(|o| o.id != meta.id && recording_now(o, now)).any(|o| {
+        let Some(start) = parse(&o.started_at) else { return false };
+        if t >= start {
+            return true;
+        }
+        let theirs = seconds(start - t);
+        theirs <= BEFORE_S as f64 && (theirs < mine || (theirs == mine && earlier(o)))
+    });
+    live || others.iter().filter(|o| o.id != meta.id && matchable(o)).any(|o| match meeting_time(o, t) {
         Some(Placement { place: Place::During, .. }) => true,
         Some(_) => {
             let theirs = margin_distance(o, t);
@@ -367,10 +388,11 @@ pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], now: &str) -
 /// [`scan`] with the zone file names are read in.
 pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], now: &str, tz: &Tz) -> Vec<Item> {
     let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
+    let at = parse(now).unwrap_or_else(|| Local::now().fixed_offset());
     for path in candidates(dir) {
         let Some((t, source)) = taken_at_in(&path, tz) else { continue };
         let Some(p) = meeting_time(meta, t) else { continue };
-        if p.place != Place::During && claimed_elsewhere(meta, t, others) {
+        if p.place != Place::During && claimed_elsewhere(meta, t, others, at) {
             continue;
         }
         let item = Item { path: collapse_home(&path), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
@@ -380,11 +402,21 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
     found.into_iter().map(|(_, i)| i).collect()
 }
 
-/// Merge a scan into the existing list (D5): items whose file is gone are dropped (`exists`);
-/// items scanned again keep their choice, suggestion and `added_at` and take the new placement;
-/// new ones are appended. Returns the list, oldest first, and how many were added.
-pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, exists: impl Fn(&Item) -> bool) -> (Vec<Item>, usize) {
-    let mut out: Vec<Item> = existing.into_iter().filter(|i| exists(i)).collect();
+/// Merge a scan into the existing list (D5):
+/// - items whose file is gone are dropped (`exists`);
+/// - items the user hasn't chosen that the scan no longer matches are dropped, when they're in
+///   the scanned folder (`covered`): another meeting claimed them since (a back-to-back call
+///   still recording when this one was scanned). Chosen items are never dropped, and items from
+///   a previous folder stay;
+/// - items scanned again keep their choice, suggestion and `added_at` and take the new placement;
+/// - new ones are appended.
+///
+/// Returns the list, oldest first, and how many were added.
+pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, exists: impl Fn(&Item) -> bool, covered: impl Fn(&Item) -> bool) -> (Vec<Item>, usize) {
+    let mut out: Vec<Item> = existing
+        .into_iter()
+        .filter(|i| exists(i) && (i.choice.is_some() || !covered(i) || scanned.iter().any(|s| s.path == i.path)))
+        .collect();
     let mut added = 0;
     for s in scanned {
         match out.iter_mut().find(|o| o.path == s.path) {
@@ -459,7 +491,12 @@ pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<F
             return None;
         }
         let mut list = existing.unwrap_or(ShotList { version: VERSION, folder: folder.clone(), reviewed_at: None, items: Vec::new() });
-        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_of(i).is_file());
+        let dir = std::fs::canonicalize(&cfg.dir).unwrap_or_else(|_| cfg.dir.clone());
+        let in_dir = |i: &Item| {
+            let f = file_of(i);
+            f.parent().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())) == Some(dir.clone())
+        };
+        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_of(i).is_file(), in_dir);
         list.items = items;
         list.folder = folder;
         Some(list)
@@ -727,6 +764,33 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn a_meeting_still_recording_claims_from_its_start() {
+        let dir = temp_dir("live");
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let a = meta("a", "2026-12-10T10:00:00-03:00", 1800.0, vec![]); // ends 10:30
+        let mut b = meta("b", "2026-12-10T10:31:30-03:00", 0.0, vec![]); // recording
+        b.finished = false;
+        write_named(&dir, "2026-12-10 10-30-20", "png"); // A +20 s, B −70 s → A
+        write_named(&dir, "2026-12-10 10-31-00", "png"); // A +60 s, B −30 s → B
+        write_named(&dir, "2026-12-10 10-32-00", "png"); // A's margin, B's core → B
+        let times = |m: &MeetingMeta, others: &[MeetingMeta], now: &str| {
+            scan_in(&dir, m, others, now, &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>()
+        };
+        // A scanned while B is still recording: B's pictures stay out of A
+        assert_eq!(times(&a, &[a.clone(), b.clone()], "2026-12-10T10:40:00-03:00"), vec!["2026-12-10T10:30:20-03:00"]);
+        // the control order: A scanned after B finished gives the same result, and B gets its two
+        let mut done = b.clone();
+        done.finished = true;
+        done.duration_s = 1740.0;
+        let all = [a.clone(), done.clone()];
+        assert_eq!(times(&a, &all, "2026-12-10T11:10:00-03:00"), vec!["2026-12-10T10:30:20-03:00"]);
+        assert_eq!(times(&done, &all, "2026-12-10T11:10:00-03:00"), vec!["2026-12-10T10:31:00-03:00", "2026-12-10T10:32:00-03:00"]);
+        // an unfinished meeting from long ago (it never stopped cleanly) claims nothing
+        assert_eq!(times(&a, &[a.clone(), b.clone()], "2026-12-11T09:00:00-03:00").len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn item(path: &str, taken: &str, added: &str, choice: Option<Choice>) -> Item {
         Item { path: path.into(), taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
     }
@@ -737,14 +801,15 @@ pub(crate) mod tests {
             item("~/s/a.png", "2026-12-10T14:01:00-03:00", "2026-12-10T14:40:00-03:00", Some(Choice::LeaveOut)),
             item("~/s/gone.png", "2026-12-10T14:02:00-03:00", "2026-12-10T14:40:00-03:00", Some(Choice::Keep)),
             item("~/old/kept-from-the-old-folder.png", "2026-12-10T14:03:00-03:00", "2026-12-10T14:40:00-03:00", None),
+            item("~/s/claimed-by-the-next-call.png", "2026-12-10T14:04:00-03:00", "2026-12-10T14:40:00-03:00", None),
         ];
         let mut rescanned_a = item("~/s/a.png", "2026-12-10T14:01:00-03:00", "later", None);
         rescanned_a.at_s = 60.0;
         let scanned = vec![rescanned_a, item("~/s/new.png", "2026-12-10T14:00:30-03:00", "2026-12-10T15:00:00-03:00", None)];
-        let (out, added) = merge(existing, scanned, |i| !i.path.contains("gone"));
+        let (out, added) = merge(existing, scanned, |i| !i.path.contains("gone"), |i| i.path.starts_with("~/s/"));
         assert_eq!(added, 1);
         let paths: Vec<&str> = out.iter().map(|i| i.path.as_str()).collect();
-        assert_eq!(paths, vec!["~/s/new.png", "~/s/a.png", "~/old/kept-from-the-old-folder.png"], "sorted by time; a file from the old folder stays");
+        assert_eq!(paths, vec!["~/s/new.png", "~/s/a.png", "~/old/kept-from-the-old-folder.png"], "sorted by time; a file from the old folder stays; an unchosen one the scan no longer matches is dropped");
         assert_eq!((out[1].choice, out[1].at_s, out[1].added_at.as_str()), (Some(Choice::LeaveOut), 60.0, "2026-12-10T14:40:00-03:00"), "choice and added_at kept, placement updated");
         assert_eq!(out[0].added_at, "2026-12-10T15:00:00-03:00");
     }
@@ -844,6 +909,50 @@ pub(crate) mod tests {
         assert_eq!((st.exists, st.count), (true, 3));
         assert_eq!(st.newest, Some((start + Duration::seconds(700)).with_timezone(&Local).fixed_offset().to_rfc3339()));
         assert_eq!(folder_status(&root.join("nope")), FolderStatus { exists: false, count: 0, newest: None });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rescan_drops_unchosen_pictures_a_recording_meeting_claimed() {
+        let root = temp_dir("rescan-live");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut a = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        a.finished = true;
+        a.duration_s = 600.0;
+        a.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&a).unwrap();
+        let name = |secs: i64| format!("Screenshot From {}.png", (start + Duration::seconds(secs)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"));
+        for secs in [620, 660, 700] {
+            std::fs::write(shots.join(name(secs)), b"x").unwrap(); // A's after-margin: +20 s, +60 s, +100 s
+        }
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        let ats = |l: &ShotList| l.items.iter().map(|i| (i.taken_at.clone(), i.choice)).collect::<Vec<_>>();
+        let at = |secs: i64| (start + Duration::seconds(secs)).with_timezone(&Local).fixed_offset().to_rfc3339();
+
+        // A is opened before the next call starts: all three are A's for now; one gets a choice
+        assert_eq!(refresh(&store, &cfg, &a.id, now).unwrap().unwrap().items.len(), 3);
+        store.update_screenshots(&a.id, |l| l.map(|mut l| { l.items[2].choice = Some(Choice::LeaveOut); l })).unwrap();
+
+        // B starts at A's end + 90 s and is still recording when A is opened again
+        let b = store.create(&crate::StartInfo { started_at: Some(at(690)), ..Default::default() }).unwrap();
+        let list = refresh(&store, &cfg, &a.id, now).unwrap().unwrap();
+        assert_eq!(ats(&list), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))], "+60 s (nearer B) dropped; the chosen one stays");
+
+        // B stops: its scan takes the two it claims; A's next scan doesn't take +60 s back
+        store.update_meta(&b.id, |m| { m.finished = true; m.duration_s = 300.0; m.ended_at = Some(at(990)); }).unwrap();
+        let bl = refresh(&store, &cfg, &b.id, now).unwrap().unwrap();
+        assert_eq!(bl.items.iter().map(|i| i.taken_at.clone()).collect::<Vec<_>>(), vec![at(660), at(700)]);
+        assert_eq!(ats(&refresh(&store, &cfg, &a.id, now).unwrap().unwrap()), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))]);
+
+        // a different folder: A's items from the old one are kept, not dropped as "no longer matched"
+        let other = root.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        let moved = ScreenshotsConfig { enabled: true, dir: other };
+        assert_eq!(refresh(&store, &moved, &a.id, now).unwrap().unwrap().items.len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
