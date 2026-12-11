@@ -259,30 +259,30 @@ code { font-size: 12.5px; color: var(--ink-2); }
 <body>
 <div class="shell">
   <select id="state" title="Mock state">
-    <option value="triage">State: screenshots on · suggestions on (turned on by the user)</option>
-    <option value="plain">State: screenshots on · suggestions off</option>
+    <option value="triage">State: screenshots on · suggestions on (phase 2, turned on by the user)</option>
+    <option value="plain">State: screenshots on · suggestions off (phase 1 build)</option>
     <option value="off">State: setting off (meeting recorded while off — no tab)</option>
     <option value="missing">State: folder not found</option>
   </select>
   <button id="annbtn">ⓘ annotations</button>
 </div>
 <aside class="ann" id="ann">
-  <b>Meeting screenshots (spec 027) — mock annotations</b>
+  <b>Meeting screenshots (spec 027) — mock annotations</b><div style="margin-top:4px">Phase 1 builds everything except the suggestions (state "suggestions off"); auto-triage is phase 2, after a bake-off on invented images.</div>
   <h4>Fidelity basis</h4>
   <ul>
     <li>Based on the real meeting page (<code>MeetingView.svelte</code>: header, audio line, tabs, transcript with the pause marker), the replay player (<code>Player.svelte</code>, spec 014) and Settings → Storage (<code>Settings.svelte</code>, <code>StorageCard.svelte</code>), in the app shell of <code>App.svelte</code>, with tokens from <code>app/src/app.css</code>. Shell and icons come from the 023 export mock. Only the screenshot parts are new.</li>
     <li>Routes: <code>#review</code>, <code>#shots</code>, <code>#viewer</code>, <code>#replay</code>, <code>#transcript</code>, <code>#settings</code>. The state menu switches suggestions on/off, the setting off, and folder not found.</li>
   </ul>
-  <h4>Assumptions — the user hasn't decided these yet</h4>
+  <h4>Decided (spec 027, 2026-12-10) — this mock is the source of truth</h4>
   <ul>
-    <li><b>A1 · Where/when the review appears:</b> a banner on the meeting page once processing is done ("6 screenshots matched this call · Review"). It opens the Screenshots tab in review mode. The tab stays the place to review again later.</li>
-    <li><b>A2 · Before review nothing is hidden:</b> suggestions alone exclude nothing. <b>Done</b> applies the choices; pictures the user didn't touch take the suggestion. "Keep all" marks every picture Keep.</li>
-    <li><b>A3 · Suggestion vs choice:</b> a suggestion is <i>dashed</i> (a dashed note with the reason, plus a dashed outline on the suggested button). The user's choice is a <i>filled</i> button (teal Keep, coral Leave out) and "Your choice" under it. A choice always wins over the suggestion.</li>
-    <li><b>A4 · The model's reason is shown</b>, one line, under each suggestion.</li>
-    <li><b>A5 · During replay: a panel beside the transcript</b> (inside the transcript card, under the player, sticky while scrolling) shows the most recent kept screenshot at the playback time, and the matching inline row and thumbnail are highlighted. Not a pop-over.</li>
-    <li><b>A6 · Just scrolling (no playback):</b> no panel; only the inline rows. The panel appears once replay starts.</li>
-    <li><b>A7 · Pictures left out</b> (by choice or by "Not part of this call") never appear: not inline, not in the panel, not in the player's ticks.</li>
-    <li><b>A8 · Settings:</b> "Suggest which screenshots to keep" is off by default and needs the main toggle. Its note says the vision file is found (the Models tab would offer it otherwise).</li>
+    <li><b>A1 · decided (D7) · Where/when the review appears:</b> a banner on the meeting page once processing is done ("6 screenshots matched this call · Review"). It opens the Screenshots tab in review mode. The tab stays the place to review again later.</li>
+    <li><b>A2 · decided (D7) · Before review nothing is hidden:</b> suggestions alone exclude nothing. <b>Done</b> applies the choices; pictures the user didn't touch take the suggestion. "Keep all" marks every picture Keep.</li>
+    <li><b>A3 · decided (D7) · Suggestion vs choice:</b> a suggestion is <i>dashed</i> (a dashed note with the reason, plus a dashed outline on the suggested button). The user's choice is a <i>filled</i> button (teal Keep, coral Leave out) and "Your choice" under it. A choice always wins over the suggestion.</li>
+    <li><b>A4 · decided (D12, phase 2) · The model's reason is shown</b>, one line, under each suggestion.</li>
+    <li><b>A5 · decided (D9) · During replay: a panel beside the transcript</b> (inside the transcript card, under the player, sticky while scrolling) shows the most recent kept screenshot at the playback time, and the matching inline row and thumbnail are highlighted. Not a pop-over.</li>
+    <li><b>A6 · decided (D9) · Just scrolling (no playback):</b> no panel; only the inline rows. The panel appears once replay starts.</li>
+    <li><b>A7 · decided (D9) · Pictures left out</b> (by choice or by "Not part of this call") never appear: not inline, not in the panel, not in the player's ticks.</li>
+    <li><b>A8 · decided (D12, phase 2) · Settings:</b> "Suggest which screenshots to keep" is off by default and needs the main toggle. Its note says the vision file is found (the Models tab would offer it otherwise).</li>
   </ul>
   <h4>Invented (doesn't exist yet)</h4>
   <ul>
