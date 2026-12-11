@@ -311,6 +311,11 @@ impl Worker {
                 let _ = self.store.save_meta(&self.meeting);
             }
         }
+        // Spec 027: match the screenshots taken during the call (the after-margin and later
+        // files come with the re-scan when the meeting is opened).
+        if let Err(e) = crate::screenshots::refresh(&self.store, &self.cfg.screenshots, &self.meeting.id, chrono::Local::now().fixed_offset()) {
+            self.error(format!("matching screenshots: {e:#}"));
+        }
         // Spec 011: with "delete after processing", the audio goes now.
         if !processed {
             (self.emit)(SessionEvent::Finished { meeting: self.meeting.clone() });
