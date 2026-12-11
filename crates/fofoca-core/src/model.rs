@@ -80,6 +80,10 @@ pub struct MeetingMeta {
     pub started_at: String,
     #[serde(default)]
     pub duration_s: f64,
+    /// RFC 3339 wall-clock time the recording was stopped (spec 027). Older meetings don't have
+    /// it; [`crate::screenshots::ended_at`] derives it from the start, duration and pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_source: Option<TranscriptSource>,
     #[serde(default)]

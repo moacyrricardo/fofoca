@@ -71,6 +71,7 @@ mod tests {
             title: "t".into(),
             started_at: started.into(),
             transcript_source: None,
+            ended_at: None,
             duration_s: 60.0,
             finished,
             attendees: vec![],

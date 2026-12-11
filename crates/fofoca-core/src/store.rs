@@ -83,6 +83,7 @@ impl Store {
             title: if title.trim().is_empty() { format!("Meeting {}", now.format("%d/%m %H:%M")) } else { title.trim().to_string() },
             started_at: info.started_at.clone().unwrap_or_else(|| now.to_rfc3339()),
             transcript_source: None,
+            ended_at: None,
             duration_s: 0.0,
             finished: false,
             attendees: info.attendees.clone(),

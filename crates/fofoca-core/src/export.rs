@@ -630,6 +630,7 @@ mod tests {
             started_at: "2026-11-20T14:15:00-03:00".into(),
             duration_s: 664.0,
             transcript_source: None,
+            ended_at: None,
             finished: true,
             attendees: vec!["Ana Souza".into(), "Bruno Reis".into()],
             labels: vec!["trabalho".into()],
