@@ -5,6 +5,9 @@
 //! audio itself: loopback only, a random per-run token in every path, and only the two audio
 //! files of a real meeting folder (resolved through [`Store::audio_tracks`]). `Range` requests are
 //! honoured so the player can seek without reading the whole file.
+//!
+//! Spec 027 adds the meeting's screenshots: `/<token>/<id>/shot/<n>` is item `n` of its
+//! `screenshots.json` ([`Store::screenshot_file`]); nothing that isn't listed there is served.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -44,7 +47,12 @@ impl MediaServer {
         format!("http://127.0.0.1:{}/{}/{id}/{track}.wav", self.port, self.token)
     }
 
-    /// The origin to allow in the CSP's `media-src`.
+    /// URL of item `n` of a meeting's screenshots (spec 027).
+    pub fn shot_url(&self, id: &str, n: usize) -> String {
+        format!("http://127.0.0.1:{}/{}/{id}/shot/{n}", self.port, self.token)
+    }
+
+    /// The origin to allow in the CSP's `media-src` and `img-src`.
     pub fn origin(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
@@ -79,7 +87,7 @@ fn handle(stream: TcpStream, store: &Store, token: &str) -> std::io::Result<()> 
     if method != "GET" && method != "HEAD" {
         return status(&mut out, "405 Method Not Allowed");
     }
-    let Some(file) = resolve(store, token, path) else {
+    let Some((file, content_type)) = resolve(store, token, path) else {
         return status(&mut out, "404 Not Found");
     };
     let mut f = File::open(file)?;
@@ -94,7 +102,7 @@ fn handle(stream: TcpStream, store: &Store, token: &str) -> std::io::Result<()> 
     };
     let body_len = if len == 0 { 0 } else { end - start + 1 };
     let mut head = format!(
-        "HTTP/1.1 {code}\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {body_len}\r\nCache-Control: no-store\r\nConnection: close\r\n"
+        "HTTP/1.1 {code}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {body_len}\r\nCache-Control: no-store\r\nConnection: close\r\n"
     );
     if code.starts_with("206") {
         head += &format!("Content-Range: bytes {start}-{end}/{len}\r\n");
@@ -112,17 +120,34 @@ fn status(out: &mut TcpStream, code: &str) -> std::io::Result<()> {
     out.write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
 }
 
-/// `/<token>/<meeting-id>/<mic|call>.wav` → the file, if the token matches and the meeting has it.
-fn resolve(store: &Store, token: &str, path: &str) -> Option<PathBuf> {
-    let mut seg = path.strip_prefix('/')?.split('/');
-    let (t, id, name) = (seg.next()?, seg.next()?, seg.next()?);
-    if seg.next().is_some() || t != token {
+/// `/<token>/<meeting-id>/<mic|call>.wav` or `/<token>/<meeting-id>/shot/<n>` → the file and its
+/// content type, if the token matches and the meeting has it.
+fn resolve(store: &Store, token: &str, path: &str) -> Option<(PathBuf, &'static str)> {
+    let seg: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+    if seg.first() != Some(&token) {
         return None;
     }
-    let tracks = store.audio_tracks(id).ok()?;
-    match name {
-        "mic.wav" => tracks.mic,
-        "call.wav" => tracks.call,
+    match seg[1..] {
+        [id, "shot", n] if n.bytes().all(|b| b.is_ascii_digit()) => {
+            let file = store.screenshot_file(id, n.parse().ok()?)?;
+            let ext = file.extension()?.to_string_lossy().to_lowercase();
+            let kind = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                _ => return None,
+            };
+            Some((file, kind))
+        }
+        [id, name] => {
+            let tracks = store.audio_tracks(id).ok()?;
+            let file = match name {
+                "mic.wav" => tracks.mic,
+                "call.wav" => tracks.call,
+                _ => None,
+            }?;
+            Some((file, "audio/wav"))
+        }
         _ => None,
     }
 }
@@ -158,6 +183,49 @@ mod tests {
         assert_eq!(parse_range("bytes=100-", 100), None);
         assert_eq!(parse_range("bytes=5-2", 100), None);
         assert_eq!(parse_range("items=0-1", 100), None);
+    }
+
+    #[test]
+    fn serves_listed_screenshots_only() {
+        use crate::screenshots::{tests::png, Item, Place, ShotList, Source, VERSION};
+        let dir = std::env::temp_dir().join(format!("fofoca-media-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shots = dir.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(dir.join("meetings")).unwrap();
+        let a = store.create(&crate::StartInfo::default()).unwrap();
+        let b = store.create(&crate::StartInfo::default()).unwrap();
+        let picture = png(&[], &[]);
+        for name in ["listed.png", "listed.JPG", "unlisted.png", "notes.txt"] {
+            std::fs::write(shots.join(name), &picture).unwrap();
+        }
+        let item = |name: &str, place| Item { path: shots.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s: 0.0, place, added_at: "a".into(), choice: None, suggestion: None };
+        let mut left_out = item("listed.JPG", Place::After);
+        left_out.choice = Some(crate::screenshots::Choice::LeaveOut);
+        let list = ShotList { version: VERSION, folder: "x".into(), reviewed_at: None, items: vec![item("listed.png", Place::During), left_out, item("gone.png", Place::During), item("notes.txt", Place::During)] };
+        store.save_screenshots(&a.id, &list).unwrap();
+        let server = MediaServer::start(store).unwrap();
+        let fetch = |url: &str| {
+            let res = reqwest::blocking::get(url).unwrap();
+            let kind = res.headers().get("content-type").map(|v| v.to_str().unwrap().to_string());
+            (res.status().as_u16(), kind, res.bytes().unwrap().to_vec())
+        };
+
+        let (code, kind, body) = fetch(&server.shot_url(&a.id, 0));
+        assert_eq!((code, kind.as_deref(), body), (200, Some("image/png"), picture.clone()));
+        assert_eq!(fetch(&server.shot_url(&a.id, 1)).1.as_deref(), Some("image/jpeg"), "left-out items are served too");
+        assert_eq!(fetch(&server.shot_url(&a.id, 2)).0, 404, "listed but gone");
+        assert_eq!(fetch(&server.shot_url(&a.id, 3)).0, 404, "listed but not an image");
+        assert_eq!(fetch(&server.shot_url(&a.id, 4)).0, 404, "past the end");
+        assert_eq!(fetch(&server.shot_url(&b.id, 0)).0, 404, "another meeting's index");
+        let base = format!("{}/{}", server.origin(), server.token);
+        assert_eq!(fetch(&format!("{base}/{}/shot/x", a.id)).0, 404);
+        assert_eq!(fetch(&format!("{base}/{}/shot/-1", a.id)).0, 404);
+        assert_eq!(fetch(&format!("{base}/{}/shot/unlisted.png", a.id)).0, 404);
+        assert_eq!(fetch(&format!("{base}/{}/shot/0/extra", a.id)).0, 404);
+        assert_eq!(fetch(&format!("{base}/{}/screenshots.json", a.id)).0, 404);
+        assert_eq!(fetch(&server.shot_url(&a.id, 0).replace(&server.token, "0000")).0, 404, "wrong token");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn get(url: &str, range: Option<&str>) -> (u16, Option<String>, Vec<u8>) {
