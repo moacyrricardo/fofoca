@@ -251,8 +251,11 @@ read, plus the PNG header's text keys; no picture was opened.
     when it's added, and its own **`folder`** (the canonical directory it was matched in).
   - **Changed content:** each scan compares size and mtime, and re-hashes when they differ. A
     different hash means the file was replaced. The item takes the new fingerprint, **its choice is
-    cleared**, and `added_at = now`. So it's back in review and the banner returns. Before review it
-    shows as kept, like any new picture (A2).
+    cleared**, `added_at = now` and `replaced_at = now`. So it's back in review and the banner
+    returns. Unlike a brand-new picture (A2), a **replaced picture is held back until it's chosen
+    again**. The review grid and its viewer show it, with "Changed since your review". It doesn't
+    appear in the transcript, the replay panel, the ticks or an export. A Keep or Leave out, or Done,
+    clears `replaced_at`.
   - **Serving and export verify the bytes.** They open the path and refuse it when:
     - its canonical path's parent isn't the item's recorded folder (a symlink or `..` escaping it);
     - it isn't a regular file;
