@@ -191,6 +191,9 @@ Speakers tab's grouping and checkbox state.
   already blocks replay (014) and re-runs (020, 022). #50 (spec-011) makes new installs keep audio
   7 days by default; existing installs keep their saved setting until changed in Settings →
   Storage.
+- **The CLI and the app writing one meeting at the same moment** can overwrite each other's
+  `meta.json` change: the meta lock is per process. This predates 025 and applies to every
+  meeting write; nothing here makes it more likely.
 - **The notes prompt** loses the "You" labels when the option is on. Notes see names, or
   *Person N*, as for call voices.
 
@@ -287,6 +290,20 @@ found three more, all reproduced and fixed with a test each:
   after it succeeds.
 - **Measured:** `cargo test -p fofoca-core` 98 passed (5 ignored); the 3 ignored real-model speaker
   tests pass on the public `6_speakers.wav`; clippy clean; `npm test` 32 passed; build OK.
+
+### Second re-review fix (2026-12-12)
+
+- **S4, a failed write after the call is separated:** each file is replaced atomically, but the
+  three writes (transcript, speaker list, choice) aren't one transaction. The order now makes any
+  failure recoverable: the choice is turned off first; only then are the transcript and speaker
+  list replaced (dropping the mic voices and names); the step mark comes last. A failure leaves
+  either nothing changed or the mic off with the names intact, and the next run (mic off) finishes
+  the same way. `set_separate_mic(false)` follows the same order. Tests break each write in turn
+  (its temp path made a directory) and retry. 100 tests pass (5 ignored).
+- **Concurrency:** no new overlap. A speakers run can't run twice on a meeting in the app (the
+  command refuses while it records or processes, and the tab disables its buttons during a run);
+  `meta.json` updates take the existing in-process lock. A CLI run at the same moment as the app is
+  the same cross-process gap every `meta.json` write already has (Known Gaps).
 
 ### Not verified yet
 
