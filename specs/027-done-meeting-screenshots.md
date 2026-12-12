@@ -509,24 +509,33 @@ are kept on Done.
   Portuguese, RFC 3339 and RFC 2822. A time without an offset is skipped.
 - **D2:** when a picture is exactly as far from one meeting's end as from the next one's start,
   the **earlier** meeting takes it. Found in the eval; before that fix both meetings matched it.
-- **D2, a meeting still recording (review fix):** only finished meetings used to claim pictures.
-  So a meeting opened while the next call was recording took that call's early pictures, and
-  the stop scan took them as well: both matched. Now an unfinished meeting that isn't an import
-  and started less than **12 h** ago counts as recording. It claims every picture from its start,
-  plus its own 1-min margin before it on the nearer-margin rule. Its end isn't known yet
-  (`duration_s` is written only at Stop). An older unfinished meeting never stopped cleanly and
-  claims nothing, so it can't swallow later calls' margin pictures.
-- **D5 / D6:** when the folder is missing (e.g. unmounted), the list is left as it is instead of
-  dropping every item, so choices aren't lost. Single files that are gone are still dropped.
-  Items from a previously set folder stay while their files exist. **On a re-scan, an item the
-  user hasn't chosen that the scan no longer matches is dropped** when it's in the scanned folder,
-  so a picture another meeting has since claimed leaves this one. Items chosen Keep or Leave out
-  are never dropped, and Done gives every reviewed picture a choice. A picture taken in the
-  minute before the next call starts can still stay with the earlier meeting. That happens if the
-  earlier meeting was scanned before the next call existed and the user chose it before the next
-  call's scan. No `screenshots.json` is
-  written for a meeting where nothing ever matched. Since the eval fix, the file isn't rewritten
-  when a re-scan changes nothing.
+- **D13, one arbiter (second review round):** `owner(t, candidates)` replaced the pairwise
+  "claimed elsewhere" check and the interim 12-hour heuristic for unfinished meetings. Ties go to
+  the earlier start, then the smaller id. Every scan re-checks ownership of all its items. An
+  item now owned by another meeting leaves **with its choice**, even a reviewed Keep: the
+  first-round rule "never drop a chosen item" was replaced, as the spec now says.
+- **D4:** Stop, Pause and Resume read the clock in `Session::stop/pause/resume`, which the Tauri
+  command, the tray and the CLI call directly when pressed, before the command is queued.
+  `session::close_meeting` writes `ended_at` and closes a pause still open at Stop.
+- **D17:** the recording lock is taken in `Store::create_recording` before `meta.json` exists,
+  and dropped by the session right after the stop write. Its probe takes a **shared** lock for an
+  instant, so two probes never block each other.
+- **D14:** the lock wait is a blocking `flock` on a helper thread, bounded by a channel timeout.
+  The first version polled with try-lock and sleep. Under load a writer thread starved past the
+  10 s bound, and the two-writer test caught it. An abandoned wait takes the lock for an instant
+  and releases it. A v1 list from a pre-release build gets ids in list order on read, persisted
+  by the next write. Temp files come from `tempfile` (unique names), are fsynced, then renamed.
+- **D15:** `Store::list_strict` fails on any unreadable `meta.json` (`list` skips them). The scan
+  status reaches the UI as `ShotView.scan`, and the Screenshots tab says when the list wasn't
+  updated.
+- **D16:** the scan reuses a known fingerprint while size and mtime are unchanged, and re-hashes
+  otherwise. Export re-scans first, so a picture replaced **before** the export is already back in
+  review. Unreviewed, it counts as kept (A2) and is exported with its new bytes, like any new
+  picture; the banner shows. "Changed since review — not exported" (`skipped_screenshots`, shown in
+  the export dialog) covers bytes that change between that re-scan and the copy. Items without a
+  fingerprint (pre-release lists) are neither served nor exported until a scan fingerprints them.
+- **D5 / D6:** no `screenshots.json` is written for a meeting where nothing ever matched, and the
+  file isn't rewritten when a re-scan changes nothing.
 - **D10:** the default folder is `<XDG pictures dir>/Screenshots`, which is `~/Pictures/Screenshots`
   on an English system.
 - **D11:** the export part starts **unticked**, like Audio, so copies are made only when asked.
@@ -534,23 +543,38 @@ are kept on Done.
   (`09-45 (2).png`) uses the `![](<…>)` form. Pictures are stored uncompressed in the zip.
 - **Tauri:** `ShotView` also carries `enabled` (the UI needs it to hide the tab when the setting
   is off). `pick_folder(start, title)` takes a window title and expands `~` in `start`.
-- **UI:** in review mode, "Not part of this call" in the viewer sets the choice without the toast;
-  outside review it's immediate with Undo, which restores the previous choice (possibly "not
-  chosen"). The tab's note links to Settings → Storage (`Settings` takes an `initialTab`).
+- **UI:** the review draft lives in the meeting page (`MeetingView`), keyed by item id. In review
+  mode the viewer edits the draft. Outside review, "Not part of this call" is immediate with Undo,
+  which restores the previous choice (possibly "not chosen"); the toast appears only when the write
+  succeeded. `set_screenshot_choice(id, item, choice, revision)` and
+  `apply_screenshot_review(id, revision, drafts)` replaced the per-index commands and
+  `keep_all`/`finish`. The tab's note links to Settings → Storage (`Settings` takes an `initialTab`).
   Browser-preview routes: `#review`, `#shots` (a reviewed meeting), `#viewer`, `#replay` and
   `#storage` (the mock's `#settings`).
 - **CLI:** `screenshots <id> --rescan` scans even when the setting is off.
 
 ### What was measured and checked
 
-- `cargo test -p fofoca-core`: 106 passed (19 new, two of them from the review fix: a meeting
-  scanned while the next one records, with the control order; and the re-scan dropping what a
-  recording meeting claimed). `npm test`: 32 passed (10 new). Clippy and
-  `svelte-check` have no warnings. All fixtures are invented: PNGs written byte by byte in temp
+- `cargo test -p fofoca-core`: 120 passed, 4 ignored (3 need real models; the 4th is the second
+  writer process, which its test runs itself). `npm test`: 33 passed. Clippy and `svelte-check`
+  have no warnings. The second review round added tests for:
+  - the press time through a late worker, a stop during a pause, and the legacy open pause;
+  - the setting read at each folder read;
+  - a held vs a dropped recording lock;
+  - stable ids and the v1 upgrade, and refusals that write nothing;
+  - **four writer threads and a second writer process** with no lost update (the final revision
+    equals the number of writes), and no leftover temp files;
+  - the arbiter's ranking, and **A first, B first, A while B records** ending with the same lists;
+  - missing and unreadable folders, an unreadable `meta.json`, confirmed deletion and folder
+    changes;
+  - replaced bytes, links escaping the folder, and media and export refusing changed bytes;
+  - the UI draft. All fixtures are invented: PNGs written byte by byte in temp
   folders, and generated SVG pictures in the fake backend.
 - **Browser preview only** (fake backend, headless Chromium): each route was rendered and compared
   with the mock. That found three cosmetic issues (a missing space, a wrapping export row, a
-  lowercased "PM"), all fixed.
+  lowercased "PM"), all fixed. In the second round (headless Firefox): a Leave out in review kept
+  all five inline pictures until Done, the draft survived a tab switch, and four were left after
+  Done.
 
 ### Not verified yet
 
@@ -561,8 +585,10 @@ are kept on Done.
   while paused and after, then review, replay and export) has not been done. No real screenshots
   or meetings were used.
 - `fofoca-cli screenshots` was not run (it would read the real config).
-- Clicks and keys (review buttons, viewer keys, Undo) are covered by the logic's unit tests and by
-  reading the code. They weren't driven in a browser.
+- Viewer keys, Undo and the stale-Done path are covered by the logic's unit tests, the fake and
+  reading the code. Only the review draft was driven in a browser.
+- Locks on network filesystems: `flock` over NFS or SMB may not exclude other machines. A
+  meetings folder shared between computers isn't supported.
 
 ### Deferred
 
@@ -572,6 +598,26 @@ are kept on Done.
   as audio does. It could be skipped instead.
 - Auto-triage (D12, phase 2), after the bake-off.
 
+### Concurrency
+
+Why each change can't race or leave a partial state:
+- **One writer at a time:** every read-modify-write of `screenshots.json` (scan + merge with the
+  folder read inside, a choice, Done) runs under an exclusive `flock` on `screenshots.lock`. That
+  lock is shared by the app, the CLI, and any two handles in one process. Writes go to a unique
+  fsynced temp file renamed over the old one, so readers without the lock see a whole old or new
+  file.
+- **Stale UI state can't write:** the revision is checked under that lock, ids are never reused,
+  and a refusal writes nothing.
+- **Recording is a held lock:** the kernel drops it when the process dies, so a crash can't leave
+  a "recording" claim behind. The lock is taken before `meta.json` exists and released after
+  `finished` is written, so there's no window in which an unfinished meeting looks abandoned.
+- **Ownership doesn't depend on order:** it's a pure total order over the candidates. Scans
+  differ only in when they see a meeting, and every later scan converges, with opening and export
+  scanning first.
+- **Verified bytes:** media and export read the bytes once, hash them, and send or write those
+  same bytes, so a swap between check and use is caught.
+- **Times are taken when pressed:** the worker only writes values it was handed.
+
 ### Change division
 
 There's no `CONTRIBUTING.md`; this follows AGENTS.md. The renames are their own commits
@@ -579,4 +625,17 @@ There's no `CONTRIBUTING.md`; this follows AGENTS.md. The renames are their own 
 first. Then one logical change per commit, each checked and pushed: `ended_at`, matching, the stop
 scan, media serving, export, CLI, Tauri commands, UI logic, UI. The two eval fixes have their own
 `spec-027` commits. One divergence: the last UI commit also carries the two-line `~` expansion in
-`pick_folder`. No version bump: versions change in their own release PR.
+`pick_folder`. The second review round added one commit per finding, after cherry-picking the spec
+changes from #51:
+- press times;
+- the live setting;
+- the recording lock;
+- locked, revisioned lists;
+- the lock wait;
+- the arbiter;
+- incomplete scans;
+- a test-folder fix;
+- fingerprints;
+- the review draft.
+
+No version bump: versions change in their own release PR.
