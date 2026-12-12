@@ -429,48 +429,101 @@ pub fn meeting_time(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> Option<Plac
     Some(Placement { at_s: seconds(t - w.start - paused).clamp(0.0, duration), place: Place::During })
 }
 
-/// How far `t` is outside the meeting's core window, in seconds (0 inside it).
-fn margin_distance(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> f64 {
-    match window(meta) {
-        Some(w) if t < w.start => seconds(w.start - t),
-        Some(w) if t > w.end => seconds(t - w.end),
-        _ => 0.0,
-    }
-}
-
 /// Meetings whose screenshots are matched: finished recordings, not imports (D2).
 pub fn matchable(meta: &MeetingMeta) -> bool {
     meta.finished && meta.imported_from.is_none()
 }
 
-/// A margin match that belongs to another meeting instead (D2, back-to-back): one whose core
-/// window holds `t`, or whose margin is nearer. The meeting recording now (`recording`: ids whose
-/// recording lock is held, D17) claims everything from its start, and its own 1-min margin before
-/// that. On an exact tie the earlier meeting takes it,
-/// so a picture is never matched twice.
-fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[MeetingMeta], recording: &[String]) -> bool {
-    let mine = margin_distance(meta, t);
-    let earlier = |o: &MeetingMeta| match (parse(&o.started_at), parse(&meta.started_at)) {
-        (Some(a), Some(b)) => a < b || (a == b && o.id < meta.id),
-        _ => false,
-    };
-    let live = others.iter().filter(|o| o.id != meta.id && !o.finished && recording.contains(&o.id)).any(|o| {
-        let Some(start) = parse(&o.started_at) else { return false };
-        if t >= start {
-            return true;
-        }
-        let theirs = seconds(start - t);
-        theirs <= BEFORE_S as f64 && (theirs < mine || (theirs == mine && earlier(o)))
-    });
-    live || others.iter().filter(|o| o.id != meta.id && matchable(o)).any(|o| match meeting_time(o, t) {
-        Some(Placement { place: Place::During, .. }) => true,
-        Some(_) => {
-            let theirs = margin_distance(o, t);
-            theirs < mine || (theirs == mine && earlier(o))
-        }
-        // in the other's pause: the file is not this meeting's either way
-        None => window(o).is_some_and(|w| t >= w.start && (t <= w.end || !w.after_margin)),
+/// A meeting that can own pictures (D13): a finished, non-imported one, or the one recording now
+/// (its `recording.lock` held, D17), whose end isn't known yet.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate<'a> {
+    pub meta: &'a MeetingMeta,
+    pub recording: bool,
+}
+
+/// The candidate set for a scan: every matchable meeting, the ones recording now (`recording`:
+/// ids whose lock is held), and the scanned meeting itself.
+pub fn candidates_of<'a>(meta: &'a MeetingMeta, others: &'a [MeetingMeta], recording: &[String]) -> Vec<Candidate<'a>> {
+    let mut out: Vec<Candidate<'a>> = others
+        .iter()
+        .filter(|o| o.id != meta.id)
+        .filter_map(|o| {
+            if matchable(o) {
+                Some(Candidate { meta: o, recording: false })
+            } else if !o.finished && o.imported_from.is_none() && recording.contains(&o.id) {
+                Some(Candidate { meta: o, recording: true })
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.push(Candidate { meta, recording: !meta.finished && recording.contains(&meta.id) });
+    out
+}
+
+/// A candidate's claim on wall time `t` (D13).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Claim {
+    /// Inside its window. `blocked`: inside one of its pauses, so nobody gets the picture.
+    Core { blocked: bool },
+    /// In a margin, this many seconds from the window.
+    Margin(f64),
+}
+
+/// Inside one of the meeting's pauses: closed ones are `[from, to)`, an open one runs from `from` on.
+fn in_pause(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> bool {
+    meta.pauses.iter().any(|p| {
+        let Some(from) = parse(&p.from) else { return false };
+        t >= from && p.to.as_deref().and_then(parse).is_none_or(|to| t < to)
     })
+}
+
+fn claim(c: &Candidate, t: DateTime<FixedOffset>) -> Option<Claim> {
+    let before = Duration::seconds(BEFORE_S);
+    if c.recording {
+        let start = parse(&c.meta.started_at)?;
+        return if t >= start {
+            Some(Claim::Core { blocked: in_pause(c.meta, t) })
+        } else if t >= start - before {
+            Some(Claim::Margin(seconds(start - t)))
+        } else {
+            None
+        };
+    }
+    let w = window(c.meta)?;
+    if t >= w.start - before && t < w.start {
+        return Some(Claim::Margin(seconds(w.start - t)));
+    }
+    if t >= w.start && (t <= w.end && (w.after_margin || t < w.end)) {
+        return Some(Claim::Core { blocked: in_pause(c.meta, t) });
+    }
+    if w.after_margin && t > w.end && t <= w.end + Duration::seconds(AFTER_S) {
+        return Some(Claim::Margin(seconds(t - w.end)));
+    }
+    None
+}
+
+/// Which meeting owns a picture taken at `t` (D13): the only place meetings are compared. Core
+/// beats margin, then the nearer margin, then the earlier start, then the smaller id: a total
+/// order, so exactly one meeting, or nobody, owns each picture whatever order meetings are
+/// scanned in. A winning claim inside a pause gives nobody the picture.
+pub fn owner<'a>(t: DateTime<FixedOffset>, candidates: &[Candidate<'a>]) -> Option<&'a MeetingMeta> {
+    let key = |c: &Candidate, cl: Claim| {
+        let (rank, dist) = match cl {
+            Claim::Core { .. } => (0u8, 0.0),
+            Claim::Margin(d) => (1, d),
+        };
+        (rank, dist, parse(&c.meta.started_at), c.meta.id.clone())
+    };
+    let best = candidates
+        .iter()
+        .filter_map(|c| claim(c, t).map(|cl| (key(c, cl), cl, c.meta)))
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))?;
+    match best.1 {
+        Claim::Core { blocked: true } => None,
+        _ => Some(best.2),
+    }
 }
 
 // ------------------------------------------------------------------ the folder
@@ -495,13 +548,15 @@ pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &
 
 /// [`scan`] with the zone file names are read in.
 pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz) -> Vec<Item> {
+    let cands = candidates_of(meta, others, recording);
     let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
     for path in candidates(dir) {
         let Some((t, source)) = taken_at_in(&path, tz) else { continue };
-        let Some(p) = meeting_time(meta, t) else { continue };
-        if p.place != Place::During && claimed_elsewhere(meta, t, others, recording) {
+        // D13: kept only when this meeting owns it
+        if owner(t, &cands).map(|o| o.id.as_str()) != Some(meta.id.as_str()) {
             continue;
         }
+        let Some(p) = meeting_time(meta, t) else { continue };
         let item = Item { id: 0, path: collapse_home(&path), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
         found.push((t, item));
     }
@@ -511,19 +566,15 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
 
 /// Merge a scan into the existing list (D5):
 /// - items whose file is gone are dropped (`exists`);
-/// - items the user hasn't chosen that the scan no longer matches are dropped, when they're in
-///   the scanned folder (`covered`): another meeting claimed them since (a back-to-back call
-///   still recording when this one was scanned). Chosen items are never dropped, and items from
-///   a previous folder stay;
+/// - items this meeting no longer owns (`owned`, D13: a later meeting's core or a nearer margin
+///   took them) are dropped **with their choice**; the owner picks them up at its own scan. Items
+///   from a previous folder stay while this meeting owns them;
 /// - items scanned again keep their choice, suggestion and `added_at` and take the new placement;
 /// - new ones are appended.
 ///
 /// Returns the list, oldest first, and how many were added.
-pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, exists: impl Fn(&Item) -> bool, covered: impl Fn(&Item) -> bool) -> (Vec<Item>, usize) {
-    let mut out: Vec<Item> = existing
-        .into_iter()
-        .filter(|i| exists(i) && (i.choice.is_some() || !covered(i) || scanned.iter().any(|s| s.path == i.path)))
-        .collect();
+pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, exists: impl Fn(&Item) -> bool, owned: impl Fn(&Item) -> bool) -> (Vec<Item>, usize) {
+    let mut out: Vec<Item> = existing.into_iter().filter(|i| exists(i) && owned(i)).collect();
     let mut added = 0;
     for s in scanned {
         match out.iter_mut().find(|o| o.path == s.path) {
@@ -608,12 +659,9 @@ pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<F
             return None;
         }
         let mut list = existing.unwrap_or_else(|| ShotList::new(folder.clone()));
-        let dir = std::fs::canonicalize(&cfg.dir).unwrap_or_else(|_| cfg.dir.clone());
-        let in_dir = |i: &Item| {
-            let f = file_of(i);
-            f.parent().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())) == Some(dir.clone())
-        };
-        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_of(i).is_file(), in_dir);
+        let cands = candidates_of(&meta, &others, &recording);
+        let owned = |i: &Item| parse(&i.taken_at).is_none_or(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id));
+        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_of(i).is_file(), owned);
         list.items = items;
         list.assign_ids();
         list.folder = folder;
@@ -951,6 +999,117 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn owner_core_beats_margin_then_nearer_then_earlier_then_id() {
+        let mut a = meta("a", "2026-12-10T10:00:00-03:00", 1800.0, vec![]); // 10:00–10:30
+        a.ended_at = Some("2026-12-10T10:30:00-03:00".into());
+        let mut b = meta("b", "2026-12-10T10:31:00-03:00", 1740.0, vec![]); // 10:31–11:00
+        b.ended_at = Some("2026-12-10T11:00:00-03:00".into());
+        let both = [Candidate { meta: &a, recording: false }, Candidate { meta: &b, recording: false }];
+        let who = |s: &str, c: &[Candidate]| owner(t(s), c).map(|m| m.id.clone());
+        assert_eq!(who("2026-12-10T10:31:30-03:00", &both).as_deref(), Some("b"), "B's core beats A's margin");
+        assert_eq!(who("2026-12-10T10:30:20-03:00", &both).as_deref(), Some("a"), "A +20 s vs B −40 s");
+        assert_eq!(who("2026-12-10T10:30:50-03:00", &both).as_deref(), Some("b"), "A +50 s vs B −10 s");
+        assert_eq!(who("2026-12-10T10:30:30-03:00", &both).as_deref(), Some("a"), "a tie goes to the earlier start");
+        assert_eq!(who("2026-12-10T09:58:00-03:00", &both), None, "outside every window");
+        // same start: the smaller id
+        let mut a2 = a.clone();
+        a2.id = "a2".into();
+        let twins = [Candidate { meta: &a2, recording: false }, Candidate { meta: &a, recording: false }];
+        assert_eq!(who("2026-12-10T10:10:00-03:00", &twins).as_deref(), Some("a"));
+        // a pause in A's core gives the picture to nobody, even with B's margin next to it
+        let mut paused = a.clone();
+        paused.pauses = vec![Pause { at_s: 1700.0, from: "2026-12-10T10:28:20-03:00".into(), to: Some("2026-12-10T10:30:00-03:00".into()) }];
+        paused.ended_at = Some("2026-12-10T10:30:30-03:00".into());
+        let p = [Candidate { meta: &paused, recording: false }, Candidate { meta: &b, recording: false }];
+        assert_eq!(who("2026-12-10T10:29:00-03:00", &p), None);
+        // the meeting recording now: its core runs from its start on; its open pause blocks
+        let mut live = meta("live", "2026-12-10T10:31:00-03:00", 0.0, vec![Pause { at_s: 300.0, from: "2026-12-10T10:40:00-03:00".into(), to: None }]);
+        live.finished = false;
+        let l = [Candidate { meta: &a, recording: false }, Candidate { meta: &live, recording: true }];
+        assert_eq!(who("2026-12-10T10:31:30-03:00", &l).as_deref(), Some("live"));
+        assert_eq!(who("2026-12-10T10:30:50-03:00", &l).as_deref(), Some("live"), "its before-margin, nearer than A's after-margin");
+        assert_eq!(who("2026-12-10T10:45:00-03:00", &l), None, "in its open pause");
+    }
+
+    /// A scenario on a fresh store: A (finished) and the next call B, with pictures around A's end.
+    /// `order` drives when B exists, records and finishes, and when each is scanned. Returns A's
+    /// and B's final lists as (taken_at, choice).
+    type Owned = Vec<(String, Option<Choice>)>;
+
+    fn back_to_back(name: &str, order: u8) -> (Owned, Owned) {
+        let root = temp_dir(name);
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let at = |secs: i64| start + Duration::seconds(secs);
+        let mut a = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        a.finished = true;
+        a.duration_s = 600.0;
+        a.ended_at = Some(at(600).to_rfc3339());
+        store.save_meta(&a).unwrap();
+        for secs in [300, 620, 660, 700, 800] {
+            // A's core, A +20 s, A +60 s (B −30 s), B's core, B's core
+            std::fs::write(shots.join(format!("Screenshot From {}.png", at(secs).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"))), b"x").unwrap();
+        }
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        let b_info = crate::StartInfo { started_at: Some(at(690).to_rfc3339()), ..Default::default() };
+        let finish = |id: &str| store.update_meta(id, |m| crate::session::close_meeting(m, 300.0, &at(990).to_rfc3339(), true)).unwrap();
+        let b_id = match order {
+            // A opened (and reviewed: every picture Keep) before B exists; then B; then A again
+            0 => {
+                refresh(&store, &cfg, &a.id, now).unwrap();
+                let l = store.screenshots(&a.id).unwrap();
+                store.update_screenshots(&a.id, |x| x.map(|mut x| { apply_review(&mut x, l.revision, &[], "r").unwrap(); x })).unwrap();
+                let b = store.create(&b_info).unwrap();
+                finish(&b.id);
+                refresh(&store, &cfg, &b.id, now).unwrap();
+                refresh(&store, &cfg, &a.id, now).unwrap();
+                b.id
+            }
+            // B scanned first, then A
+            1 => {
+                let b = store.create(&b_info).unwrap();
+                finish(&b.id);
+                refresh(&store, &cfg, &b.id, now).unwrap();
+                refresh(&store, &cfg, &a.id, now).unwrap();
+                b.id
+            }
+            // A opened while B records; B stops (lock released after the stop write); both scanned
+            _ => {
+                let (b, lock) = store.create_recording(&b_info).unwrap();
+                refresh(&store, &cfg, &a.id, now).unwrap();
+                finish(&b.id);
+                drop(lock);
+                refresh(&store, &cfg, &b.id, now).unwrap();
+                refresh(&store, &cfg, &a.id, now).unwrap();
+                b.id
+            }
+        };
+        // times relative to A's start, so scenarios run at different moments compare equal
+        let list = |id: &str| store.screenshots(id).map(|l| l.items.into_iter().map(|i| (format!("+{}s", (parse(&i.taken_at).unwrap() - start).num_seconds()), i.choice)).collect()).unwrap_or_default();
+        let out = (list(&a.id), list(&b_id));
+        std::fs::remove_dir_all(root).unwrap();
+        out
+    }
+
+    #[test]
+    fn every_opening_order_ends_with_the_same_owners() {
+        let times = |v: &[(String, Option<Choice>)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        let (a0, b0) = back_to_back("order0", 0);
+        let (a1, b1) = back_to_back("order1", 1);
+        let (a2, b2) = back_to_back("order2", 2);
+        assert_eq!((a0.len(), b0.len()), (2, 3), "A: its core and +20 s; B: −30 s and its two core pictures");
+        assert_eq!((times(&a0), times(&b0)), (times(&a1), times(&b1)), "A first vs B first");
+        assert_eq!((times(&a0), times(&b0)), (times(&a2), times(&b2)), "A while B records");
+        // order 0: A had reviewed (Keep) the pictures B now owns; they left A with their choice
+        // and are unreviewed in B
+        assert!(a0.iter().all(|x| x.1 == Some(Choice::Keep)));
+        assert!(b0.iter().all(|x| x.1.is_none()));
+    }
+
     fn item(path: &str, taken: &str, added: &str, choice: Option<Choice>) -> Item {
         Item { id: 0, path: path.into(), taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
     }
@@ -966,10 +1125,10 @@ pub(crate) mod tests {
         let mut rescanned_a = item("~/s/a.png", "2026-12-10T14:01:00-03:00", "later", None);
         rescanned_a.at_s = 60.0;
         let scanned = vec![rescanned_a, item("~/s/new.png", "2026-12-10T14:00:30-03:00", "2026-12-10T15:00:00-03:00", None)];
-        let (out, added) = merge(existing, scanned, |i| !i.path.contains("gone"), |i| i.path.starts_with("~/s/"));
+        let (out, added) = merge(existing, scanned, |i| !i.path.contains("gone"), |i| !i.path.contains("claimed"));
         assert_eq!(added, 1);
         let paths: Vec<&str> = out.iter().map(|i| i.path.as_str()).collect();
-        assert_eq!(paths, vec!["~/s/new.png", "~/s/a.png", "~/old/kept-from-the-old-folder.png"], "sorted by time; a file from the old folder stays; an unchosen one the scan no longer matches is dropped");
+        assert_eq!(paths, vec!["~/s/new.png", "~/s/a.png", "~/old/kept-from-the-old-folder.png"], "sorted by time; a file from the old folder stays while owned; one another meeting owns now is dropped");
         assert_eq!((out[1].choice, out[1].at_s, out[1].added_at.as_str()), (Some(Choice::LeaveOut), 60.0, "2026-12-10T14:40:00-03:00"), "choice and added_at kept, placement updated");
         assert_eq!(out[0].added_at, "2026-12-10T15:00:00-03:00");
     }
@@ -1338,7 +1497,7 @@ pub(crate) mod tests {
         let (b, recording) = store.create_recording(&crate::StartInfo { started_at: Some(at(690)), ..Default::default() }).unwrap();
         assert!(store.recording_now(&b));
         let list = refresh(&store, &cfg, &a.id, now).unwrap().unwrap();
-        assert_eq!(ats(&list), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))], "+60 s (nearer B) dropped; the chosen one stays");
+        assert_eq!(ats(&list), vec![(at(620), None)], "+60 s (nearer B) and +100 s (B's core) left A, the chosen one with its choice (D13)");
 
         // B stops: its scan takes the two it claims; A's next scan doesn't take +60 s back
         store.update_meta(&b.id, |m| { m.finished = true; m.duration_s = 300.0; m.ended_at = Some(at(990)); }).unwrap();
@@ -1346,13 +1505,14 @@ pub(crate) mod tests {
         assert!(!store.recording_now(&store.meta(&b.id).unwrap()));
         let bl = refresh(&store, &cfg, &b.id, now).unwrap().unwrap();
         assert_eq!(bl.items.iter().map(|i| i.taken_at.clone()).collect::<Vec<_>>(), vec![at(660), at(700)]);
-        assert_eq!(ats(&refresh(&store, &cfg, &a.id, now).unwrap().unwrap()), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))]);
+        assert_eq!(ats(&refresh(&store, &cfg, &a.id, now).unwrap().unwrap()), vec![(at(620), None)]);
+        assert!(bl.items.iter().all(|i| i.choice.is_none()), "B gets them unreviewed");
 
         // a different folder: A's items from the old one are kept, not dropped as "no longer matched"
         let other = root.join("Other");
         std::fs::create_dir_all(&other).unwrap();
         let moved = ScreenshotsConfig { enabled: true, dir: other };
-        assert_eq!(refresh(&store, &moved, &a.id, now).unwrap().unwrap().items.len(), 2);
+        assert_eq!(refresh(&store, &moved, &a.id, now).unwrap().unwrap().items.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
