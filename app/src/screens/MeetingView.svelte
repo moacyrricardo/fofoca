@@ -443,7 +443,7 @@
         {/each}
       </div>
     {:else if tab === "shots"}
-      <ScreenshotsTab items={shotItems} {reviewing} folder={shotFolder}
+      <ScreenshotsTab items={shotItems} {reviewing} folder={shotFolder} scanNote={shots?.scan.state === "incomplete" ? shots.scan.reason : null}
         onchoose={choose}
         onkeepall={async () => { for (const s of shotItems) if (s.choice !== "keep" && !(await choose(s.id, "keep"))) break; }}
         ondone={async () => { if (await shotCall(() => api.applyScreenshotReview(id, shots?.revision ?? 0, []))) reviewing = false; }}

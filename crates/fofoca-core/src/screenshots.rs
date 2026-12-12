@@ -535,22 +535,72 @@ pub fn is_candidate(path: &Path) -> bool {
     !name.starts_with('.') && EXTENSIONS.contains(&ext.as_str()) && path.is_file()
 }
 
-fn candidates(dir: &Path) -> Vec<std::path::PathBuf> {
-    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
-    read.flatten().map(|e| e.path()).filter(|p| is_candidate(p)).collect()
+/// The folder's picture files, or `None` when it couldn't be read completely (D15): an
+/// unreadable folder, an entry that errored, a file whose metadata can't be read. A dangling link
+/// or a file that vanished meanwhile is simply not a picture.
+fn candidates(dir: &Path) -> Option<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if name.starts_with('.') || !EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => out.push(path),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(out)
 }
 
-/// The pictures in `dir` (not recursive) that belong to `meta`, oldest first. `others` are the
-/// other meetings, for back-to-back calls; `now` becomes each item's `added_at`.
-pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str) -> Vec<Item> {
+/// What a re-check of an item's own path found (D15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileState {
+    Present,
+    /// Confirmed gone: not found, and its folder can be listed.
+    Gone,
+    /// Can't tell (unmounted, no permission, an error): the item is kept as it is.
+    Unknown,
+}
+
+pub fn file_state(path: &Path) -> FileState {
+    match std::fs::metadata(path) {
+        Ok(_) => FileState::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match path.parent().map(std::fs::read_dir) {
+            Some(Ok(_)) => FileState::Gone,
+            _ => FileState::Unknown,
+        },
+        Err(_) => FileState::Unknown,
+    }
+}
+
+/// How the last scan went (D15), for the UI's status.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case", tag = "state", content = "reason")]
+pub enum ScanStatus {
+    Complete,
+    /// Nothing was changed; the reason says why.
+    Incomplete(String),
+    /// The setting is off, or the meeting isn't matched (an import, still recording).
+    Off,
+}
+
+/// The pictures in `dir` (not recursive) that belong to `meta`, oldest first, or `None` when the
+/// folder couldn't be read completely (D15). `others` are the other meetings, for back-to-back
+/// calls; `now` becomes each item's `added_at`.
+pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str) -> Option<Vec<Item>> {
     scan_in(dir, meta, others, recording, now, &Local)
 }
 
 /// [`scan`] with the zone file names are read in.
-pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz) -> Vec<Item> {
+pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz) -> Option<Vec<Item>> {
     let cands = candidates_of(meta, others, recording);
     let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
-    for path in candidates(dir) {
+    for path in candidates(dir)? {
         let Some((t, source)) = taken_at_in(&path, tz) else { continue };
         // D13: kept only when this meeting owns it
         if owner(t, &cands).map(|o| o.id.as_str()) != Some(meta.id.as_str()) {
@@ -561,11 +611,12 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
         found.push((t, item));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
-    found.into_iter().map(|(_, i)| i).collect()
+    Some(found.into_iter().map(|(_, i)| i).collect())
 }
 
-/// Merge a scan into the existing list (D5):
-/// - items whose file is gone are dropped (`exists`);
+/// Merge a **complete** scan into the existing list (D5, D15):
+/// - items whose file is confirmed gone are dropped (`exists` is false only then: not found in a
+///   folder that can be listed);
 /// - items this meeting no longer owns (`owned`, D13: a later meeting's core or a nearer margin
 ///   took them) are dropped **with their choice**; the owner picks them up at its own scan. Items
 ///   from a previous folder stay while this meeting owns them;
@@ -631,46 +682,52 @@ pub fn file_of(item: &Item) -> std::path::PathBuf {
     expand(Path::new(&item.path))
 }
 
-/// Re-scan a meeting and merge into its `screenshots.json` (D5). Nothing is scanned when the
-/// setting is off, for unfinished meetings and imports, or when the folder doesn't exist (then
-/// the list is left as it is: an unmounted folder mustn't drop the choices). No file is written
-/// when nothing ever matched. Returns the list.
+/// Re-scan a meeting and merge into its `screenshots.json` (D5). Returns the list.
 pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<Option<ShotList>> {
+    Ok(refresh_status(store, cfg, id, now)?.0)
+}
+
+/// [`refresh`], also saying how the scan went. Nothing is scanned when the setting is off or for
+/// meetings that aren't matched (imports, unfinished). An **incomplete** scan (D15) changes
+/// nothing at all: a missing or unreadable folder, an entry that errored, or any meeting whose
+/// `meta.json` can't be read (ownership needs the complete set). No file is written when nothing
+/// ever matched.
+pub fn refresh_status(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<(Option<ShotList>, ScanStatus)> {
     let meta = store.meta(id)?;
-    if !cfg.enabled || !matchable(&meta) || !cfg.dir.is_dir() {
-        return Ok(store.screenshots(id));
+    if !cfg.enabled || !matchable(&meta) {
+        return Ok((store.screenshots(id), ScanStatus::Off));
+    }
+    if !cfg.dir.is_dir() {
+        return Ok((store.screenshots(id), ScanStatus::Incomplete("Folder not found".into())));
     }
     let now = now.to_rfc3339();
     let folder = collapse_home(&cfg.dir);
-    let mut failed = None;
+    let mut status = ScanStatus::Complete;
     // The whole scan runs under the meeting's lock (D14): no other writer can slip a change in
     // between what this scan read and what it writes.
     let out = store.update_screenshots(id, |existing| {
-        let others = match store.list(None) {
-            Ok(o) => o,
-            Err(e) => {
-                failed = Some(e);
-                return existing;
-            }
+        let Ok(others) = store.list_strict() else {
+            status = ScanStatus::Incomplete("A meeting couldn't be read".into());
+            return existing;
         };
         let recording: Vec<String> = others.iter().filter(|o| store.recording_now(o)).map(|o| o.id.clone()).collect();
-        let scanned = scan(&cfg.dir, &meta, &others, &recording, &now);
+        let Some(scanned) = scan(&cfg.dir, &meta, &others, &recording, &now) else {
+            status = ScanStatus::Incomplete("Folder can't be read".into());
+            return existing;
+        };
         if existing.is_none() && scanned.is_empty() {
             return None;
         }
         let mut list = existing.unwrap_or_else(|| ShotList::new(folder.clone()));
         let cands = candidates_of(&meta, &others, &recording);
         let owned = |i: &Item| parse(&i.taken_at).is_none_or(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id));
-        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_of(i).is_file(), owned);
+        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_state(&file_of(i)) != FileState::Gone, owned);
         list.items = items;
         list.assign_ids();
         list.folder = folder;
         Some(list)
     })?;
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(out),
-    }
+    Ok((out, status))
 }
 
 /// Where the screenshot setting is read from at the moment of each automatic folder read (D5):
@@ -702,7 +759,7 @@ pub fn folder_status(dir: &Path) -> FolderStatus {
     if !dir.is_dir() {
         return FolderStatus { exists: false, count: 0, newest: None };
     }
-    let files = candidates(dir);
+    let files = candidates(dir).unwrap_or_default();
     let newest = files.iter().filter_map(|p| taken_at(p).map(|(t, _)| t)).max().map(|t| t.to_rfc3339());
     FolderStatus { exists: true, count: files.len(), newest }
 }
@@ -939,7 +996,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join(".Screenshot From 2026-12-10 14-12-00.png"), b"x").unwrap(); // hidden
         std::fs::create_dir_all(dir.join("old")).unwrap();
         write_named(&dir.join("old"), "2026-12-10 14-13-00", "png"); // not recursive
-        let items = scan_in(&dir, &m, &[], &[], "2026-12-10T14:40:00-03:00", &tz);
+        let items = scan_in(&dir, &m, &[], &[], "2026-12-10T14:40:00-03:00", &tz).unwrap();
         let got: Vec<(f64, Place, Source)> = items.iter().map(|i| (i.at_s, i.place, i.source)).collect();
         assert_eq!(got, vec![(0.0, Place::Before, Source::Name), (585.0, Place::During, Source::Name), (602.0, Place::During, Source::Name), (1920.0, Place::After, Source::Name)]);
         assert!(items.iter().all(|i| i.choice.is_none() && i.suggestion.is_none() && i.added_at == "2026-12-10T14:40:00-03:00"));
@@ -960,13 +1017,13 @@ pub(crate) mod tests {
         write_named(&dir, "2026-12-10 10-29-00", "png"); // A's core, B's margin → A
         write_named(&dir, "2026-12-10 10-30-30", "png"); // 30 s from both → the earlier meeting, A
         let all = [a.clone(), b.clone()];
-        let times = |m: &MeetingMeta| scan_in(&dir, m, &all, &[], "now", &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>();
+        let times = |m: &MeetingMeta| scan_in(&dir, m, &all, &[], "now", &tz).unwrap().into_iter().map(|i| i.taken_at).collect::<Vec<_>>();
         assert_eq!(times(&a), vec!["2026-12-10T10:29:00-03:00", "2026-12-10T10:30:20-03:00", "2026-12-10T10:30:30-03:00"]);
         assert_eq!(times(&b), vec!["2026-12-10T10:30:50-03:00", "2026-12-10T10:31:30-03:00"]);
         // an import next door doesn't claim anything
         let mut imported = b.clone();
         imported.imported_from = Some("call.m4a".into());
-        assert_eq!(scan_in(&dir, &a, &[a.clone(), imported], &[], "now", &tz).len(), 5);
+        assert_eq!(scan_in(&dir, &a, &[a.clone(), imported], &[], "now", &tz).unwrap().len(), 5);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -981,7 +1038,7 @@ pub(crate) mod tests {
         write_named(&dir, "2026-12-10 10-31-00", "png"); // A +60 s, B −30 s → B
         write_named(&dir, "2026-12-10 10-32-00", "png"); // A's margin, B's core → B
         let times = |m: &MeetingMeta, others: &[MeetingMeta], recording: &[String]| {
-            scan_in(&dir, m, others, recording, "now", &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>()
+            scan_in(&dir, m, others, recording, "now", &tz).unwrap().into_iter().map(|i| i.taken_at).collect::<Vec<_>>()
         };
         let live = ["b".to_string()];
         // A scanned while B is still recording (its lock held): B's pictures stay out of A
@@ -1432,6 +1489,72 @@ pub(crate) mod tests {
         let l = store.screenshots(&id).unwrap();
         assert_eq!(l.revision, start_rev + 2 * ROUNDS as u64, "both processes' writes counted: the lock is shared across processes");
         assert_eq!((l.items[0].choice, l.items[1].choice), (Some(Choice::Keep), Some(Choice::LeaveOut)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_incomplete_scan_changes_nothing_and_deletion_must_be_confirmed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("incomplete");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        m.finished = true;
+        m.duration_s = 600.0;
+        m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&m).unwrap();
+        let name = |dir: &Path, secs: i64| dir.join(format!("Screenshot From {}.png", (start + Duration::seconds(secs)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S")));
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        for secs in [30, 60, 90] {
+            std::fs::write(name(&shots, secs), b"x").unwrap();
+        }
+        refresh(&store, &cfg, &m.id, now).unwrap();
+        store.update_screenshots(&m.id, |l| l.map(|mut l| { l.items[0].choice = Some(Choice::LeaveOut); l })).unwrap();
+        let saved = store.screenshots(&m.id).unwrap();
+        let unchanged = |what: &str, cfg: &ScreenshotsConfig| {
+            let (list, status) = refresh_status(&store, cfg, &m.id, now).unwrap();
+            assert_eq!(list.as_ref(), Some(&saved), "{what}: nothing changed");
+            assert!(matches!(status, ScanStatus::Incomplete(_)), "{what}: {status:?}");
+        };
+        // a missing folder (unmounted): nothing dropped, choices kept
+        unchanged("missing folder", &ScreenshotsConfig { enabled: true, dir: root.join("unmounted") });
+        // an unreadable folder, even with a file really gone meanwhile
+        std::fs::remove_file(name(&shots, 90)).unwrap();
+        let running_as_root = unsafe { libc::geteuid() } == 0;
+        if !running_as_root {
+            std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o000)).unwrap();
+            unchanged("unreadable folder", &cfg);
+            std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // another meeting's meta.json can't be read: ownership is unknown, so nothing changes
+        let other = store.create(&crate::StartInfo::default()).unwrap();
+        std::fs::write(store.dir(&other.id).join("meta.json"), b"{ not json").unwrap();
+        unchanged("unreadable meeting", &cfg);
+        std::fs::remove_dir_all(store.dir(&other.id)).unwrap();
+        // a complete scan: the confirmed deletion goes, the others (and the choice) stay
+        let (list, status) = refresh_status(&store, &cfg, &m.id, now).unwrap();
+        assert_eq!(status, ScanStatus::Complete);
+        assert_eq!(list.unwrap().items.iter().map(|i| (i.at_s, i.choice)).collect::<Vec<_>>(), vec![(30.0, Some(Choice::LeaveOut)), (60.0, None)]);
+        // the folder setting changes to an empty one: nothing is removed by that alone, and the
+        // old items are re-checked by their own path
+        let empty = root.join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let moved = ScreenshotsConfig { enabled: true, dir: empty };
+        assert_eq!(refresh(&store, &moved, &m.id, now).unwrap().unwrap().items.len(), 2);
+        if !running_as_root {
+            // the old folder becomes unreadable and a file in it is gone: can't tell, so kept
+            std::fs::remove_file(name(&shots, 60)).unwrap();
+            std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(file_state(&name(&shots, 60)), FileState::Unknown);
+            assert_eq!(refresh(&store, &moved, &m.id, now).unwrap().unwrap().items.len(), 2);
+            std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // readable again: now confirmed gone
+            assert_eq!(file_state(&name(&shots, 60)), FileState::Gone);
+            assert_eq!(refresh(&store, &moved, &m.id, now).unwrap().unwrap().items.len(), 1);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

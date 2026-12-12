@@ -6,8 +6,10 @@
   import { isOut, kept, label, reviewSummary, toggleChoice } from "../lib/screenshots";
   import { clockTime } from "../lib/format";
 
-  let { items, reviewing, folder, onchoose, onkeepall, ondone, onreviewagain, onexclude, onputback, onopen, onsettings }: {
+  let { items, reviewing, folder, scanNote = null, onchoose, onkeepall, ondone, onreviewagain, onexclude, onputback, onopen, onsettings }: {
     items: ShotItem[]; reviewing: boolean; folder: string | null;
+    /** Why the last scan changed nothing (D15), e.g. "Folder can't be read". */
+    scanNote?: string | null;
     onchoose: (n: number, choice: ShotChoice | null) => void; onkeepall: () => void; ondone: () => void; onreviewagain: () => void;
     onexclude: (n: number) => void; onputback: (n: number) => void; onopen: (n: number) => void; onsettings?: () => void;
   } = $props();
@@ -25,6 +27,7 @@
   </div>
 {/snippet}
 
+{#if scanNote}<p class="scannote">⚠ {scanNote} — the list wasn't updated; what was matched before is unchanged.</p>{/if}
 {#if !items.length}
   <p class="faint">No screenshots were taken during this call.</p>
 {:else if reviewing}
@@ -80,6 +83,7 @@
 <div class="card shotnote">Screenshots you took between 1 min before and 3 min after the call{#if folder}, from <code>{folder}</code>{/if}. They stay in that folder — fo-foca only shows them here.{#if onsettings}{" "}<button class="link" onclick={onsettings}>Settings</button>{/if}</div>
 
 <style>
+  .scannote { font-size: 12.5px; margin: 0 0 10px; color: var(--warn); }
   .revbar { display: flex; align-items: center; gap: 10px; max-width: 900px; margin-bottom: 14px; flex-wrap: wrap; }
   .revbar .sum { color: var(--ink-2); font-size: 13px; margin-right: auto; }
   .shotgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(206px, 1fr)); gap: 14px; max-width: 900px; }

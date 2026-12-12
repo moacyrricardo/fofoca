@@ -379,6 +379,20 @@ impl Store {
 
     /// All meetings (or only those carrying `label`), newest first. Folders without a readable
     /// meta.json are skipped.
+    /// Every meeting, or an error when any meeting folder's `meta.json` can't be read (spec 027
+    /// D15: ownership needs the complete set; `list` silently skips unreadable ones).
+    pub fn list_strict(&self) -> Result<Vec<MeetingMeta>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&self.root)? {
+            let path = e?.path().join("meta.json");
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // not a meeting folder
+                _ => out.push(read_json::<MeetingMeta>(&path).with_context(|| format!("reading {}", path.display()))?),
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list(&self, label: Option<&str>) -> Result<Vec<MeetingMeta>> {
         let label = label.and_then(labels::normalize);
         let mut out: Vec<MeetingMeta> = std::fs::read_dir(&self.root)?

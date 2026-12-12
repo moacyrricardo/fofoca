@@ -486,9 +486,10 @@ function checkedShots(id: string, revision: number) {
 function shotView(id: string): ShotView {
   const l = shotsOf(id);
   const enabled = shotSettings.enabled;
-  if (!l) return { revision: 0, items: [], reviewed: false, pending: 0, enabled };
+  const scan = enabled ? { state: "complete" as const } : { state: "off" as const };
+  if (!l) return { revision: 0, items: [], reviewed: false, pending: 0, enabled, scan };
   const pending = l.reviewed_at ? 0 : l.items.filter((i) => !i.choice).length; // fakes are never re-scanned
-  return { revision: l.revision, items: l.items.map((i) => ({ ...i })), reviewed: !!l.reviewed_at, pending, enabled };
+  return { revision: l.revision, items: l.items.map((i) => ({ ...i })), reviewed: !!l.reviewed_at, pending, enabled, scan };
 }
 let shotSettings: ShotSettings = { enabled: true, dir: "~/Pictures/Screenshots", default_dir: "~/Pictures/Screenshots", exists: true, count: 128, newest: at(14, 42) };
 
