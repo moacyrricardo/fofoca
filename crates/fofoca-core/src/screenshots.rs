@@ -526,6 +526,16 @@ pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<F
     })
 }
 
+/// Where the screenshot setting is read from at the moment of each automatic folder read (D5):
+/// the app's live config, or the config file for the CLI, never a copy taken earlier.
+pub type SettingsSource = std::sync::Arc<dyn Fn() -> ScreenshotsConfig + Send + Sync>;
+
+/// The stop scan (D5): the setting is read now, so turning matching off during a call means no
+/// folder read at Stop.
+pub fn scan_at_stop(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<Option<ShotList>> {
+    refresh(store, &settings(), id, now)
+}
+
 /// What Settings shows about the folder (D10).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct FolderStatus {
@@ -533,6 +543,12 @@ pub struct FolderStatus {
     pub count: usize,
     /// RFC 3339 time the newest picture was taken.
     pub newest: Option<String>,
+}
+
+/// The Settings status line's facts, or `None` with the setting off: then the folder isn't read
+/// at all (D5).
+pub fn settings_status(cfg: &ScreenshotsConfig) -> Option<FolderStatus> {
+    cfg.enabled.then(|| folder_status(&cfg.dir))
 }
 
 pub fn folder_status(dir: &Path) -> FolderStatus {
@@ -952,6 +968,39 @@ pub(crate) mod tests {
         assert_eq!((st.exists, st.count), (true, 3));
         assert_eq!(st.newest, Some((start + Duration::seconds(700)).with_timezone(&Local).fixed_offset().to_rfc3339()));
         assert_eq!(folder_status(&root.join("nope")), FolderStatus { exists: false, count: 0, newest: None });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_setting_is_read_at_each_automatic_folder_read() {
+        let root = temp_dir("live-setting");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        m.finished = true;
+        m.duration_s = 600.0;
+        m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&m).unwrap();
+        std::fs::write(shots.join(format!("Screenshot From {}.png", (start + Duration::seconds(30)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"))), b"x").unwrap();
+        let now = Local::now().fixed_offset();
+        // on when the recording started, turned off during the call: the stop scan reads "off"
+        let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (flag, dir) = (on.clone(), shots.clone());
+        let source: SettingsSource = std::sync::Arc::new(move || ScreenshotsConfig { enabled: flag.load(std::sync::atomic::Ordering::SeqCst), dir: dir.clone() });
+        on.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(scan_at_stop(&store, source.as_ref(), &m.id, now).unwrap(), None);
+        assert!(!store.dir(&m.id).join("screenshots.json").exists(), "no scan with the setting off at Stop");
+        // opening the meeting with the setting off reads no folder either
+        assert_eq!(refresh(&store, &source(), &m.id, now).unwrap(), None);
+        assert!(!store.dir(&m.id).join("screenshots.json").exists());
+        // nor does the Settings status line
+        assert_eq!(settings_status(&source()), None);
+        // turned back on: the next read sees it
+        on.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(scan_at_stop(&store, source.as_ref(), &m.id, now).unwrap().unwrap().items.len(), 1);
+        assert_eq!(settings_status(&source()).map(|s| s.count), Some(1));
         std::fs::remove_dir_all(root).unwrap();
     }
 

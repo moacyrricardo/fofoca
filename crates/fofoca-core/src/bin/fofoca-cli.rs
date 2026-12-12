@@ -465,7 +465,10 @@ fn record(cfg: Config, store: Store, args: &[String]) -> Result<()> {
         other => eprintln!("{}", serde_json::to_string(other).unwrap_or_default()),
     });
     let labels: Vec<String> = args.windows(2).filter(|w| w[0] == "--label").map(|w| w[1].clone()).collect();
-    let session = Session::start(cfg, store, &StartInfo { title, labels, ..Default::default() }, sink)?;
+    // Spec 027 D5: the stop scan reads the setting from the config file when it runs.
+    let initial = cfg.screenshots.clone();
+    let shots: fofoca_core::screenshots::SettingsSource = Arc::new(move || Config::load_or_create().map(|c| c.screenshots).unwrap_or_else(|_| initial.clone()));
+    let session = Session::start(cfg, store, &StartInfo { title, labels, ..Default::default() }, sink, shots)?;
     let t0 = Instant::now();
     let mut asked = false;
     while t0.elapsed() < Duration::from_secs(seconds) {
