@@ -10,8 +10,8 @@ use crate::{err, AppState, CmdResult};
 
 #[derive(Serialize)]
 pub struct ShotItemView {
-    /// Index in `screenshots.json`, used by the other commands.
-    n: usize,
+    /// Stable within the meeting, never reused (D14): the other commands address pictures by it.
+    id: u64,
     url: String,
     taken_at: String,
     at_s: f64,
@@ -24,6 +24,8 @@ pub struct ShotItemView {
 
 #[derive(Serialize)]
 pub struct ShotView {
+    /// The list's revision: changes carry it back and are refused when it's no longer current.
+    revision: u64,
     items: Vec<ShotItemView>,
     /// Done was pressed at least once.
     reviewed: bool,
@@ -35,20 +37,19 @@ pub struct ShotView {
 
 fn view_of(state: &AppState, id: &str, list: Option<ShotList>) -> ShotView {
     let enabled = state.cfg().screenshots.enabled;
-    let Some(list) = list else { return ShotView { items: Vec::new(), reviewed: false, pending: 0, enabled } };
+    let Some(list) = list else { return ShotView { revision: 0, items: Vec::new(), reviewed: false, pending: 0, enabled } };
     let pending = screenshots::review_pending(&list);
     let reviewed = list.reviewed_at.is_some();
     let items = list
         .items
         .into_iter()
-        .enumerate()
-        .map(|(n, i)| ShotItemView { n, url: state.media.shot_url(id, n), taken_at: i.taken_at, at_s: i.at_s, place: i.place, source: i.source, choice: i.choice, suggestion: i.suggestion })
+        .map(|i| ShotItemView { id: i.id, url: state.media.shot_url(id, i.id), taken_at: i.taken_at, at_s: i.at_s, place: i.place, source: i.source, choice: i.choice, suggestion: i.suggestion })
         .collect();
-    ShotView { items, reviewed, pending, enabled }
+    ShotView { revision: list.revision, items, reviewed, pending, enabled }
 }
 
-/// The meeting's screenshots, re-scanning the folder first (D5) when the setting is on and the
-/// meeting isn't being recorded. Off the UI thread: the scan reads the folder.
+/// The meeting's screenshots, re-scanning the folder first (D5) when the setting, read now, is on
+/// and the meeting isn't being recorded. Off the UI thread: the scan reads the folder.
 #[tauri::command]
 pub async fn meeting_screenshots(app: AppHandle, id: String) -> CmdResult<ShotView> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -65,46 +66,53 @@ pub async fn meeting_screenshots(app: AppHandle, id: String) -> CmdResult<ShotVi
     .map_err(err)?
 }
 
-/// Change the list and save it; an error when the meeting has none or `n` isn't in it.
-fn change(state: &AppState, id: &str, f: impl FnOnce(&mut ShotList) -> bool) -> CmdResult<ShotView> {
-    let mut found = false;
+/// Change the list under its lock (D14); a refusal (`stale: …`, `no_such_picture: …`) writes
+/// nothing and is returned as the error, which the UI matches on.
+fn change(state: &AppState, id: &str, f: impl FnOnce(&mut ShotList) -> Result<(), screenshots::Refused>) -> CmdResult<ShotView> {
+    let mut refused = None;
     let list = state
         .store
         .update_screenshots(id, |l| {
-            let mut l = l?;
-            found = f(&mut l);
-            found.then_some(l)
+            let Some(mut l) = l else {
+                refused = Some("no_such_picture: this meeting has no screenshots listed".to_string());
+                return None;
+            };
+            let unchanged = l.clone();
+            match f(&mut l) {
+                Ok(()) => Some(l),
+                Err(e) => {
+                    refused = Some(e.to_string());
+                    Some(unchanged) // equal to what's on disk: nothing is written
+                }
+            }
         })
         .map_err(err)?;
-    if !found {
-        return Err("that screenshot isn't listed for this meeting any more".into());
+    if let Some(e) = refused {
+        return Err(e);
     }
     Ok(view_of(state, id, list))
 }
 
-/// Keep, leave out, or clear the choice (`null`) for item `n`.
+/// Keep, leave out, or clear (`null`) one picture's choice, outside the review: the viewer's
+/// "Not part of this call", Undo and Put back (D8). `revision` is the one the UI last loaded.
 #[tauri::command]
-pub fn set_screenshot_choice(state: State<AppState>, id: String, n: usize, choice: Option<Choice>) -> CmdResult<ShotView> {
-    change(&state, &id, |l| l.items.get_mut(n).map(|i| i.choice = choice).is_some())
+pub fn set_screenshot_choice(state: State<AppState>, id: String, item: u64, choice: Option<Choice>, revision: u64) -> CmdResult<ShotView> {
+    change(&state, &id, |l| screenshots::set_choice(l, revision, item, choice))
 }
 
-/// Keep all: every picture marked Keep (the review stays open until Done).
-#[tauri::command]
-pub fn keep_all_screenshots(state: State<AppState>, id: String) -> CmdResult<ShotView> {
-    change(&state, &id, |l| {
-        l.items.iter_mut().for_each(|i| i.choice = Some(Choice::Keep));
-        true
-    })
+#[derive(serde::Deserialize)]
+pub struct DraftEntry {
+    item: u64,
+    choice: Option<Choice>,
 }
 
-/// Done: untouched pictures take the suggestion, or are kept without one (D7, A2).
+/// Done (D7 A2): the review draft applied in one write; untouched pictures take the suggestion,
+/// or Keep without one.
 #[tauri::command]
-pub fn finish_screenshot_review(state: State<AppState>, id: String) -> CmdResult<ShotView> {
+pub fn apply_screenshot_review(state: State<AppState>, id: String, revision: u64, drafts: Vec<DraftEntry>) -> CmdResult<ShotView> {
     let now = chrono::Local::now().to_rfc3339();
-    change(&state, &id, |l| {
-        screenshots::finish_review(l, &now);
-        true
-    })
+    let drafts: Vec<(u64, Option<Choice>)> = drafts.into_iter().map(|d| (d.item, d.choice)).collect();
+    change(&state, &id, |l| screenshots::apply_review(l, revision, &drafts, &now))
 }
 
 #[derive(Serialize)]

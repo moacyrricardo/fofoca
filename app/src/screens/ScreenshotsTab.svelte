@@ -34,14 +34,14 @@
     <button class="btn teal sm" onclick={ondone}>Done</button>
   </div>
   <div class="shotgrid">
-    {#each items as s (s.n)}
+    {#each items as s (s.id)}
       <div class="shot" class:out={s.choice === "leave_out"}>
-        <button class="picbtn" onclick={() => onopen(s.n)} title="Open"><img class="pic" src={s.url} alt="" /></button>
+        <button class="picbtn" onclick={() => onopen(s.id)} title="Open"><img class="pic" src={s.url} alt="" /></button>
         {@render cap(s)}
         <div class="rv">
           <div class="seg2">
-            <button class="k" class:on={s.choice === "keep"} onclick={() => onchoose(s.n, toggleChoice(s.choice, "keep"))}>✓ Keep</button>
-            <button class="o" class:on={s.choice === "leave_out"} onclick={() => onchoose(s.n, toggleChoice(s.choice, "leave_out"))}>✕ Leave out</button>
+            <button class="k" class:on={s.choice === "keep"} onclick={() => onchoose(s.id, toggleChoice(s.choice, "keep"))}>✓ Keep</button>
+            <button class="o" class:on={s.choice === "leave_out"} onclick={() => onchoose(s.id, toggleChoice(s.choice, "leave_out"))}>✕ Leave out</button>
           </div>
           {#if s.choice}<span class="chosen you">Your choice</span>{:else}<span class="chosen">Not chosen yet — kept unless you leave it out</span>{/if}
         </div>
@@ -54,10 +54,10 @@
     <button class="btn ghost sm" onclick={onreviewagain}>Review again</button>
   </div>
   <div class="shotgrid">
-    {#each shown as s (s.n)}
+    {#each shown as s (s.id)}
       <div class="shot">
-        <button class="picbtn" onclick={() => onopen(s.n)} title="Open"><img class="pic" src={s.url} alt="" /></button>
-        <button class="x" onclick={() => onexclude(s.n)} title="Not part of this call">✕</button>
+        <button class="picbtn" onclick={() => onopen(s.id)} title="Open"><img class="pic" src={s.url} alt="" /></button>
+        <button class="x" onclick={() => onexclude(s.id)} title="Not part of this call">✕</button>
         {@render cap(s, true)}
       </div>
     {:else}
@@ -69,8 +69,8 @@
       {out.length} left out · <button class="link" onclick={() => (showOut = !showOut)}>{showOut ? "hide" : "show"}</button>
       {#if showOut}
         <div class="exl">
-          {#each out as s (s.n)}
-            <div class="exrow"><img src={s.url} alt="" /><span class="grow">{label(s)} · taken {clockTime(s.taken_at)} — not part of this call</span><button class="btn ghost sm" onclick={() => onputback(s.n)}>Put back</button></div>
+          {#each out as s (s.id)}
+            <div class="exrow"><img src={s.url} alt="" /><span class="grow">{label(s)} · taken {clockTime(s.taken_at)} — not part of this call</span><button class="btn ghost sm" onclick={() => onputback(s.id)}>Put back</button></div>
           {/each}
         </div>
       {/if}

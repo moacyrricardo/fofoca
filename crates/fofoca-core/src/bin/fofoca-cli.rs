@@ -729,7 +729,7 @@ fn screenshots(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
             Some(Choice::LeaveOut) => "leave out",
         };
         let source = serde_json::to_value(i.source)?.as_str().unwrap_or_default().to_string();
-        println!("  {when:>11}  taken {}  by {source:<8}  {choice}", i.taken_at);
+        println!("  #{:<4} {when:>11}  taken {}  by {source:<8}  {choice}", i.id, i.taken_at);
     }
     Ok(())
 }

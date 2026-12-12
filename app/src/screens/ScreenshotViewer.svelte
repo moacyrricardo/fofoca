@@ -11,12 +11,12 @@
     onclose: () => void; onstep: (n: number) => void; onexclude: (n: number) => void; onputback: (n: number) => void; onshow: (at_s: number) => void;
   } = $props();
 
-  const i = $derived(items.findIndex((s) => s.n === n));
+  const i = $derived(items.findIndex((s) => s.id === n));
   const s = $derived(i >= 0 ? items[i] : null);
 
   function step(d: number) {
     const next = items[i + d];
-    if (next) onstep(next.n);
+    if (next) onstep(next.id);
   }
   function onkey(e: KeyboardEvent) {
     if (e.key === "Escape") onclose();
@@ -49,9 +49,9 @@
         <span class="src">{sourceText(s.source)}</span>
         <button class="btn ghost sm" onclick={() => onshow(s.at_s)}>Show in transcript</button>
         {#if isOut(s)}
-          <button class="btn ghost sm" onclick={() => onputback(s.n)}>↩ Put back</button>
+          <button class="btn ghost sm" onclick={() => onputback(s.id)}>↩ Put back</button>
         {:else}
-          <button class="btn ghost sm danger" onclick={() => onexclude(s.n)}>✕ Not part of this call</button>
+          <button class="btn ghost sm danger" onclick={() => onexclude(s.id)}>✕ Not part of this call</button>
         {/if}
       </div>
     </div>

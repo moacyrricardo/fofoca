@@ -13,8 +13,8 @@
   <div class="hd">📷 ON SCREEN <span class="count">{c.index} of {c.total}</span></div>
   {#if c.current}
     {@const s = c.current}
-    {#key s.n}
-      <button class="frame" onclick={() => onopen(s.n)} title="Open"><img src={s.url} alt="" /></button>
+    {#key s.id}
+      <button class="frame" onclick={() => onopen(s.id)} title="Open"><img src={s.url} alt="" /></button>
     {/key}
     <div class="meta">
       {#if s.place === "during"}<span class="t">{label(s)}</span>{:else}<span class="tag" class:after={s.place === "after"}>{label(s)}</span>{/if}

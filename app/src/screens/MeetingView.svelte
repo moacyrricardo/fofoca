@@ -117,7 +117,7 @@
   const showShotsTab = $derived(!!meeting && tabVisible(shots, !!meeting.meta.imported_from));
   const banner = $derived(shots && meeting?.meta.finished && !processing && !(tab === "shots" && reviewing) ? bannerText(shots) : null);
   const inline = $derived(placeInline(starts, shotItems));
-  const nowShot = $derived(active ? currentAt(shotItems, player.time).current?.n ?? null : null);
+  const nowShot = $derived(active ? currentAt(shotItems, player.time).current?.id ?? null : null);
   const shotTicks = $derived(ticks(shotItems, player.duration));
   const panel = $derived(active && keptShots(shotItems).length > 0);
 
@@ -127,7 +127,7 @@
       shots = v;
       if (preview && ["#review", "#shots", "#viewer"].includes(location.hash) && tab !== "shots") { // browser preview only
         openShots();
-        if (location.hash === "#viewer" && v.items.length) openViewer(keptShots(v.items)[0]?.n ?? v.items[0].n, false);
+        if (location.hash === "#viewer" && v.items.length) openViewer(keptShots(v.items)[0]?.id ?? v.items[0].id, false);
       }
     }).catch((e) => notify(String(e), true));
     if (shotFolder === null) api.screenshotSettings().then((s) => (shotFolder = s.dir)).catch(() => {});
@@ -136,22 +136,31 @@
     tab = "shots";
     reviewing = !!shots && (!shots.reviewed || shots.pending > 0);
   }
-  async function shotCall(f: () => Promise<ShotView>) {
-    try { shots = await f(); }
-    catch (e) { notify(String(e), true); }
+  async function shotCall(f: () => Promise<ShotView>): Promise<boolean> {
+    try { shots = await f(); return true; }
+    catch (e) {
+      const msg = String(e);
+      if (/stale|no_such_picture/.test(msg)) {
+        // The list changed meanwhile (a re-scan, another window): show the current one (D14).
+        try { shots = await api.meetingScreenshots(id); } catch { /* keep what we have */ }
+        notify("The screenshots changed meanwhile — they've been reloaded; try again.", true);
+      } else notify(msg, true);
+      return false;
+    }
   }
-  const choose = (n: number, choice: ShotChoice | null) => shotCall(() => api.setScreenshotChoice(id, n, choice));
+  /** One picture's choice against the revision last loaded (D14); a refusal reloads the list. */
+  const choose = (item: number, choice: ShotChoice | null) => shotCall(() => api.setScreenshotChoice(id, item, choice, shots?.revision ?? 0));
   function openViewer(n: number, all: boolean) {
     viewAll = all;
     viewing = n;
   }
   /** "Not part of this call" outside the review grid: immediate, with an Undo toast (D8). */
   async function leaveOut(n: number) {
-    const before = shotItems.find((s) => s.n === n)?.choice ?? null;
+    const before = shotItems.find((s) => s.id === n)?.choice ?? null;
     if (viewing === n && !viewAll) {
-      const list = viewerList(shotItems, false), i = list.findIndex((s) => s.n === n);
+      const list = viewerList(shotItems, false), i = list.findIndex((s) => s.id === n);
       const next = list[i + 1] ?? list[i - 1];
-      viewing = next && next.n !== n ? next.n : null;
+      viewing = next && next.id !== n ? next.id : null;
     }
     await choose(n, "leave_out");
     toast = { n, before };
@@ -313,10 +322,10 @@
 </script>
 
 {#snippet shotRow(list: ShotItem[])}
-  <div class="shotrow" class:now={list.some((s) => s.n === nowShot)}>
+  <div class="shotrow" class:now={list.some((s) => s.id === nowShot)}>
     <span class="lbl">📷 {[...new Set(list.map(shotLabel))].join(", ")}</span>
-    {#each list as s (s.n)}
-      <button class="mini" class:now={s.n === nowShot} title={`${shotLabel(s)} · taken ${clockTime(s.taken_at)}`} onclick={() => openViewer(s.n, false)}><img src={s.url} alt="" /></button>
+    {#each list as s (s.id)}
+      <button class="mini" class:now={s.id === nowShot} title={`${shotLabel(s)} · taken ${clockTime(s.taken_at)}`} onclick={() => openViewer(s.id, false)}><img src={s.url} alt="" /></button>
     {/each}
   </div>
 {/snippet}
@@ -436,8 +445,8 @@
     {:else if tab === "shots"}
       <ScreenshotsTab items={shotItems} {reviewing} folder={shotFolder}
         onchoose={choose}
-        onkeepall={() => shotCall(() => api.keepAllScreenshots(id))}
-        ondone={async () => { await shotCall(() => api.finishScreenshotReview(id)); reviewing = false; }}
+        onkeepall={async () => { for (const s of shotItems) if (s.choice !== "keep" && !(await choose(s.id, "keep"))) break; }}
+        ondone={async () => { if (await shotCall(() => api.applyScreenshotReview(id, shots?.revision ?? 0, []))) reviewing = false; }}
         onreviewagain={() => (reviewing = true)}
         onexclude={leaveOut}
         onputback={(n) => choose(n, "keep")}

@@ -1155,8 +1155,8 @@ mod tests {
         for (name, fill) in [("a.png", 1u8), ("b.png", 2), ("c.png", 3), ("d.JPG", 4)] {
             std::fs::write(pics.join(name), vec![fill; 2000]).unwrap();
         }
-        let item = |name: &str, at_s, place, choice| Item { path: pics.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None };
-        let list = ShotList { version: VERSION, folder: "x".into(), reviewed_at: None, items: vec![
+        let item = |name: &str, at_s, place, choice| Item { id: 0, path: pics.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None };
+        let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![
             item("a.png", 2.0, Place::During, Some(Choice::Keep)),
             item("b.png", 2.5, Place::During, None), // not reviewed yet: kept
             item("c.png", 3.0, Place::During, Some(Choice::LeaveOut)),

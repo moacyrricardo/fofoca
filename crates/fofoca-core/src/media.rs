@@ -6,8 +6,9 @@
 //! files of a real meeting folder (resolved through [`Store::audio_tracks`]). `Range` requests are
 //! honoured so the player can seek without reading the whole file.
 //!
-//! Spec 027 adds the meeting's screenshots: `/<token>/<id>/shot/<n>` is item `n` of its
-//! `screenshots.json` ([`Store::screenshot_file`]); nothing that isn't listed there is served.
+//! Spec 027 adds the meeting's screenshots: `/<token>/<meeting>/shot/<item id>` is the item with
+//! that stable id in its `screenshots.json` ([`Store::screenshot_file`]); ids are never reused, so
+//! an old URL can't reach another picture, and nothing that isn't listed is served.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -47,9 +48,9 @@ impl MediaServer {
         format!("http://127.0.0.1:{}/{}/{id}/{track}.wav", self.port, self.token)
     }
 
-    /// URL of item `n` of a meeting's screenshots (spec 027).
-    pub fn shot_url(&self, id: &str, n: usize) -> String {
-        format!("http://127.0.0.1:{}/{}/{id}/shot/{n}", self.port, self.token)
+    /// URL of the picture with stable id `item` in a meeting's screenshots (spec 027 D14).
+    pub fn shot_url(&self, id: &str, item: u64) -> String {
+        format!("http://127.0.0.1:{}/{}/{id}/shot/{item}", self.port, self.token)
     }
 
     /// The origin to allow in the CSP's `media-src` and `img-src`.
@@ -199,10 +200,10 @@ mod tests {
         for name in ["listed.png", "listed.JPG", "unlisted.png", "notes.txt"] {
             std::fs::write(shots.join(name), &picture).unwrap();
         }
-        let item = |name: &str, place| Item { path: shots.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s: 0.0, place, added_at: "a".into(), choice: None, suggestion: None };
+        let item = |name: &str, place| Item { id: 0, path: shots.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s: 0.0, place, added_at: "a".into(), choice: None, suggestion: None };
         let mut left_out = item("listed.JPG", Place::After);
         left_out.choice = Some(crate::screenshots::Choice::LeaveOut);
-        let list = ShotList { version: VERSION, folder: "x".into(), reviewed_at: None, items: vec![item("listed.png", Place::During), left_out, item("gone.png", Place::During), item("notes.txt", Place::During)] };
+        let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![item("listed.png", Place::During), left_out, item("gone.png", Place::During), item("notes.txt", Place::During)] }.upgraded(); // ids 1..=4
         store.save_screenshots(&a.id, &list).unwrap();
         let server = MediaServer::start(store).unwrap();
         let fetch = |url: &str| {
@@ -211,20 +212,21 @@ mod tests {
             (res.status().as_u16(), kind, res.bytes().unwrap().to_vec())
         };
 
-        let (code, kind, body) = fetch(&server.shot_url(&a.id, 0));
+        let (code, kind, body) = fetch(&server.shot_url(&a.id, 1));
         assert_eq!((code, kind.as_deref(), body), (200, Some("image/png"), picture.clone()));
-        assert_eq!(fetch(&server.shot_url(&a.id, 1)).1.as_deref(), Some("image/jpeg"), "left-out items are served too");
-        assert_eq!(fetch(&server.shot_url(&a.id, 2)).0, 404, "listed but gone");
-        assert_eq!(fetch(&server.shot_url(&a.id, 3)).0, 404, "listed but not an image");
-        assert_eq!(fetch(&server.shot_url(&a.id, 4)).0, 404, "past the end");
-        assert_eq!(fetch(&server.shot_url(&b.id, 0)).0, 404, "another meeting's index");
+        assert_eq!(fetch(&server.shot_url(&a.id, 2)).1.as_deref(), Some("image/jpeg"), "left-out items are served too");
+        assert_eq!(fetch(&server.shot_url(&a.id, 3)).0, 404, "listed but gone");
+        assert_eq!(fetch(&server.shot_url(&a.id, 4)).0, 404, "listed but not an image");
+        assert_eq!(fetch(&server.shot_url(&a.id, 5)).0, 404, "no such id");
+        assert_eq!(fetch(&server.shot_url(&a.id, 0)).0, 404, "id 0 is never given");
+        assert_eq!(fetch(&server.shot_url(&b.id, 1)).0, 404, "another meeting's id");
         let base = format!("{}/{}", server.origin(), server.token);
         assert_eq!(fetch(&format!("{base}/{}/shot/x", a.id)).0, 404);
         assert_eq!(fetch(&format!("{base}/{}/shot/-1", a.id)).0, 404);
         assert_eq!(fetch(&format!("{base}/{}/shot/unlisted.png", a.id)).0, 404);
-        assert_eq!(fetch(&format!("{base}/{}/shot/0/extra", a.id)).0, 404);
+        assert_eq!(fetch(&format!("{base}/{}/shot/1/extra", a.id)).0, 404);
         assert_eq!(fetch(&format!("{base}/{}/screenshots.json", a.id)).0, 404);
-        assert_eq!(fetch(&server.shot_url(&a.id, 0).replace(&server.token, "0000")).0, 404, "wrong token");
+        assert_eq!(fetch(&server.shot_url(&a.id, 1).replace(&server.token, "0000")).0, 404, "wrong token");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

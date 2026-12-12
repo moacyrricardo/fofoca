@@ -179,15 +179,22 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     }
     case "meeting_screenshots": return shotView(String(args?.id)) as T;
     case "set_screenshot_choice": {
-      const it = shotsOf(String(args?.id))?.items[Number(args?.n)];
-      if (!it) throw new Error("that screenshot isn't listed for this meeting any more");
+      const l = checkedShots(String(args?.id), Number(args?.revision));
+      const it = l.items.find((i) => i.id === Number(args?.item));
+      if (!it) throw new Error(`no_such_picture: picture ${args?.item} isn't listed for this meeting any more`);
       it.choice = (args?.choice as ShotChoice | null) ?? null;
+      l.revision++;
       return shotView(String(args?.id)) as T;
     }
-    case "keep_all_screenshots": shotsOf(String(args?.id))?.items.forEach((i) => (i.choice = "keep")); return shotView(String(args?.id)) as T;
-    case "finish_screenshot_review": {
-      const l = shotsOf(String(args?.id));
-      if (l) { l.items.forEach((i) => (i.choice ??= i.suggestion && !i.suggestion.keep ? "leave_out" : "keep")); l.reviewed_at = new Date().toISOString(); }
+    case "apply_screenshot_review": {
+      const l = checkedShots(String(args?.id), Number(args?.revision));
+      const drafts = (args?.drafts as { item: number; choice: ShotChoice | null }[]) ?? [];
+      const missing = drafts.find((d) => !l.items.some((i) => i.id === d.item));
+      if (missing) throw new Error(`no_such_picture: picture ${missing.item} isn't listed for this meeting any more`);
+      for (const d of drafts) l.items.find((i) => i.id === d.item)!.choice = d.choice;
+      l.items.forEach((i) => (i.choice ??= i.suggestion && !i.suggestion.keep ? "leave_out" : "keep"));
+      l.reviewed_at = new Date().toISOString();
+      l.revision++;
       return shotView(String(args?.id)) as T;
     }
     case "screenshot_settings": return { ...shotSettings } as T;
@@ -452,15 +459,15 @@ const PICS = {
   },
   slide: () => svg('<rect x="0" y="0" width="320" height="200" fill="#1d3b55"/><rect x="28" y="40" width="200" height="16" rx="4" fill="#eaf3f6"/><rect x="28" y="66" width="140" height="9" rx="4" fill="#a9c4d0"/><circle cx="250" cy="130" r="40" fill="#64bfc4"/><path d="M250 130 L250 90 A40 40 0 0 1 288 142 Z" fill="#fd8f6e"/><rect x="28" y="110" width="120" height="7" rx="3" fill="#7e9cab"/><rect x="28" y="124" width="100" height="7" rx="3" fill="#7e9cab"/><rect x="28" y="138" width="110" height="7" rx="3" fill="#7e9cab"/>'),
 };
-type FakeShot = Omit<ShotItem, "n">;
-const fakeShots: Record<string, { reviewed_at: string | null; items: FakeShot[] }> = {};
+const fakeShots: Record<string, { revision: number; reviewed_at: string | null; items: ShotItem[] }> = {};
 function addShots(id: string, reviewed: boolean, list: [number, ShotItem["place"], keyof typeof PICS, ShotItem["source"], ShotChoice | null, number?][]) {
   const m = meetings.find((x) => x.meta.id === id)!;
   const start = Date.parse(m.meta.started_at);
   fakeShots[id] = {
+    revision: 1,
     reviewed_at: reviewed ? new Date(start + (m.meta.duration_s + 600) * 1000).toISOString() : null,
-    items: list.map(([at_s, place, pic, source, choice, wall]) => ({
-      url: PICS[pic](), taken_at: new Date(start + (wall ?? at_s) * 1000).toISOString(), at_s, place, source, choice, suggestion: null,
+    items: list.map(([at_s, place, pic, source, choice, wall], i) => ({
+      id: i + 1, url: PICS[pic](), taken_at: new Date(start + (wall ?? at_s) * 1000).toISOString(), at_s, place, source, choice, suggestion: null,
     })),
   };
 }
@@ -469,12 +476,19 @@ addShots("2026-11-19-140200", false, [[0, "before", "chat", "name", null, -40], 
 // Meeting 2: reviewed — one kept, one left out, one just after.
 addShots("2026-11-18-103000", true, [[5, "during", "diagram", "name", "keep"], [12, "during", "chat", "created", "leave_out"], [1920, "after", "board", "name", "keep", 2030]]);
 const shotsOf = (id: string) => fakeShots[id];
+/** Like the backend (D14): a change against an old revision is refused with nothing changed. */
+function checkedShots(id: string, revision: number) {
+  const l = shotsOf(id);
+  if (!l) throw new Error("no_such_picture: this meeting has no screenshots listed");
+  if (revision !== l.revision) throw new Error(`stale: the screenshots changed meanwhile (now revision ${l.revision}); reload and try again`);
+  return l;
+}
 function shotView(id: string): ShotView {
   const l = shotsOf(id);
   const enabled = shotSettings.enabled;
-  if (!l) return { items: [], reviewed: false, pending: 0, enabled };
+  if (!l) return { revision: 0, items: [], reviewed: false, pending: 0, enabled };
   const pending = l.reviewed_at ? 0 : l.items.filter((i) => !i.choice).length; // fakes are never re-scanned
-  return { items: l.items.map((i, n) => ({ ...i, n })), reviewed: !!l.reviewed_at, pending, enabled };
+  return { revision: l.revision, items: l.items.map((i) => ({ ...i })), reviewed: !!l.reviewed_at, pending, enabled };
 }
 let shotSettings: ShotSettings = { enabled: true, dir: "~/Pictures/Screenshots", default_dir: "~/Pictures/Screenshots", exists: true, count: 128, newest: at(14, 42) };
 
