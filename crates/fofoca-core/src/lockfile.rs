@@ -32,17 +32,38 @@ fn try_flock(file: &File, op: libc::c_int) -> std::io::Result<bool> {
 
 /// Take the exclusive lock on `path` (created if missing), waiting up to `wait`. An error, and
 /// nothing locked, when it's still held after that.
+///
+/// The wait is a blocking `flock` in the kernel's queue, so waiters are served in turn and a busy
+/// writer can't starve the others the way try-and-sleep polling does. It runs on a helper thread so
+/// the wait can be bounded: when the caller gives up, the helper's handoff fails and it drops the
+/// file, which releases the lock the moment it gets it. Nothing is ever left locked; an abandoned
+/// wait can hold the lock for that instant, which only delays the next locker.
 pub fn lock_exclusive(path: &Path, wait: Duration) -> Result<FileLock> {
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).with_context(|| format!("opening {}", path.display()))?;
+    if try_flock(&file, libc::LOCK_EX).with_context(|| format!("locking {}", path.display()))? {
+        return Ok(FileLock { _file: file });
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<File>>(0);
+    std::thread::Builder::new().name("flock-wait".into()).spawn(move || {
+        let got = loop {
+            // SAFETY: flock on a valid, open descriptor owned by `file`.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break Ok(file);
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                break Err(e);
+            }
+        };
+        // If the caller stopped waiting, this send fails and `got` (the file) is dropped here,
+        // releasing the lock.
+        let _ = tx.send(got);
+    })?;
     let deadline = Instant::now() + wait;
-    loop {
-        if try_flock(&file, libc::LOCK_EX).with_context(|| format!("locking {}", path.display()))? {
-            return Ok(FileLock { _file: file });
-        }
-        if Instant::now() >= deadline {
-            bail!("{} is busy (another fo-foca process is using it); try again", path.display());
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(file)) => Ok(FileLock { _file: file }),
+        Ok(Err(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+        Err(_) => bail!("{} is busy (another fo-foca process is using it); try again", path.display()),
     }
 }
 
@@ -71,6 +92,11 @@ mod tests {
         assert!(is_held(&p));
         assert!(lock_exclusive(&p, Duration::from_millis(60)).is_err(), "a second handle waits, then gives up");
         drop(held);
+        // the waiter that gave up takes the lock for an instant, then releases it
+        let t0 = Instant::now();
+        while is_held(&p) && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!is_held(&p), "released on drop (and by the kernel when a process dies)");
         let again = lock_exclusive(&p, Duration::from_millis(60)).unwrap();
         drop(again);
