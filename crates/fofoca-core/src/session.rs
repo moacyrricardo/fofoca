@@ -124,7 +124,8 @@ impl Session {
     /// Create the meeting folder, start both captures immediately and start loading Whisper.
     /// `shots` is read when the stop scan runs, not now (spec 027 D5).
     pub fn start(cfg: Config, store: Store, info: &StartInfo, on_event: EventSink, shots: crate::screenshots::SettingsSource) -> Result<Session> {
-        let meeting = store.create(info)?;
+        // Spec 027 D17: the meeting counts as "recording now" exactly while this lock is held.
+        let (meeting, recording) = store.create_recording(info)?;
         let mic = Capture::start(Source::Microphone)?;
         let sys = Capture::start(Source::SystemAudio)?;
         on_event(SessionEvent::Started { meeting: meeting.clone() });
@@ -143,6 +144,7 @@ impl Session {
             dir: store.dir(&meeting.id),
             cfg,
             shots,
+            recording: Some(recording),
             store,
             meeting: meeting.clone(),
             emit: on_event.clone(),
@@ -267,6 +269,9 @@ struct Worker {
     cfg: Config,
     /// The screenshot setting, read live at the stop scan (spec 027 D5).
     shots: crate::screenshots::SettingsSource,
+    /// `recording.lock`, held until `finished` and `ended_at` are written (spec 027 D17). A crash
+    /// releases it with the process.
+    recording: Option<crate::lockfile::FileLock>,
     store: Store,
     dir: std::path::PathBuf,
     meeting: MeetingMeta,
@@ -327,6 +332,8 @@ impl Worker {
                 let _ = self.store.save_meta(&self.meeting);
             }
         }
+        // Finished is on disk: other meetings' scans now use its real window (D17).
+        self.recording = None;
         // Spec 027: match the screenshots taken during the call (the after-margin and later
         // files come with the re-scan when the meeting is opened).
         if let Err(e) = crate::screenshots::scan_at_stop(&self.store, self.shots.as_ref(), &self.meeting.id, chrono::Local::now().fixed_offset()) {

@@ -20,10 +20,6 @@ use crate::store::Store;
 pub const BEFORE_S: i64 = 60;
 /// Pictures taken up to this long after the end belong to the meeting ("just after").
 pub const AFTER_S: i64 = 180;
-/// An unfinished meeting that started less than this long ago is taken to be recording now, and
-/// claims every picture from its start (its end isn't known yet). Older unfinished meetings are
-/// ones that never stopped cleanly (a crash) and claim nothing.
-pub const LIVE_MAX_S: i64 = 12 * 3600;
 /// File types matched (lowercase extensions), directly in the folder.
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 /// Format version of `screenshots.json`.
@@ -351,25 +347,18 @@ pub fn matchable(meta: &MeetingMeta) -> bool {
     meta.finished && meta.imported_from.is_none()
 }
 
-/// A meeting being recorded now: unfinished, not an import, started less than [`LIVE_MAX_S`]
-/// before `now`.
-fn recording_now(meta: &MeetingMeta, now: DateTime<FixedOffset>) -> bool {
-    !meta.finished
-        && meta.imported_from.is_none()
-        && parse(&meta.started_at).is_some_and(|s| s <= now && now - s < Duration::seconds(LIVE_MAX_S))
-}
-
 /// A margin match that belongs to another meeting instead (D2, back-to-back): one whose core
-/// window holds `t`, or whose margin is nearer. A meeting still recording claims everything from
-/// its start, and its own 1-min margin before that. On an exact tie the earlier meeting takes it,
+/// window holds `t`, or whose margin is nearer. The meeting recording now (`recording`: ids whose
+/// recording lock is held, D17) claims everything from its start, and its own 1-min margin before
+/// that. On an exact tie the earlier meeting takes it,
 /// so a picture is never matched twice.
-fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[MeetingMeta], now: DateTime<FixedOffset>) -> bool {
+fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[MeetingMeta], recording: &[String]) -> bool {
     let mine = margin_distance(meta, t);
     let earlier = |o: &MeetingMeta| match (parse(&o.started_at), parse(&meta.started_at)) {
         (Some(a), Some(b)) => a < b || (a == b && o.id < meta.id),
         _ => false,
     };
-    let live = others.iter().filter(|o| o.id != meta.id && recording_now(o, now)).any(|o| {
+    let live = others.iter().filter(|o| o.id != meta.id && !o.finished && recording.contains(&o.id)).any(|o| {
         let Some(start) = parse(&o.started_at) else { return false };
         if t >= start {
             return true;
@@ -404,18 +393,17 @@ fn candidates(dir: &Path) -> Vec<std::path::PathBuf> {
 
 /// The pictures in `dir` (not recursive) that belong to `meta`, oldest first. `others` are the
 /// other meetings, for back-to-back calls; `now` becomes each item's `added_at`.
-pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], now: &str) -> Vec<Item> {
-    scan_in(dir, meta, others, now, &Local)
+pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str) -> Vec<Item> {
+    scan_in(dir, meta, others, recording, now, &Local)
 }
 
 /// [`scan`] with the zone file names are read in.
-pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], now: &str, tz: &Tz) -> Vec<Item> {
+pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz) -> Vec<Item> {
     let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
-    let at = parse(now).unwrap_or_else(|| Local::now().fixed_offset());
     for path in candidates(dir) {
         let Some((t, source)) = taken_at_in(&path, tz) else { continue };
         let Some(p) = meeting_time(meta, t) else { continue };
-        if p.place != Place::During && claimed_elsewhere(meta, t, others, at) {
+        if p.place != Place::During && claimed_elsewhere(meta, t, others, recording) {
             continue;
         }
         let item = Item { path: collapse_home(&path), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
@@ -507,7 +495,8 @@ pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<F
     }
     let now = now.to_rfc3339();
     let others = store.list(None)?;
-    let scanned = scan(&cfg.dir, &meta, &others, &now);
+    let recording: Vec<String> = others.iter().filter(|o| store.recording_now(o)).map(|o| o.id.clone()).collect();
+    let scanned = scan(&cfg.dir, &meta, &others, &recording, &now);
     let folder = collapse_home(&cfg.dir);
     store.update_screenshots(id, |existing| {
         if existing.is_none() && scanned.is_empty() {
@@ -792,7 +781,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join(".Screenshot From 2026-12-10 14-12-00.png"), b"x").unwrap(); // hidden
         std::fs::create_dir_all(dir.join("old")).unwrap();
         write_named(&dir.join("old"), "2026-12-10 14-13-00", "png"); // not recursive
-        let items = scan_in(&dir, &m, &[], "2026-12-10T14:40:00-03:00", &tz);
+        let items = scan_in(&dir, &m, &[], &[], "2026-12-10T14:40:00-03:00", &tz);
         let got: Vec<(f64, Place, Source)> = items.iter().map(|i| (i.at_s, i.place, i.source)).collect();
         assert_eq!(got, vec![(0.0, Place::Before, Source::Name), (585.0, Place::During, Source::Name), (602.0, Place::During, Source::Name), (1920.0, Place::After, Source::Name)]);
         assert!(items.iter().all(|i| i.choice.is_none() && i.suggestion.is_none() && i.added_at == "2026-12-10T14:40:00-03:00"));
@@ -813,13 +802,13 @@ pub(crate) mod tests {
         write_named(&dir, "2026-12-10 10-29-00", "png"); // A's core, B's margin → A
         write_named(&dir, "2026-12-10 10-30-30", "png"); // 30 s from both → the earlier meeting, A
         let all = [a.clone(), b.clone()];
-        let times = |m: &MeetingMeta| scan_in(&dir, m, &all, "now", &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>();
+        let times = |m: &MeetingMeta| scan_in(&dir, m, &all, &[], "now", &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>();
         assert_eq!(times(&a), vec!["2026-12-10T10:29:00-03:00", "2026-12-10T10:30:20-03:00", "2026-12-10T10:30:30-03:00"]);
         assert_eq!(times(&b), vec!["2026-12-10T10:30:50-03:00", "2026-12-10T10:31:30-03:00"]);
         // an import next door doesn't claim anything
         let mut imported = b.clone();
         imported.imported_from = Some("call.m4a".into());
-        assert_eq!(scan_in(&dir, &a, &[a.clone(), imported], "now", &tz).len(), 5);
+        assert_eq!(scan_in(&dir, &a, &[a.clone(), imported], &[], "now", &tz).len(), 5);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -833,20 +822,22 @@ pub(crate) mod tests {
         write_named(&dir, "2026-12-10 10-30-20", "png"); // A +20 s, B −70 s → A
         write_named(&dir, "2026-12-10 10-31-00", "png"); // A +60 s, B −30 s → B
         write_named(&dir, "2026-12-10 10-32-00", "png"); // A's margin, B's core → B
-        let times = |m: &MeetingMeta, others: &[MeetingMeta], now: &str| {
-            scan_in(&dir, m, others, now, &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>()
+        let times = |m: &MeetingMeta, others: &[MeetingMeta], recording: &[String]| {
+            scan_in(&dir, m, others, recording, "now", &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>()
         };
-        // A scanned while B is still recording: B's pictures stay out of A
-        assert_eq!(times(&a, &[a.clone(), b.clone()], "2026-12-10T10:40:00-03:00"), vec!["2026-12-10T10:30:20-03:00"]);
+        let live = ["b".to_string()];
+        // A scanned while B is still recording (its lock held): B's pictures stay out of A
+        assert_eq!(times(&a, &[a.clone(), b.clone()], &live), vec!["2026-12-10T10:30:20-03:00"]);
         // the control order: A scanned after B finished gives the same result, and B gets its two
         let mut done = b.clone();
         done.finished = true;
         done.duration_s = 1740.0;
         let all = [a.clone(), done.clone()];
-        assert_eq!(times(&a, &all, "2026-12-10T11:10:00-03:00"), vec!["2026-12-10T10:30:20-03:00"]);
-        assert_eq!(times(&done, &all, "2026-12-10T11:10:00-03:00"), vec!["2026-12-10T10:31:00-03:00", "2026-12-10T10:32:00-03:00"]);
-        // an unfinished meeting from long ago (it never stopped cleanly) claims nothing
-        assert_eq!(times(&a, &[a.clone(), b.clone()], "2026-12-11T09:00:00-03:00").len(), 3);
+        assert_eq!(times(&a, &all, &[]), vec!["2026-12-10T10:30:20-03:00"]);
+        assert_eq!(times(&done, &all, &[]), vec!["2026-12-10T10:31:00-03:00", "2026-12-10T10:32:00-03:00"]);
+        // B unfinished but nobody holds its lock (it crashed, even a minute ago): it claims
+        // nothing, so a later call's margin pictures aren't suppressed
+        assert_eq!(times(&a, &[a.clone(), b.clone()], &[]).len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -972,6 +963,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_crashed_recording_claims_nothing_once_its_lock_is_gone() {
+        let root = temp_dir("crashed");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut a = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        a.finished = true;
+        a.duration_s = 600.0;
+        a.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&a).unwrap();
+        let at = |secs: i64| start + Duration::seconds(secs);
+        std::fs::write(shots.join(format!("Screenshot From {}.png", at(660).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"))), b"x").unwrap(); // A +60 s
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        // B starts 20 s after A ended and is recording: the picture is in B's core
+        let (b, lock) = store.create_recording(&crate::StartInfo { started_at: Some(at(620).to_rfc3339()), ..Default::default() }).unwrap();
+        assert!(store.recording_now(&b));
+        assert_eq!(refresh(&store, &cfg, &a.id, now).unwrap(), None, "B is recording: not A's");
+        // B's process dies: the lock goes with it, B stays unfinished, and claims nothing
+        drop(lock);
+        assert!(!store.recording_now(&b) && !store.meta(&b.id).unwrap().finished);
+        assert_eq!(refresh(&store, &cfg, &a.id, now).unwrap().unwrap().items.len(), 1, "A's after-margin picture is A's again");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_setting_is_read_at_each_automatic_folder_read() {
         let root = temp_dir("live-setting");
         let shots = root.join("Screenshots");
@@ -1030,12 +1048,15 @@ pub(crate) mod tests {
         store.update_screenshots(&a.id, |l| l.map(|mut l| { l.items[2].choice = Some(Choice::LeaveOut); l })).unwrap();
 
         // B starts at A's end + 90 s and is still recording when A is opened again
-        let b = store.create(&crate::StartInfo { started_at: Some(at(690)), ..Default::default() }).unwrap();
+        let (b, recording) = store.create_recording(&crate::StartInfo { started_at: Some(at(690)), ..Default::default() }).unwrap();
+        assert!(store.recording_now(&b));
         let list = refresh(&store, &cfg, &a.id, now).unwrap().unwrap();
         assert_eq!(ats(&list), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))], "+60 s (nearer B) dropped; the chosen one stays");
 
         // B stops: its scan takes the two it claims; A's next scan doesn't take +60 s back
         store.update_meta(&b.id, |m| { m.finished = true; m.duration_s = 300.0; m.ended_at = Some(at(990)); }).unwrap();
+        drop(recording);
+        assert!(!store.recording_now(&store.meta(&b.id).unwrap()));
         let bl = refresh(&store, &cfg, &b.id, now).unwrap().unwrap();
         assert_eq!(bl.items.iter().map(|i| i.taken_at.clone()).collect::<Vec<_>>(), vec![at(660), at(700)]);
         assert_eq!(ats(&refresh(&store, &cfg, &a.id, now).unwrap().unwrap()), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))]);
