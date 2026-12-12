@@ -15,7 +15,7 @@
   let dest = $state("");
   let remembered = $state(false);
   let chosen = $state(false);
-  let sel = $state<Selection>({ transcript: true, format: "markdown", notes: true, tasks: true, audio: false, zip: false });
+  let sel = $state<Selection>({ transcript: true, format: "markdown", notes: true, tasks: true, audio: false, screenshots: false, zip: false });
   let progress = $state<ExportEvent | null>(null);
   let result = $state<{ folder: string; zip: string | null } | null>(null);
   let opened = $state(false);
@@ -47,7 +47,7 @@
 
   async function choose() {
     try {
-      const p = await api.pickExportFolder(dest);
+      const p = await api.pickFolder(dest, "Export to");
       if (!p) return;
       dest = p;
       chosen = true;
@@ -130,6 +130,11 @@
         <span><span class="lbl">Audio</span> <span class="what">— {parts.audio_tracks ? audioWhat(plan.files, parts.imported) : "the recording, as WAV"}</span></span>
         {#if parts.audio_tracks}<span class="sz">{formatBytes(partBytes(plan.files, "audio", sel.format))}</span>
         {:else}<span class="why">{parts.audio_deleted_at ? `Deleted ${day(parts.audio_deleted_at)}` : "No audio was kept"}</span>{/if}
+      </label>
+      <label class="part" class:off={!parts.screenshots_kept}>
+        <input type="checkbox" bind:checked={sel.screenshots} disabled={!parts.screenshots_kept} />
+        <span><span class="lbl">Screenshots</span> <span class="what">— {parts.screenshots_kept ? `${parts.screenshots_kept} picture${parts.screenshots_kept === 1 ? "" : "s"}, linked from the transcript` : "the pictures kept with this meeting"}</span></span>
+        {#if parts.screenshots_kept}<span class="sz">{formatBytes(partBytes(plan.files, "screenshots", sel.format))}</span>{:else}<span class="why">No screenshots kept</span>{/if}
       </label>
     </div>
 

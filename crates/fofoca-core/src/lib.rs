@@ -22,6 +22,7 @@ pub mod pipeline;
 pub mod proc;
 pub mod retention;
 pub mod prompts;
+pub mod screenshots;
 pub mod servers;
 pub mod session;
 pub mod speakers;

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { api, preview } from "../lib/api";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { markdown, minutes, mmss, pausesBefore, speakerColor, speakerName, when } from "../lib/format";
-  import type { JobEvent, Meeting } from "../lib/types";
+  import type { JobEvent, Meeting, ShotChoice, ShotItem, ShotView } from "../lib/types";
   import { JOB_STEPS } from "../lib/api";
   import summaryIcon from "../assets/summary.png";
   import transcriptionIcon from "../assets/transcription.png";
@@ -12,11 +12,18 @@
   import ExportDialog from "./ExportDialog.svelte";
   import { load as loadAudio, play, player, seek, skip, toggle, unload as unloadAudio } from "../lib/player.svelte";
   import { lineAt, wordAt, wordTimes } from "../lib/replay";
+  import { bannerText, currentAt, kept as keptShots, label as shotLabel, lineAtOrAfter, placeInline, tabVisible, ticks, viewerList } from "../lib/screenshots";
+  import { clockTime } from "../lib/format";
+  import ScreenshotsTab from "./ScreenshotsTab.svelte";
+  import ScreenshotViewer from "./ScreenshotViewer.svelte";
+  import ScreenshotPanel from "./ScreenshotPanel.svelte";
 
-  let { id, job, recording, onback, notify, initialTab, backLabel = "Meetings" }: {
+  let { id, job, recording, onback, notify, initialTab, backLabel = "Meetings", onsettings }: {
     id: string; recording: boolean; job?: JobEvent; onback: () => void; notify: (t: string, e?: boolean) => void;
     /** Open on this tab (spec 016: a task opens its meeting on Tasks). */
     initialTab?: "tasks"; backLabel?: string;
+    /** Open Settings → Storage (spec 027: the Screenshots tab's note links there). */
+    onsettings?: () => void;
   } = $props();
   const processing = $derived(!!job && !["done", "failed"].includes(job.step));
 
@@ -30,7 +37,7 @@
   }
   let loadedId: string | undefined;
   let meeting = $state<Meeting | null>(null);
-  let tab = $state<"summary" | "tasks" | "transcript" | "speakers">("summary");
+  let tab = $state<"summary" | "tasks" | "transcript" | "speakers" | "shots">("summary");
   let separating = $state(false);
   let writing = $state(false);
   /** Transcript line highlighted after following a time chip. */
@@ -76,6 +83,7 @@
     if (tab === "transcript" && player.follow && player.playing) away = true;
   }
   function onkey(e: KeyboardEvent) {
+    if (viewing !== null) return; // the screenshot viewer takes the keys
     const el = e.target as HTMLElement | null;
     if (["PageUp", "PageDown", "Home", "End"].includes(e.key)) return scrolledByUser();
     if (!replay || tab !== "transcript" || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -91,6 +99,78 @@
     playFrom(t);
   }
   onDestroy(unloadAudio); // leaving the meeting page stops playback
+
+  // ── Screenshots (spec 027) ───────────────────────────────────────────────────────────────
+  let shots = $state<ShotView | null>(null);
+  /** The Screenshots tab is in review mode (Keep / Leave out per picture, Done). */
+  let reviewing = $state(false);
+  /** The viewer is open on this item; it steps through all items when opened from the review grid. */
+  let viewing = $state<number | null>(null);
+  let viewAll = $state(false);
+  let shotFolder = $state<string | null>(null);
+  let toast = $state<{ n: number; before: ShotChoice | null } | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  const shotItems = $derived(shots?.items ?? []);
+  const showShotsTab = $derived(!!meeting && tabVisible(shots, !!meeting.meta.imported_from));
+  const banner = $derived(shots && meeting?.meta.finished && !processing && !(tab === "shots" && reviewing) ? bannerText(shots) : null);
+  const inline = $derived(placeInline(starts, shotItems));
+  const nowShot = $derived(active ? currentAt(shotItems, player.time).current?.n ?? null : null);
+  const shotTicks = $derived(ticks(shotItems, player.duration));
+  const panel = $derived(active && keptShots(shotItems).length > 0);
+
+  function loadShots(want: string) {
+    api.meetingScreenshots(want).then((v) => {
+      if (want !== id) return;
+      shots = v;
+      if (preview && ["#review", "#shots", "#viewer"].includes(location.hash) && tab !== "shots") { // browser preview only
+        openShots();
+        if (location.hash === "#viewer" && v.items.length) openViewer(keptShots(v.items)[0]?.n ?? v.items[0].n, false);
+      }
+    }).catch((e) => notify(String(e), true));
+    if (shotFolder === null) api.screenshotSettings().then((s) => (shotFolder = s.dir)).catch(() => {});
+  }
+  function openShots() {
+    tab = "shots";
+    reviewing = !!shots && (!shots.reviewed || shots.pending > 0);
+  }
+  async function shotCall(f: () => Promise<ShotView>) {
+    try { shots = await f(); }
+    catch (e) { notify(String(e), true); }
+  }
+  const choose = (n: number, choice: ShotChoice | null) => shotCall(() => api.setScreenshotChoice(id, n, choice));
+  function openViewer(n: number, all: boolean) {
+    viewAll = all;
+    viewing = n;
+  }
+  /** "Not part of this call" outside the review grid: immediate, with an Undo toast (D8). */
+  async function leaveOut(n: number) {
+    const before = shotItems.find((s) => s.n === n)?.choice ?? null;
+    if (viewing === n && !viewAll) {
+      const list = viewerList(shotItems, false), i = list.findIndex((s) => s.n === n);
+      const next = list[i + 1] ?? list[i - 1];
+      viewing = next && next.n !== n ? next.n : null;
+    }
+    await choose(n, "leave_out");
+    toast = { n, before };
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = null), 6000);
+  }
+  async function undo() {
+    if (!toast) return;
+    const { n, before } = toast;
+    toast = null;
+    await choose(n, before);
+  }
+  async function showInTranscript(t: number) {
+    viewing = null;
+    if (!meeting) return;
+    const i = lineAtOrAfter(starts, t);
+    if (i < 0) { tab = "transcript"; return; }
+    focusAt = starts[i];
+    tab = "transcript";
+    await tick();
+    document.getElementById(`line-${starts[i]}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
 
 
   // Export (spec 023): not while the meeting is recorded or processed.
@@ -144,6 +224,8 @@
       unloadAudio();
       audio = "loading";
     }
+    if (firstLoad) { shots = null; reviewing = false; viewing = null; }
+    untrack(() => loadShots(want));
     api.meeting(want).then((m) => {
       if (current && want === id) {
         loadedId = want;
@@ -153,9 +235,11 @@
           if (!current || want !== id) return;
           loadAudio(want, urls, Math.max(m.meta.duration_s, m.segments.at(-1)?.end ?? 0));
           audio = urls.mic || urls.call ? "ok" : "none";
+          if (preview && location.hash === "#replay" && audio === "ok") seek(33); // browser preview only: the replay panel
         }).catch((e) => { audio = "none"; notify(String(e), true); });
         if (firstLoad) tab = initialTab ?? (m.notes || m.summaries.some((s) => s.kind === "final") ? "summary" : "transcript");
         if (firstLoad && preview && ["#speakers", "#transcript", "#tasks"].includes(location.hash)) tab = location.hash.slice(1) as typeof tab; // browser preview only
+        if (firstLoad && preview && location.hash === "#replay") tab = "transcript"; // browser preview only
         if (firstLoad && preview && location.hash.startsWith("#export")) tick().then(openExport); // browser preview only
       }
     }).catch((e) => notify(String(e), true));
@@ -215,6 +299,15 @@
   const partials = $derived(meeting?.summaries.filter((s) => s.kind === "partial") ?? []);
 </script>
 
+{#snippet shotRow(list: ShotItem[])}
+  <div class="shotrow" class:now={list.some((s) => s.n === nowShot)}>
+    <span class="lbl">📷 {[...new Set(list.map(shotLabel))].join(", ")}</span>
+    {#each list as s (s.n)}
+      <button class="mini" class:now={s.n === nowShot} title={`${shotLabel(s)} · taken ${clockTime(s.taken_at)}`} onclick={() => openViewer(s.n, false)}><img src={s.url} alt="" /></button>
+    {/each}
+  </div>
+{/snippet}
+
 <svelte:window onkeydown={onkey} onwheel={scrolledByUser} ontouchmove={scrolledByUser} />
 
 <section class="screen">
@@ -258,11 +351,19 @@
       </div>
     {/if}
 
+    {#if banner}
+      <div class="rbanner"><span>📷</span><span class="grow"><b>{banner}</b> Choose which ones stay.</span><button class="btn teal sm" onclick={openShots}>Review</button></div>
+    {/if}
+
     <div class="tabs">
       <button class="tab" class:on={tab === "summary"} onclick={() => (tab = "summary")}><img src={summaryIcon} alt="" />Summary</button>
       <button class="tab" class:on={tab === "tasks"} onclick={() => (tab = "tasks")}>✅ Tasks{#if meeting.notes?.action_items.length}<span class="count">{meeting.notes.action_items.length}</span>{/if}</button>
       <button class="tab" class:on={tab === "transcript"} onclick={() => (tab = "transcript")}><img src={transcriptionIcon} alt="" />Transcript</button>
       <button class="tab" class:on={tab === "speakers"} onclick={() => (tab = "speakers")}>👥 Speakers{#if voices.length}<span class="count">{voices.length}</span>{/if}</button>
+      {#if showShotsTab}
+        {@const count = reviewing && tab === "shots" ? shotItems.length : keptShots(shotItems).length}
+        <button class="tab" class:on={tab === "shots"} onclick={openShots}>📷 Screenshots{#if count}<span class="count">{count}</span>{/if}</button>
+      {/if}
     </div>
 
     {#if tab === "summary" && meeting.notes}
@@ -319,6 +420,16 @@
           <p class="faint">{meeting.notes ? "No tasks were agreed in this meeting." : "Tasks come with the checked notes — see the Summary tab."}</p>
         {/each}
       </div>
+    {:else if tab === "shots"}
+      <ScreenshotsTab items={shotItems} {reviewing} folder={shotFolder}
+        onchoose={choose}
+        onkeepall={() => shotCall(() => api.keepAllScreenshots(id))}
+        ondone={async () => { await shotCall(() => api.finishScreenshotReview(id)); reviewing = false; }}
+        onreviewagain={() => (reviewing = true)}
+        onexclude={leaveOut}
+        onputback={(n) => choose(n, "keep")}
+        onopen={(n) => openViewer(n, reviewing)}
+        {onsettings} />
     {:else if tab === "speakers"}
       <div class="voices">
         {#if voices.length === 0}
@@ -350,14 +461,18 @@
         title={meeting.meta.audio_deleted_at || (!recording && audio === "none") ? "The audio was deleted" : undefined}>Transcribe again from the audio</button>
       <div class="card tx">
         {#if replay}
-          <Player segments={meeting.segments} speakers={meeting.speakers} pauses={pauseAts} onseek={() => (away = false)} />
+          <Player segments={meeting.segments} speakers={meeting.speakers} pauses={pauseAts} shots={shotTicks} onseek={() => (away = false)} />
         {:else if audio === "none" && meeting.meta.finished && meeting.segments.length}
           <div class="gone">🔇 {meeting.meta.audio_deleted_at
             ? `The audio of this meeting was deleted on ${new Date(meeting.meta.audio_deleted_at).toLocaleDateString([], { day: "numeric", month: "short" })} — the transcript stays, replay isn't available.`
             : "No audio was kept for this meeting — replay isn't available."}</div>
         {/if}
+        <div class="txwrap" class:withpanel={panel}>
+        <div>
+        {#if inline.before.length}{@render shotRow(inline.before)}{/if}
         {#each meeting.segments as seg, i (i)}
           {#each pausesBefore(pauseAts, meeting.segments, i) as p}<div class="pausemark">— paused at {mmss(p)} —</div>{/each}
+          {#if inline.at[i]?.length}{@render shotRow(inline.at[i])}{/if}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div class="line" id={`line-${seg.start}`} class:focus={focusAt === seg.start && !active} class:now={i === nowIdx}
             class:playable={replay} class:muted={replay && player.muted[seg.track]} onclick={() => clickLine(seg.start)}
@@ -369,10 +484,23 @@
         {:else}
           <p class="faint">Nothing was transcribed.</p>
         {/each}
+        {#if inline.after.length}{@render shotRow(inline.after)}{/if}
+        </div>
+        {#if panel}<ScreenshotPanel items={shotItems} time={player.time} onopen={(n) => openViewer(n, false)} />{/if}
+        </div>
         {#if active && player.follow && away}
           <button class="btn ghost sm backto" onclick={() => { away = false; scrollToNow(); }}>↓ Back to playing line</button>
         {/if}
       </div>
+    {/if}
+    {#if viewing !== null}
+      <ScreenshotViewer items={viewerList(shotItems, viewAll)} n={viewing}
+        onclose={() => (viewing = null)} onstep={(n) => (viewing = n)}
+        onexclude={(n) => (viewAll ? choose(n, "leave_out") : leaveOut(n))} onputback={(n) => choose(n, "keep")}
+        onshow={showInTranscript} />
+    {/if}
+    {#if toast}
+      <div class="shottoast">Left out of this meeting — the file stays in its folder. <button class="link" onclick={undo}>Undo</button></div>
     {/if}
     {#if active && tab !== "transcript"}
       {@const seg = nowIdx >= 0 ? meeting.segments[nowIdx] : null}
@@ -440,6 +568,20 @@
   .w.cur { background: #64bfc433; color: #fff; box-shadow: 0 0 0 2px #64bfc433; }
   .minispace { height: 64px; } /* room for the fixed mini player under the last lines */
   .backto { position: sticky; bottom: 10px; float: right; margin: 8px 0; z-index: 2; }
+  /* screenshots (spec 027) */
+  .rbanner { display: flex; gap: 12px; align-items: center; background: linear-gradient(120deg, #1e4650, #1b3a4f); border: 1px solid #3f8d93; border-radius: 14px; padding: 10px 14px; margin-top: 12px; max-width: 900px; font-size: 13.5px; }
+  .rbanner .grow { flex: 1; }
+  .shotrow { display: flex; align-items: center; gap: 10px; padding: 8px 0 8px 62px; border-bottom: 1px solid #22405c; }
+  .shotrow .lbl { color: var(--ink-3); font-size: 12px; font-weight: 700; white-space: nowrap; }
+  .shotrow.now { background: #1e4650; border-radius: 6px; }
+  .shotrow.now .lbl { color: var(--teal); }
+  .mini { background: none; border: 1.5px solid var(--line); border-radius: 8px; padding: 0; cursor: pointer; overflow: hidden; line-height: 0; }
+  .mini:hover { border-color: var(--teal); }
+  .mini.now { border-color: var(--teal); box-shadow: 0 0 0 3px #64bfc455; }
+  .mini img { width: 96px; height: 60px; object-fit: cover; }
+  .txwrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+  .txwrap.withpanel { grid-template-columns: minmax(0, 1fr) 270px; }
+  .shottoast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: #0f2234; border: 1px solid #3f8d93; border-radius: 12px; padding: 9px 14px; font-size: 13px; box-shadow: 0 10px 26px #0008; z-index: 30; display: flex; gap: 12px; align-items: center; }
   .count { margin-left: 4px; font-size: 11px; background: var(--navy-3); border-radius: 10px; padding: 1px 7px; }
   .voices { max-width: 760px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
   .voice { display: flex; gap: 12px; width: 100%; padding: 12px 14px; }

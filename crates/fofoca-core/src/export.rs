@@ -1,5 +1,6 @@
 //! Export a meeting to a folder (spec 023): `<dest>/<YYYY-MM-DD Title>/` with the transcript
-//! (Markdown and/or SRT), the notes, the tasks and the audio, plus an optional zip next to it.
+//! (Markdown and/or SRT), the notes, the tasks, the audio and the kept screenshots (spec 027),
+//! plus an optional zip next to it.
 //!
 //! The renderers are pure functions of a loaded [`Meeting`] and the transcription language
 //! (decision 1): the files are written in the language the meeting was transcribed in.
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{collapse_home, Config};
 use crate::grounding::Action;
 use crate::model::{Meeting, MeetingMeta, Pause, Segment, SummaryKind, Word};
+use crate::screenshots::{self, Place};
 use crate::store::Store;
 use crate::speakers::display_name;
 use crate::whisper::approx_words;
@@ -125,12 +127,45 @@ fn pause_line(p: &Pause, pt: bool) -> String {
 
 /// One `**[time] Speaker:** text` line per segment, with a line for each recording pause.
 pub fn transcript_md(m: &Meeting, language: &str) -> String {
+    transcript_md_with_shots(m, language, &[])
+}
+
+/// A kept screenshot as exported (spec 027): its place on the timeline and its file name in
+/// `screenshots/`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShotFile {
+    pub at_s: f64,
+    pub place: Place,
+    pub name: String,
+}
+
+fn shot_line(s: &ShotFile) -> String {
+    let path = format!("screenshots/{}", s.name);
+    // a name with a space (the `(2)` suffix) needs the <…> form of a Markdown link
+    if path.contains(' ') { format!("![](<{path}>)\n\n") } else { format!("![]({path})\n\n") }
+}
+
+/// [`transcript_md`] with an image link for each screenshot at its inline position: before the
+/// first line at or after its time, "just before" ones at the top and "just after" ones at the end.
+/// `shots` come in time order, as in `screenshots.json`.
+pub fn transcript_md_with_shots(m: &Meeting, language: &str, shots: &[ShotFile]) -> String {
     let pt = language == "pt";
     let mut out = front_matter(&m.meta, None);
+    let mut used = vec![false; shots.len()];
+    for (i, s) in shots.iter().enumerate().filter(|(_, s)| s.place == Place::Before) {
+        out.push_str(&shot_line(s));
+        used[i] = true;
+    }
     let mut prev = f64::NEG_INFINITY;
     for seg in &m.segments {
         for p in m.meta.pauses.iter().filter(|p| p.at_s > prev && p.at_s <= seg.start) {
             out.push_str(&pause_line(p, pt));
+        }
+        for (i, s) in shots.iter().enumerate() {
+            if !used[i] && s.place == Place::During && s.at_s <= seg.start {
+                out.push_str(&shot_line(s));
+                used[i] = true;
+            }
         }
         out.push_str(&format!("**[{}] {}:** {}\n\n", clock(seg.start), display_name(seg, &m.speakers, language), seg.text.trim()));
         prev = seg.start;
@@ -138,7 +173,39 @@ pub fn transcript_md(m: &Meeting, language: &str) -> String {
     for p in m.meta.pauses.iter().filter(|p| p.at_s > prev) {
         out.push_str(&pause_line(p, pt));
     }
+    // past the last line, then "just after"
+    for after in [false, true] {
+        for (i, s) in shots.iter().enumerate() {
+            if !used[i] && (s.place == Place::After) == after {
+                out.push_str(&shot_line(s));
+            }
+        }
+    }
     format!("{}\n", out.trim_end())
+}
+
+/// File names for exported screenshots (D11): `mm-ss.<ext>` by meeting time (`h-mm-ss` past an
+/// hour), `before.<ext>` / `after.<ext>` for the margins, with ` (2)`, ` (3)`… on a collision.
+pub fn shot_names(shots: &[(f64, Place, &str)]) -> Vec<String> {
+    let mut taken = std::collections::HashSet::new();
+    shots
+        .iter()
+        .map(|(at_s, place, ext)| {
+            let base = match place {
+                Place::Before => "before".to_string(),
+                Place::After => "after".to_string(),
+                Place::During => clock(*at_s).replace(':', "-"),
+            };
+            let ext = ext.to_lowercase();
+            let mut name = format!("{base}.{ext}");
+            let mut n = 1;
+            while !taken.insert(name.clone()) {
+                n += 1;
+                name = format!("{base} ({n}).{ext}");
+            }
+            name
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------ transcript.srt
@@ -289,6 +356,9 @@ pub struct ExportOptions {
     pub notes: bool,
     pub tasks: bool,
     pub audio: bool,
+    /// The kept screenshots (spec 027); older callers leave it out.
+    #[serde(default)]
+    pub screenshots: bool,
     pub zip: bool,
     pub dest: PathBuf,
 }
@@ -302,6 +372,7 @@ pub enum FilePart {
     Notes,
     Tasks,
     Audio,
+    Screenshot,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -323,6 +394,8 @@ pub struct Parts {
     pub audio_tracks: usize,
     pub audio_deleted_at: Option<String>,
     pub imported: bool,
+    /// Kept screenshots whose file still exists (spec 027); 0 disables the part.
+    pub screenshots_kept: usize,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -406,6 +479,21 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions) -> 
             audio.push((format!("audio/{}.wav", if imported { stem.as_deref().unwrap_or("call") } else { "call" }), p));
         }
     }
+    // Spec 027: the kept screenshots that still exist, named by their meeting time.
+    let kept: Vec<(screenshots::Item, PathBuf)> = store
+        .screenshots(&m.meta.id)
+        .map(|l| screenshots::kept(&l).cloned().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| {
+            let f = screenshots::file_of(&i);
+            (i, f)
+        })
+        .filter(|(_, f)| screenshots::is_candidate(f))
+        .collect();
+    let exts: Vec<String> = kept.iter().map(|(_, f)| f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+    let names = shot_names(&kept.iter().zip(&exts).map(|((i, _), e)| (i.at_s, i.place, e.as_str())).collect::<Vec<_>>());
+    let shot_files: Vec<ShotFile> = kept.iter().zip(&names).map(|((i, _), name)| ShotFile { at_s: i.at_s, place: i.place, name: name.clone() }).collect();
     let notes = notes_md(m, language);
     let tasks = tasks_md(m);
     let parts = Parts {
@@ -415,11 +503,14 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions) -> 
         audio_tracks: audio.len(),
         audio_deleted_at: m.meta.audio_deleted_at.clone(),
         imported,
+        screenshots_kept: kept.len(),
     };
     let text = |part, path: &str, s: String| Entry { file: PlannedFile { part, path: path.into(), bytes: s.len() as u64 }, source: Source::Text(s) };
     let mut out = Vec::new();
     if matches!(opts.transcript, Some(TranscriptFormat::Markdown | TranscriptFormat::Both)) {
-        out.push(text(FilePart::TranscriptMd, "transcript.md", transcript_md(m, language)));
+        // image links only when the pictures go along
+        let links = if opts.screenshots { shot_files.as_slice() } else { &[] };
+        out.push(text(FilePart::TranscriptMd, "transcript.md", transcript_md_with_shots(m, language, links)));
     }
     if matches!(opts.transcript, Some(TranscriptFormat::Srt | TranscriptFormat::Both)) {
         out.push(text(FilePart::TranscriptSrt, "transcript.srt", transcript_srt(m, language)));
@@ -438,6 +529,12 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions) -> 
         for (path, src) in audio {
             let bytes = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
             out.push(Entry { file: PlannedFile { part: FilePart::Audio, path, bytes }, source: Source::File(src) });
+        }
+    }
+    if opts.screenshots {
+        for ((_, src), name) in kept.into_iter().zip(names) {
+            let bytes = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            out.push(Entry { file: PlannedFile { part: FilePart::Screenshot, path: format!("screenshots/{name}"), bytes }, source: Source::File(src) });
         }
     }
     Ok((out, parts))
@@ -519,8 +616,10 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
     anyhow::ensure!(!opts.notes || parts.notes.is_some(), "this meeting has no summary or checked notes");
     anyhow::ensure!(!opts.tasks || parts.tasks > 0, "this meeting has no tasks");
     anyhow::ensure!(!opts.audio || parts.audio_tracks > 0, "this meeting's audio isn't kept");
+    anyhow::ensure!(!opts.screenshots || parts.screenshots_kept > 0, "this meeting has no screenshots kept");
     anyhow::ensure!(!entries.is_empty(), "nothing to export: pick at least one part");
     // Opened first: deleting the audio (spec 011) during the export can't break the copy.
+    // (A screenshot deleted meanwhile fails the export here, before anything is written.)
     let mut handles = Vec::new();
     for e in &entries {
         handles.push(match &e.source {
@@ -537,7 +636,7 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp)?;
     }
-    std::fs::create_dir_all(tmp.join("audio"))?;
+    std::fs::create_dir_all(&tmp)?;
 
     let files: u64 = entries.iter().map(|e| e.file.bytes).sum();
     let total = if opts.zip { files * 2 } else { files };
@@ -548,6 +647,9 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
             return Err(Cancelled.into());
         }
         let path = tmp.join(&e.file.path);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         match (&e.source, handle) {
             (Source::Text(s), _) => {
                 report(ExportStep::Writing, &e.file.path);
@@ -568,11 +670,8 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
                 })?;
                 out.flush()?;
             }
-            (Source::File(_), None) => unreachable!("audio handles are opened above"),
+            (Source::File(_), None) => unreachable!("file handles are opened above"),
         }
-    }
-    if !entries.iter().any(|e| e.file.part == FilePart::Audio) {
-        std::fs::remove_dir(tmp.join("audio"))?;
     }
 
     if opts.zip {
@@ -583,7 +682,8 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
         let stamp = zip::DateTime::from_date_and_time(now.year() as u16, now.month() as u8, now.day() as u8, now.hour() as u8, now.minute() as u8, now.second() as u8).unwrap_or_default();
         let mut since = 0;
         for e in &entries {
-            let method = if e.file.path.ends_with(".wav") { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
+            // WAV doesn't deflate much and pictures are compressed already
+            let method = if matches!(e.file.part, FilePart::Audio | FilePart::Screenshot) { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
             let options = zip::write::SimpleFileOptions::default().compression_method(method).last_modified_time(stamp).large_file(e.file.bytes >= u32::MAX as u64);
             zip.start_file(format!("{name}/{}", e.file.path), options)?;
             copy(&mut File::open(tmp.join(&e.file.path))?, &mut zip, cancel, |n| {
@@ -630,6 +730,7 @@ mod tests {
             started_at: "2026-11-20T14:15:00-03:00".into(),
             duration_s: 664.0,
             transcript_source: None,
+            ended_at: None,
             finished: true,
             attendees: vec!["Ana Souza".into(), "Bruno Reis".into()],
             labels: vec!["trabalho".into()],
@@ -840,7 +941,7 @@ mod tests {
         }
 
         fn opts(&self, zip: bool) -> ExportOptions {
-            ExportOptions { transcript: Some(TranscriptFormat::Both), notes: true, tasks: true, audio: true, zip, dest: self.dest() }
+            ExportOptions { transcript: Some(TranscriptFormat::Both), notes: true, tasks: true, audio: true, screenshots: false, zip, dest: self.dest() }
         }
 
         fn listing(&self) -> Vec<String> {
@@ -887,7 +988,7 @@ mod tests {
         let paths: Vec<&str> = plan.files.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(paths, ["transcript.md", "transcript.srt", "notes.md", "tasks.md", "audio/mic.wav", "audio/call.wav"]);
         assert_eq!(plan.files[4].bytes, (3 * CHUNK + 17) as u64);
-        assert_eq!(plan.parts, Parts { transcript_lines: 2, notes: Some(NotesSource::Checked), tasks: 2, audio_tracks: 2, audio_deleted_at: None, imported: false });
+        assert_eq!(plan.parts, Parts { transcript_lines: 2, notes: Some(NotesSource::Checked), tasks: 2, audio_tracks: 2, audio_deleted_at: None, imported: false, screenshots_kept: 0 });
         assert!(!f.dest().exists(), "planning writes nothing");
 
         let events = std::cell::RefCell::new(Vec::new());
@@ -1005,6 +1106,91 @@ mod tests {
             assert!(partial.get(), "the temp folder existed while exporting");
             assert!(f.listing().is_empty(), "cancel at {at:?} left {:?}", f.listing());
         }
+    }
+
+    #[test]
+    fn screenshot_names_by_meeting_time_with_collisions() {
+        let names = shot_names(&[
+            (0.0, Place::Before, "PNG"),
+            (585.4, Place::During, "png"),
+            (585.9, Place::During, "png"),
+            (585.0, Place::During, "jpg"),
+            (4510.0, Place::During, "webp"),
+            (664.0, Place::After, "png"),
+            (664.0, Place::After, "png"),
+        ]);
+        assert_eq!(names, ["before.png", "09-45.png", "09-45 (2).png", "09-45.jpg", "1-15-10.webp", "after.png", "after (2).png"]);
+    }
+
+    #[test]
+    fn transcript_md_links_screenshots_at_their_inline_position() {
+        let m = meeting(vec![seg(1.0, 3.0, "Bom dia.", Track::You, None), seg(4.0, 6.0, "Oi!", Track::Call, Some("s1")), seg(20.0, 22.0, "Vamos lá.", Track::You, None)]);
+        let shot = |at_s, place, name: &str| ShotFile { at_s, place, name: name.into() };
+        let shots = [shot(664.0, Place::After, "after.png"), shot(0.0, Place::Before, "before.png"), shot(3.0, Place::During, "00-03 (2).png"), shot(4.0, Place::During, "00-04.png"), shot(30.0, Place::During, "00-30.webp")];
+        let md = transcript_md_with_shots(&m, "pt", &shots);
+        let pos = |needle: &str| md.find(needle).unwrap_or_else(|| panic!("{needle} missing in\n{md}"));
+        let order = [
+            pos("![](screenshots/before.png)"),
+            pos("Bom dia."),
+            pos("![](<screenshots/00-03 (2).png>)"),
+            pos("![](screenshots/00-04.png)"),
+            pos("Oi!"),
+            pos("Vamos lá."),
+            pos("![](screenshots/00-30.webp)"),
+            pos("![](screenshots/after.png)"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{md}");
+        assert!(pos("# Planejamento") < order[0], "after the heading");
+        assert_eq!(transcript_md_with_shots(&m, "pt", &[]), transcript_md(&m, "pt"));
+    }
+
+    #[test]
+    fn exports_kept_screenshots_and_links_them() {
+        use crate::screenshots::{Choice, Item, ShotList, Source, VERSION};
+        let f = Fixture::new("shots");
+        let id = f.meeting("Sync", false, None);
+        let pics = f.root.join("Screenshots");
+        std::fs::create_dir_all(&pics).unwrap();
+        for (name, fill) in [("a.png", 1u8), ("b.png", 2), ("c.png", 3), ("d.JPG", 4)] {
+            std::fs::write(pics.join(name), vec![fill; 2000]).unwrap();
+        }
+        let item = |name: &str, at_s, place, choice| Item { path: pics.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None };
+        let list = ShotList { version: VERSION, folder: "x".into(), reviewed_at: None, items: vec![
+            item("a.png", 2.0, Place::During, Some(Choice::Keep)),
+            item("b.png", 2.5, Place::During, None), // not reviewed yet: kept
+            item("c.png", 3.0, Place::During, Some(Choice::LeaveOut)),
+            item("gone.png", 3.5, Place::During, Some(Choice::Keep)),
+            item("d.JPG", 664.0, Place::After, Some(Choice::Keep)),
+        ] };
+        f.store.save_screenshots(&id, &list).unwrap();
+        let with = ExportOptions { audio: false, screenshots: true, ..f.opts(true) };
+        let p = plan(&f.store, &f.cfg, &id, &with).unwrap();
+        assert_eq!(p.parts.screenshots_kept, 3);
+        let shots: Vec<(&str, u64)> = p.files.iter().filter(|x| x.part == FilePart::Screenshot).map(|x| (x.path.as_str(), x.bytes)).collect();
+        assert_eq!(shots, [("screenshots/00-02.png", 2000), ("screenshots/00-02 (2).png", 2000), ("screenshots/after.jpg", 2000)]);
+
+        let done = run(&f.store, &f.cfg, &id, &with, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let files = files_in(&done.folder);
+        assert!(files.contains(&"screenshots/00-02 (2).png".to_string()) && !files.iter().any(|x| x.starts_with("audio")), "{files:?}");
+        assert_eq!(std::fs::read(done.folder.join("screenshots/00-02 (2).png")).unwrap(), vec![2u8; 2000], "copied as is");
+        assert!(pics.join("b.png").exists(), "the original stays");
+        let md = std::fs::read_to_string(done.folder.join("transcript.md")).unwrap();
+        assert!(md.contains("![](screenshots/00-02.png)") && md.contains("![](<screenshots/00-02 (2).png>)") && md.contains("![](screenshots/after.jpg)"), "{md}");
+        assert!(!md.contains("c.png") && !md.contains("gone"));
+        let mut z = zip::ZipArchive::new(File::open(done.zip.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!(z.by_name("2026-11-20 Sync/screenshots/after.jpg").unwrap().compression(), zip::CompressionMethod::Stored);
+
+        // without the part: no pictures and no links to them
+        let without = ExportOptions { screenshots: false, ..with.clone() };
+        assert!(plan(&f.store, &f.cfg, &id, &without).unwrap().files.iter().all(|x| x.part != FilePart::Screenshot));
+        let done = run(&f.store, &f.cfg, &id, &without, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(!std::fs::read_to_string(done.folder.join("transcript.md")).unwrap().contains("screenshots/"));
+        assert!(!done.folder.join("screenshots").exists());
+
+        // a meeting without kept screenshots can't export the part
+        let bare = f.meeting("Bare", false, None);
+        assert_eq!(plan(&f.store, &f.cfg, &bare, &with).unwrap().parts.screenshots_kept, 0);
+        assert!(run(&f.store, &f.cfg, &bare, &with, &|_| {}, &AtomicBool::new(false)).unwrap_err().to_string().contains("no screenshots"));
     }
 
     #[test]

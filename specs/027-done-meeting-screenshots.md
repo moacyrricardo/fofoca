@@ -1,3 +1,6 @@
+Status: done
+Branch: moacyrricardo/spec-027-meeting-screenshots-build
+
 # 027 — Meeting screenshots
 
 > **Design reference:** [`027-assets/screenshots-mock.html`](027-assets/screenshots-mock.html), the
@@ -318,3 +321,90 @@ read, plus the PNG header's text keys; no picture was opened.
   off by the track drift 021 measures. In practice that's seconds.
 - **Summaries (005)** don't use screenshots. Screen recordings, OCR search and adding pictures by
   hand are out of scope.
+
+## Implementation Notes
+
+Phase 1 was built on `moacyrricardo/spec-027-meeting-screenshots-build` (PR #52, stacked on the spec PR #51).
+Auto-triage (D12) **is not built**. `screenshots.json` and `ShotView` keep a nullable
+`suggestion` that nothing writes yet, and the review shows no suggestions, so untouched pictures
+are kept on Done.
+
+### How the build differed from the spec
+
+- **D1:** a file name inside a spring-forward gap gives no name time, so the next source (the PNG
+  creation time, then file dates) is used. Older GNOME's `Screenshot from …` and a ` (2)` copy
+  suffix are accepted. The PNG `Creation Time` shapes read are GLib `%c` in English and
+  Portuguese, RFC 3339 and RFC 2822. A time without an offset is skipped.
+- **D2:** when a picture is exactly as far from one meeting's end as from the next one's start,
+  the **earlier** meeting takes it. Found in the eval; before that fix both meetings matched it.
+- **D2, a meeting still recording (review fix):** only finished meetings used to claim pictures.
+  So a meeting opened while the next call was recording took that call's early pictures, and
+  the stop scan took them as well: both matched. Now an unfinished meeting that isn't an import
+  and started less than **12 h** ago counts as recording. It claims every picture from its start,
+  plus its own 1-min margin before it on the nearer-margin rule. Its end isn't known yet
+  (`duration_s` is written only at Stop). An older unfinished meeting never stopped cleanly and
+  claims nothing, so it can't swallow later calls' margin pictures.
+- **D5 / D6:** when the folder is missing (e.g. unmounted), the list is left as it is instead of
+  dropping every item, so choices aren't lost. Single files that are gone are still dropped.
+  Items from a previously set folder stay while their files exist. **On a re-scan, an item the
+  user hasn't chosen that the scan no longer matches is dropped** when it's in the scanned folder,
+  so a picture another meeting has since claimed leaves this one. Items chosen Keep or Leave out
+  are never dropped, and Done gives every reviewed picture a choice. A picture taken in the
+  minute before the next call starts can still stay with the earlier meeting. That happens if the
+  earlier meeting was scanned before the next call existed and the user chose it before the next
+  call's scan. No `screenshots.json` is
+  written for a meeting where nothing ever matched. Since the eval fix, the file isn't rewritten
+  when a re-scan changes nothing.
+- **D10:** the default folder is `<XDG pictures dir>/Screenshots`, which is `~/Pictures/Screenshots`
+  on an English system.
+- **D11:** the export part starts **unticked**, like Audio, so copies are made only when asked.
+  The links in `transcript.md` are written only when the pictures go along. A name with a space
+  (`09-45 (2).png`) uses the `![](<…>)` form. Pictures are stored uncompressed in the zip.
+- **Tauri:** `ShotView` also carries `enabled` (the UI needs it to hide the tab when the setting
+  is off). `pick_folder(start, title)` takes a window title and expands `~` in `start`.
+- **UI:** in review mode, "Not part of this call" in the viewer sets the choice without the toast;
+  outside review it's immediate with Undo, which restores the previous choice (possibly "not
+  chosen"). The tab's note links to Settings → Storage (`Settings` takes an `initialTab`).
+  Browser-preview routes: `#review`, `#shots` (a reviewed meeting), `#viewer`, `#replay` and
+  `#storage` (the mock's `#settings`).
+- **CLI:** `screenshots <id> --rescan` scans even when the setting is off.
+
+### What was measured and checked
+
+- `cargo test -p fofoca-core`: 106 passed (19 new, two of them from the review fix: a meeting
+  scanned while the next one records, with the control order; and the re-scan dropping what a
+  recording meeting claimed). `npm test`: 32 passed (10 new). Clippy and
+  `svelte-check` have no warnings. All fixtures are invented: PNGs written byte by byte in temp
+  folders, and generated SVG pictures in the fake backend.
+- **Browser preview only** (fake backend, headless Chromium): each route was rendered and compared
+  with the mock. That found three cosmetic issues (a missing space, a wrapping export row, a
+  lowercased "PM"), all fixed.
+
+### Not verified yet
+
+- Nothing has run in the **desktop app**. Not checked: image serving through the CSP in
+  WebKitGTK, the native folder picker, the stop scan inside a real session, and scan time on a
+  real folder.
+- The spec's **live check** on the reference laptop (record, take screenshots before, during,
+  while paused and after, then review, replay and export) has not been done. No real screenshots
+  or meetings were used.
+- `fofoca-cli screenshots` was not run (it would read the real config).
+- Clicks and keys (review buttons, viewer keys, Undo) are covered by the logic's unit tests and by
+  reading the code. They weren't driven in a browser.
+
+### Deferred
+
+- Localized screenshot folder names (GNOME translates "Screenshots"): the user picks the folder
+  once.
+- A kept picture deleted between opening the export dialog and pressing Export fails the export,
+  as audio does. It could be skipped instead.
+- Auto-triage (D12, phase 2), after the bake-off.
+
+### Change division
+
+There's no `CONTRIBUTING.md`; this follows AGENTS.md. The renames are their own commits
+(todo→doing, doing→done). The enabling refactor (`pick_export_folder` → `pick_folder`) comes
+first. Then one logical change per commit, each checked and pushed: `ended_at`, matching, the stop
+scan, media serving, export, CLI, Tauri commands, UI logic, UI. The two eval fixes have their own
+`spec-027` commits. One divergence: the last UI commit also carries the two-line `~` expansion in
+`pick_folder`. No version bump: versions change in their own release PR.

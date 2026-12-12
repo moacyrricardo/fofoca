@@ -140,6 +140,7 @@ impl Session {
             offset_s: 0.0,
             pause_checked_at: 0,
             last_summary_at: 0.0,
+            stopped_at: None,
         };
         let handle = std::thread::Builder::new().name("session".into()).spawn(move || {
             worker.run(rx);
@@ -266,6 +267,8 @@ struct Worker {
     pause_checked_at: usize,
     /// Meeting time of the last "summary so far" (for the automatic cadence, spec 015).
     last_summary_at: f64,
+    /// Wall-clock time Stop was asked for: the meeting's `ended_at` (spec 027).
+    stopped_at: Option<String>,
 }
 
 impl Worker {
@@ -293,17 +296,25 @@ impl Worker {
         }
         let duration = self.offset_s;
         let processed = self.post_ok;
+        let ended_at = self.stopped_at.clone().unwrap_or_else(|| chrono::Local::now().to_rfc3339());
         match self.store.update_meta(&self.meeting.id, |m| {
             m.duration_s = duration;
+            m.ended_at = Some(ended_at.clone());
             m.finished = true;
             m.processed = processed;
         }) {
             Ok(m) => self.meeting = m,
             Err(_) => {
                 self.meeting.duration_s = duration;
+                self.meeting.ended_at = Some(ended_at);
                 self.meeting.finished = true;
                 let _ = self.store.save_meta(&self.meeting);
             }
+        }
+        // Spec 027: match the screenshots taken during the call (the after-margin and later
+        // files come with the re-scan when the meeting is opened).
+        if let Err(e) = crate::screenshots::refresh(&self.store, &self.cfg.screenshots, &self.meeting.id, chrono::Local::now().fixed_offset()) {
+            self.error(format!("matching screenshots: {e:#}"));
         }
         // Spec 011: with "delete after processing", the audio goes now.
         if !processed {
@@ -369,6 +380,7 @@ impl Worker {
                     }
                     Command::Stop { summarize } if !stopping => {
                         stopping = true;
+                        self.stopped_at = Some(chrono::Local::now().to_rfc3339());
                         final_summary = summarize;
                         self.mic.stop();
                         self.sys.stop();

@@ -7,6 +7,7 @@
 //!                     speakers.json    { "s1": SpeakerInfo, … } (spec 003)
 //!                     notes.json       grounded notes: summary, decisions, action items (spec 005)
 //!                     transcript.live.jsonl  the live transcript, kept when speakers are assigned
+//!                     screenshots.json screenshots matched to the meeting and the user's choices (spec 027)
 //!                     mic.wav          microphone track
 //!                     system.wav       system-audio track
 //! ```
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::labels;
 use crate::model::{Meeting, MeetingMeta, Segment, SpeakerInfo, StartInfo, Summary, TranscriptSource};
+use crate::screenshots::ShotList;
 use std::collections::BTreeMap;
 
 /// A meeting's audio files on disk (spec 014); `None` when that track doesn't exist (imports have
@@ -46,6 +48,8 @@ pub struct TaskItem {
 /// Serializes read-modify-write of meta.json files (UI commands and the session worker run on
 /// different threads).
 static META_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes read-modify-write of screenshots.json (the stop scan, re-scans and the UI's choices).
+static SHOTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone)]
 pub struct Store {
@@ -83,6 +87,7 @@ impl Store {
             title: if title.trim().is_empty() { format!("Meeting {}", now.format("%d/%m %H:%M")) } else { title.trim().to_string() },
             started_at: info.started_at.clone().unwrap_or_else(|| now.to_rfc3339()),
             transcript_source: None,
+            ended_at: None,
             duration_s: 0.0,
             finished: false,
             attendees: info.attendees.clone(),
@@ -101,6 +106,33 @@ impl Store {
 
     pub fn save_meta(&self, meta: &MeetingMeta) -> Result<()> {
         write_json(&self.dir(&meta.id).join("meta.json"), meta)
+    }
+
+    /// A meeting's `meta.json` alone (no transcript).
+    pub fn meta(&self, id: &str) -> Result<MeetingMeta> {
+        read_json(&self.dir(id).join("meta.json")).with_context(|| format!("meeting {id} not found"))
+    }
+
+    /// The meeting's matched screenshots (spec 027); `None` when none were ever matched.
+    pub fn screenshots(&self, id: &str) -> Option<ShotList> {
+        read_json(&self.dir(id).join("screenshots.json")).ok()
+    }
+
+    pub fn save_screenshots(&self, id: &str, list: &ShotList) -> Result<()> {
+        write_json(&self.dir(id).join("screenshots.json"), list)
+    }
+
+    /// Re-read `screenshots.json`, change it and write it back when `f` returns a list that
+    /// differs (opening a meeting re-scans; an unchanged list isn't rewritten).
+    pub fn update_screenshots(&self, id: &str, f: impl FnOnce(Option<ShotList>) -> Option<ShotList>) -> Result<Option<ShotList>> {
+        let _w = SHOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(self.dir(id).join("meta.json").is_file(), "meeting {id} not found");
+        let before = self.screenshots(id);
+        let list = f(before.clone());
+        if let Some(l) = list.as_ref().filter(|l| before.as_ref() != Some(*l)) {
+            self.save_screenshots(id, l)?;
+        }
+        Ok(list)
     }
 
     /// Re-read `meta.json`, change it and write it back, so fields edited elsewhere meanwhile
@@ -255,12 +287,27 @@ impl Store {
     /// The meeting's audio files that exist, for replay (spec 014). Refuses anything that isn't a
     /// plain meeting folder name, so the UI can't be talked into serving other files.
     pub fn audio_tracks(&self, id: &str) -> Result<AudioTracks> {
+        let dir = self.checked_dir(id)?;
+        let file = |name: &str| Some(dir.join(name)).filter(|p| p.is_file());
+        Ok(AudioTracks { mic: file("mic.wav"), call: file("system.wav") })
+    }
+
+    /// The folder of a real meeting: refuses anything that isn't a plain meeting folder name.
+    fn checked_dir(&self, id: &str) -> Result<PathBuf> {
         let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         anyhow::ensure!(plain, "not a meeting id: {id:?}");
         let dir = self.dir(id);
         anyhow::ensure!(dir.join("meta.json").is_file(), "no meeting {id}");
-        let file = |name: &str| Some(dir.join(name)).filter(|p| p.is_file());
-        Ok(AudioTracks { mic: file("mic.wav"), call: file("system.wav") })
+        Ok(dir)
+    }
+
+    /// The picture of item `n` in the meeting's `screenshots.json` (spec 027), when it is an image
+    /// file that exists. Only listed files can be served; left-out items too (the review grid
+    /// and Put back show them).
+    pub fn screenshot_file(&self, id: &str, n: usize) -> Option<PathBuf> {
+        self.checked_dir(id).ok()?;
+        let item = self.screenshots(id)?.items.into_iter().nth(n)?;
+        Some(crate::screenshots::file_of(&item)).filter(|p| crate::screenshots::is_candidate(p))
     }
 
     pub fn load(&self, id: &str) -> Result<Meeting> {

@@ -1,0 +1,958 @@
+//! Screenshots taken during a meeting (spec 027).
+//!
+//! Pictures in the screenshots folder are matched to a meeting by the time they were taken,
+//! **referenced in place** (never copied, moved or deleted) and listed in the meeting's
+//! `screenshots.json` together with the user's choices. Everything here is a pure function of the
+//! file names, headers and dates, except [`refresh`], which reads the folder and writes the list.
+
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+use anyhow::Result;
+use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{collapse_home, expand, ScreenshotsConfig};
+use crate::model::MeetingMeta;
+use crate::store::Store;
+
+/// Pictures taken up to this long before the start belong to the meeting ("just before").
+pub const BEFORE_S: i64 = 60;
+/// Pictures taken up to this long after the end belong to the meeting ("just after").
+pub const AFTER_S: i64 = 180;
+/// An unfinished meeting that started less than this long ago is taken to be recording now, and
+/// claims every picture from its start (its end isn't known yet). Older unfinished meetings are
+/// ones that never stopped cleanly (a crash) and claim nothing.
+pub const LIVE_MAX_S: i64 = 12 * 3600;
+/// File types matched (lowercase extensions), directly in the folder.
+pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+/// Format version of `screenshots.json`.
+pub const VERSION: u32 = 1;
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+/// A `tEXt` chunk larger than this isn't a creation time; it is skipped unread.
+const MAX_TEXT_CHUNK: usize = 64 * 1024;
+/// Header chunks walked before giving up (a PNG has a handful before `IDAT`).
+const MAX_CHUNKS: usize = 64;
+
+/// Where the time a picture was taken came from (D1), in the order they are tried.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The file name (GNOME or KDE pattern), read in the system time zone.
+    Name,
+    /// The PNG `tEXt` `Creation Time`.
+    Png,
+    /// The file's birth time.
+    Created,
+    /// The file's modification time.
+    Modified,
+}
+
+/// Where a picture sits in the meeting (D2).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// In the minute before the start; shown at 00:00.
+    Before,
+    During,
+    /// In the three minutes after the end; shown at the end.
+    After,
+}
+
+/// The user's decision on a picture.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    Keep,
+    LeaveOut,
+}
+
+/// Auto-triage's suggestion (D12, phase 2). Phase 1 never writes one; the field is read and kept
+/// so a list written by phase 2 survives a phase-1 re-scan.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    pub keep: bool,
+    pub reason: String,
+    pub model: String,
+    pub at: String,
+}
+
+/// One matched picture.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Item {
+    /// The file, with `~` for the home folder.
+    pub path: String,
+    /// RFC 3339.
+    pub taken_at: String,
+    pub source: Source,
+    /// Meeting time (s): 0 for "just before", the duration for "just after".
+    pub at_s: f64,
+    pub place: Place,
+    /// RFC 3339 time the picture was first matched.
+    pub added_at: String,
+    #[serde(default)]
+    pub choice: Option<Choice>,
+    #[serde(default)]
+    pub suggestion: Option<Suggestion>,
+}
+
+/// `<meeting>/screenshots.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ShotList {
+    pub version: u32,
+    /// The folder last scanned, with `~`.
+    pub folder: String,
+    /// RFC 3339 time the review was last finished with Done.
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+    pub items: Vec<Item>,
+}
+
+/// A picture's place on the meeting timeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub at_s: f64,
+    pub place: Place,
+}
+
+// ------------------------------------------------------------------ when a picture was taken
+
+/// When the picture was taken, from the first source that works (D1): the file name, the PNG
+/// creation time, the birth time, the modification time. Name times are local, read in the
+/// system zone at that date.
+pub fn taken_at(path: &Path) -> Option<(DateTime<FixedOffset>, Source)> {
+    taken_at_in(path, &Local)
+}
+
+/// [`taken_at`] with the zone file names are read in.
+pub fn taken_at_in<Tz: TimeZone>(path: &Path, tz: &Tz) -> Option<(DateTime<FixedOffset>, Source)> {
+    if let Some(t) = path.file_stem().and_then(|s| name_time(&s.to_string_lossy(), tz)) {
+        return Some((t, Source::Name));
+    }
+    if let Some(t) = png_creation_time(path) {
+        return Some((t, Source::Png));
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if let Ok(t) = meta.created() {
+        return Some((DateTime::<Local>::from(t).fixed_offset(), Source::Created));
+    }
+    meta.modified().ok().map(|t| (DateTime::<Local>::from(t).fixed_offset(), Source::Modified))
+}
+
+/// The time in a GNOME (`Screenshot From 2026-12-10 14-09-45`) or KDE Spectacle
+/// (`Screenshot_20261210_140945`) file name, read in `tz`. In a fall-back hour the earlier time
+/// is taken; a time skipped by a spring-forward gap gives `None`. Anything after the time (a
+/// ` (2)` suffix) is ignored.
+pub fn name_time<Tz: TimeZone>(stem: &str, tz: &Tz) -> Option<DateTime<FixedOffset>> {
+    let gnome = || {
+        let rest = stem.get(..16).filter(|p| p.eq_ignore_ascii_case("screenshot from ")).and(stem.get(16..))?;
+        NaiveDateTime::parse_from_str(rest.get(..19)?, "%Y-%m-%d %H-%M-%S").ok()
+    };
+    let kde = || NaiveDateTime::parse_from_str(stem.strip_prefix("Screenshot_")?.get(..15)?, "%Y%m%d_%H%M%S").ok();
+    let naive = gnome().or_else(kde)?;
+    tz.from_local_datetime(&naive).earliest().map(|t| t.fixed_offset())
+}
+
+/// The `Creation Time` of a PNG's `tEXt` chunks, reading only the header chunks before `IDAT`
+/// (never the pixels). `None` for other files, when there is none, or when it isn't a known shape.
+pub fn png_creation_time(path: &Path) -> Option<DateTime<FixedOffset>> {
+    let mut f = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut signature = [0u8; 8];
+    f.read_exact(&mut signature).ok()?;
+    if signature != PNG_SIGNATURE {
+        return None;
+    }
+    for _ in 0..MAX_CHUNKS {
+        let mut head = [0u8; 8];
+        f.read_exact(&mut head).ok()?;
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let kind = &head[4..8];
+        if kind == b"IDAT" || kind == b"IEND" {
+            return None;
+        }
+        if kind == b"tEXt" && len <= MAX_TEXT_CHUNK {
+            let mut data = vec![0u8; len];
+            f.read_exact(&mut data).ok()?;
+            f.seek_relative(4).ok()?; // CRC
+            let Some(nul) = data.iter().position(|b| *b == 0) else { continue };
+            if &data[..nul] == b"Creation Time" {
+                // tEXt is Latin-1
+                let text: String = data[nul + 1..].iter().map(|&b| b as char).collect();
+                return parse_creation_time(&text);
+            }
+        } else {
+            f.seek_relative(len as i64 + 4).ok()?;
+        }
+    }
+    None
+}
+
+/// A creation time with an offset: RFC 3339, RFC 2822, or GLib's `%c` in English or Portuguese
+/// (`Thu 10 Dec 2026 02:03:22 PM -03`, `qui 10 dez 2026 14:03:22 -03`). The weekday is ignored.
+/// A time without an offset is not a known shape: `None`.
+pub fn parse_creation_time(s: &str) -> Option<DateTime<FixedOffset>> {
+    let s = s.trim();
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Some(t);
+    }
+    if let Ok(t) = DateTime::parse_from_rfc2822(s) {
+        return Some(t);
+    }
+    let (mut day, mut month, mut year, mut time, mut pm, mut offset) = (None, None, None, None, None, None);
+    for tok in s.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+        let lower = tok.to_lowercase();
+        if let Some(o) = offset_of(tok) {
+            offset = Some(o);
+        } else if tok.contains(':') {
+            time = Some(NaiveTime::parse_from_str(tok, "%H:%M:%S").ok()?);
+        } else if tok.bytes().all(|b| b.is_ascii_digit()) {
+            match tok.len() {
+                4 => year = tok.parse::<i32>().ok(),
+                1 | 2 => day = tok.parse::<u32>().ok(),
+                _ => return None,
+            }
+        } else if lower == "am" || lower == "pm" {
+            pm = Some(lower == "pm");
+        } else if let Some(m) = month_of(&lower) {
+            month = Some(m);
+        }
+        // anything else (the weekday, a zone abbreviation) is ignored
+    }
+    let mut time = time?;
+    if let Some(pm) = pm {
+        let h = time.hour();
+        if !(1..=12).contains(&h) {
+            return None;
+        }
+        time = time.with_hour(h % 12 + if pm { 12 } else { 0 })?;
+    }
+    let date = NaiveDate::from_ymd_opt(year?, month?, day?)?;
+    offset?.from_local_datetime(&date.and_time(time)).single()
+}
+
+/// `-03`, `+0530`, `-03:00`.
+fn offset_of(tok: &str) -> Option<FixedOffset> {
+    let sign = match tok.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits: String = tok[1..].chars().filter(|c| *c != ':').collect();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m): (i32, i32) = match digits.len() {
+        2 => (digits.parse().ok()?, 0),
+        4 => (digits[..2].parse().ok()?, digits[2..].parse().ok()?),
+        _ => return None,
+    };
+    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+}
+
+/// Month abbreviations in English and Portuguese.
+fn month_of(lower: &str) -> Option<u32> {
+    let key: String = lower.trim_end_matches('.').chars().take(3).collect();
+    const EN: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    const PT: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+    EN.iter().position(|m| *m == key).or_else(|| PT.iter().position(|m| *m == key)).map(|i| i as u32 + 1)
+}
+
+// ------------------------------------------------------------------ meeting time
+
+fn parse(s: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(s).ok()
+}
+
+fn seconds(d: Duration) -> f64 {
+    d.num_milliseconds() as f64 / 1000.0
+}
+
+/// When the meeting ended on the wall clock (D4): `ended_at`, or for older meetings the start
+/// plus the duration plus the pauses that ended.
+pub fn ended_at(meta: &MeetingMeta) -> Option<DateTime<FixedOffset>> {
+    if let Some(t) = meta.ended_at.as_deref().and_then(parse) {
+        return Some(t);
+    }
+    let start = parse(&meta.started_at)?;
+    let paused = meta
+        .pauses
+        .iter()
+        .filter_map(|p| Some(parse(p.to.as_deref()?)? - parse(&p.from)?))
+        .fold(Duration::zero(), |a, b| a + b);
+    Some(start + Duration::milliseconds((meta.duration_s * 1000.0) as i64) + paused)
+}
+
+/// Where wall-clock time `t` falls in the meeting (D2, D3): `None` outside the window (1 min
+/// before the start to 3 min after the end) and during a pause. Meeting time is the wall time
+/// since the start minus the pauses that ended before `t`, clamped to the duration. This is the
+/// only place screenshot times are computed; spec 021's wall → meeting map replaces its body.
+pub fn meeting_time(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> Option<Placement> {
+    let start = parse(&meta.started_at)?;
+    let end = ended_at(meta)?;
+    if t < start - Duration::seconds(BEFORE_S) || t > end + Duration::seconds(AFTER_S) {
+        return None;
+    }
+    if t < start {
+        return Some(Placement { at_s: 0.0, place: Place::Before });
+    }
+    let duration = meta.duration_s.max(0.0);
+    if t > end {
+        return Some(Placement { at_s: duration, place: Place::After });
+    }
+    let mut paused = Duration::zero();
+    for p in &meta.pauses {
+        let Some(from) = parse(&p.from) else { continue };
+        let to = p.to.as_deref().and_then(parse).unwrap_or(end);
+        if t >= from && t < to {
+            return None;
+        }
+        if to <= t {
+            paused += to - from;
+        }
+    }
+    Some(Placement { at_s: seconds(t - start - paused).clamp(0.0, duration), place: Place::During })
+}
+
+/// How far `t` is outside the meeting's core window, in seconds (0 inside it).
+fn margin_distance(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> f64 {
+    match (parse(&meta.started_at), ended_at(meta)) {
+        (Some(s), _) if t < s => seconds(s - t),
+        (_, Some(e)) if t > e => seconds(t - e),
+        _ => 0.0,
+    }
+}
+
+/// Meetings whose screenshots are matched: finished recordings, not imports (D2).
+pub fn matchable(meta: &MeetingMeta) -> bool {
+    meta.finished && meta.imported_from.is_none()
+}
+
+/// A meeting being recorded now: unfinished, not an import, started less than [`LIVE_MAX_S`]
+/// before `now`.
+fn recording_now(meta: &MeetingMeta, now: DateTime<FixedOffset>) -> bool {
+    !meta.finished
+        && meta.imported_from.is_none()
+        && parse(&meta.started_at).is_some_and(|s| s <= now && now - s < Duration::seconds(LIVE_MAX_S))
+}
+
+/// A margin match that belongs to another meeting instead (D2, back-to-back): one whose core
+/// window holds `t`, or whose margin is nearer. A meeting still recording claims everything from
+/// its start, and its own 1-min margin before that. On an exact tie the earlier meeting takes it,
+/// so a picture is never matched twice.
+fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[MeetingMeta], now: DateTime<FixedOffset>) -> bool {
+    let mine = margin_distance(meta, t);
+    let earlier = |o: &MeetingMeta| match (parse(&o.started_at), parse(&meta.started_at)) {
+        (Some(a), Some(b)) => a < b || (a == b && o.id < meta.id),
+        _ => false,
+    };
+    let live = others.iter().filter(|o| o.id != meta.id && recording_now(o, now)).any(|o| {
+        let Some(start) = parse(&o.started_at) else { return false };
+        if t >= start {
+            return true;
+        }
+        let theirs = seconds(start - t);
+        theirs <= BEFORE_S as f64 && (theirs < mine || (theirs == mine && earlier(o)))
+    });
+    live || others.iter().filter(|o| o.id != meta.id && matchable(o)).any(|o| match meeting_time(o, t) {
+        Some(Placement { place: Place::During, .. }) => true,
+        Some(_) => {
+            let theirs = margin_distance(o, t);
+            theirs < mine || (theirs == mine && earlier(o))
+        }
+        // in the other's pause: the file is not this meeting's either way
+        None => parse(&o.started_at).is_some_and(|s| t >= s) && ended_at(o).is_some_and(|e| t <= e),
+    })
+}
+
+// ------------------------------------------------------------------ the folder
+
+/// A file the scan looks at: a visible `.png`, `.jpg`/`.jpeg` or `.webp` file.
+pub fn is_candidate(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    !name.starts_with('.') && EXTENSIONS.contains(&ext.as_str()) && path.is_file()
+}
+
+fn candidates(dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    read.flatten().map(|e| e.path()).filter(|p| is_candidate(p)).collect()
+}
+
+/// The pictures in `dir` (not recursive) that belong to `meta`, oldest first. `others` are the
+/// other meetings, for back-to-back calls; `now` becomes each item's `added_at`.
+pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], now: &str) -> Vec<Item> {
+    scan_in(dir, meta, others, now, &Local)
+}
+
+/// [`scan`] with the zone file names are read in.
+pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], now: &str, tz: &Tz) -> Vec<Item> {
+    let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
+    let at = parse(now).unwrap_or_else(|| Local::now().fixed_offset());
+    for path in candidates(dir) {
+        let Some((t, source)) = taken_at_in(&path, tz) else { continue };
+        let Some(p) = meeting_time(meta, t) else { continue };
+        if p.place != Place::During && claimed_elsewhere(meta, t, others, at) {
+            continue;
+        }
+        let item = Item { path: collapse_home(&path), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
+        found.push((t, item));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    found.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Merge a scan into the existing list (D5):
+/// - items whose file is gone are dropped (`exists`);
+/// - items the user hasn't chosen that the scan no longer matches are dropped, when they're in
+///   the scanned folder (`covered`): another meeting claimed them since (a back-to-back call
+///   still recording when this one was scanned). Chosen items are never dropped, and items from
+///   a previous folder stay;
+/// - items scanned again keep their choice, suggestion and `added_at` and take the new placement;
+/// - new ones are appended.
+///
+/// Returns the list, oldest first, and how many were added.
+pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, exists: impl Fn(&Item) -> bool, covered: impl Fn(&Item) -> bool) -> (Vec<Item>, usize) {
+    let mut out: Vec<Item> = existing
+        .into_iter()
+        .filter(|i| exists(i) && (i.choice.is_some() || !covered(i) || scanned.iter().any(|s| s.path == i.path)))
+        .collect();
+    let mut added = 0;
+    for s in scanned {
+        match out.iter_mut().find(|o| o.path == s.path) {
+            Some(o) => {
+                o.taken_at = s.taken_at;
+                o.source = s.source;
+                o.at_s = s.at_s;
+                o.place = s.place;
+            }
+            None => {
+                out.push(s);
+                added += 1;
+            }
+        }
+    }
+    out.sort_by(|a, b| match (parse(&a.taken_at), parse(&b.taken_at)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.taken_at.cmp(&b.taken_at),
+    });
+    (out, added)
+}
+
+/// Pictures waiting for a review (D7, A1): those without a choice that were added after the last
+/// review (all of them before the first).
+pub fn review_pending(list: &ShotList) -> usize {
+    let after_review = |i: &Item| match list.reviewed_at.as_deref() {
+        None => true,
+        Some(r) => match (parse(&i.added_at), parse(r)) {
+            (Some(a), Some(r)) => a > r,
+            _ => i.added_at.as_str() > r,
+        },
+    };
+    list.items.iter().filter(|i| i.choice.is_none() && after_review(i)).count()
+}
+
+/// Done (D7, A2): each picture without a choice takes the suggestion, or is kept without one.
+pub fn finish_review(list: &mut ShotList, now: &str) {
+    for i in list.items.iter_mut().filter(|i| i.choice.is_none()) {
+        i.choice = Some(match &i.suggestion {
+            Some(s) if !s.keep => Choice::LeaveOut,
+            _ => Choice::Keep,
+        });
+    }
+    list.reviewed_at = Some(now.into());
+}
+
+/// Pictures shown with the meeting: everything not left out (unreviewed ones count as kept).
+pub fn kept(list: &ShotList) -> impl Iterator<Item = &Item> {
+    list.items.iter().filter(|i| i.choice != Some(Choice::LeaveOut))
+}
+
+/// The file an item points at.
+pub fn file_of(item: &Item) -> std::path::PathBuf {
+    expand(Path::new(&item.path))
+}
+
+/// Re-scan a meeting and merge into its `screenshots.json` (D5). Nothing is scanned when the
+/// setting is off, for unfinished meetings and imports, or when the folder doesn't exist (then
+/// the list is left as it is: an unmounted folder mustn't drop the choices). No file is written
+/// when nothing ever matched. Returns the list.
+pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<Option<ShotList>> {
+    let meta = store.meta(id)?;
+    if !cfg.enabled || !matchable(&meta) || !cfg.dir.is_dir() {
+        return Ok(store.screenshots(id));
+    }
+    let now = now.to_rfc3339();
+    let others = store.list(None)?;
+    let scanned = scan(&cfg.dir, &meta, &others, &now);
+    let folder = collapse_home(&cfg.dir);
+    store.update_screenshots(id, |existing| {
+        if existing.is_none() && scanned.is_empty() {
+            return None;
+        }
+        let mut list = existing.unwrap_or(ShotList { version: VERSION, folder: folder.clone(), reviewed_at: None, items: Vec::new() });
+        let dir = std::fs::canonicalize(&cfg.dir).unwrap_or_else(|_| cfg.dir.clone());
+        let in_dir = |i: &Item| {
+            let f = file_of(i);
+            f.parent().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())) == Some(dir.clone())
+        };
+        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_of(i).is_file(), in_dir);
+        list.items = items;
+        list.folder = folder;
+        Some(list)
+    })
+}
+
+/// What Settings shows about the folder (D10).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct FolderStatus {
+    pub exists: bool,
+    pub count: usize,
+    /// RFC 3339 time the newest picture was taken.
+    pub newest: Option<String>,
+}
+
+pub fn folder_status(dir: &Path) -> FolderStatus {
+    if !dir.is_dir() {
+        return FolderStatus { exists: false, count: 0, newest: None };
+    }
+    let files = candidates(dir);
+    let newest = files.iter().filter_map(|p| taken_at(p).map(|(t, _)| t)).max().map(|t| t.to_rfc3339());
+    FolderStatus { exists: true, count: files.len(), newest }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::model::Pause;
+    use std::path::PathBuf;
+
+    /// A minimal PNG: IHDR, the given tEXt chunks, then IDAT and IEND (CRCs are not checked).
+    pub(crate) fn png(texts: &[(&str, &str)], text_after_idat: &[(&str, &str)]) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(data);
+            out.extend([0u8; 4]);
+        }
+        let text = |k: &str, v: &str| [k.as_bytes(), &[0], v.as_bytes()].concat();
+        let mut out = PNG_SIGNATURE.to_vec();
+        chunk(&mut out, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        for (k, v) in texts {
+            chunk(&mut out, b"tEXt", &text(k, v));
+        }
+        chunk(&mut out, b"IDAT", &[0x78, 0x9c, 0x63, 0, 0, 0, 1, 0, 1]);
+        for (k, v) in text_after_idat {
+            chunk(&mut out, b"tEXt", &text(k, v));
+        }
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    pub(crate) fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fofoca-shots-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn t(s: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
+    /// Started 14:00:00-03:00, 32 min of meeting time, paused at 18:20 for 4 min: ends 14:36.
+    pub(crate) fn meta(id: &str, started: &str, duration_s: f64, pauses: Vec<Pause>) -> MeetingMeta {
+        MeetingMeta {
+            id: id.into(),
+            title: "Revisão".into(),
+            started_at: started.into(),
+            duration_s,
+            ended_at: None,
+            transcript_source: None,
+            finished: true,
+            attendees: vec![],
+            labels: vec![],
+            calendar_uid: None,
+            pauses,
+            steps_done: vec![],
+            processed: true,
+            keep_audio: None,
+            audio_deleted_at: None,
+            imported_from: None,
+        }
+    }
+
+    fn paused_meeting() -> MeetingMeta {
+        let pause = Pause { at_s: 1100.0, from: "2026-12-10T14:18:20-03:00".into(), to: Some("2026-12-10T14:22:20-03:00".into()) };
+        meta("m", "2026-12-10T14:00:00-03:00", 1920.0, vec![pause])
+    }
+
+    #[test]
+    fn name_patterns_gnome_and_kde() {
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let want = Some(t("2026-12-10T14:09:45-03:00"));
+        assert_eq!(name_time("Screenshot From 2026-12-10 14-09-45", &tz), want);
+        assert_eq!(name_time("Screenshot from 2026-12-10 14-09-45", &tz), want, "older GNOME");
+        assert_eq!(name_time("Screenshot From 2026-12-10 14-09-45 (2)", &tz), want, "a copy suffix");
+        assert_eq!(name_time("Screenshot_20261210_140945", &tz), want, "KDE Spectacle");
+        assert_eq!(name_time("Screenshot_20261210_140945-1", &tz), want);
+        for bad in ["Screenshot From 2026-12-10", "Screenshot From 2026-13-10 14-09-45", "slide", "Captura de tela de 2026-12-10 14-09-45", ""] {
+            assert_eq!(name_time(bad, &tz), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn creation_time_shapes() {
+        let want = Some(t("2026-12-10T14:03:22-03:00"));
+        assert_eq!(parse_creation_time("Thu 10 Dec 2026 02:03:22 PM -03"), want, "GLib %c, en");
+        assert_eq!(parse_creation_time("qui 10 dez 2026 14:03:22 -03"), want, "GLib %c, pt");
+        assert_eq!(parse_creation_time("Thu Dec 10 14:03:22 2026 -0300"), want);
+        assert_eq!(parse_creation_time("2026-12-10T14:03:22-03:00"), want);
+        assert_eq!(parse_creation_time("Thu, 10 Dec 2026 14:03:22 -0300"), want);
+        assert_eq!(parse_creation_time("Thu 10 Dec 2026 12:03:22 AM +05:30"), Some(t("2026-12-10T00:03:22+05:30")));
+        for bad in ["Thu Dec 10 14:03:22 2026", "yesterday", "Thu 10 Dec 2026 14:03:22 PM -03", "", "10 Foo 2026 14:03:22 -03"] {
+            assert_eq!(parse_creation_time(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn png_header_reader() {
+        let dir = temp_dir("png");
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let ok = write("a.png", &png(&[("Software", "gnome-screenshot"), ("Creation Time", "Thu 10 Dec 2026 02:03:22 PM -03")], &[]));
+        assert_eq!(png_creation_time(&ok), Some(t("2026-12-10T14:03:22-03:00")));
+        let late = write("b.png", &png(&[], &[("Creation Time", "Thu 10 Dec 2026 02:03:22 PM -03")]));
+        assert_eq!(png_creation_time(&late), None, "text after IDAT is not read");
+        let odd = write("c.png", &png(&[("Creation Time", "sometime")], &[]));
+        assert_eq!(png_creation_time(&odd), None, "unknown shape is skipped");
+        let other = write("d.png", &png(&[("Comment", "Thu 10 Dec 2026 02:03:22 PM -03")], &[]));
+        assert_eq!(png_creation_time(&other), None);
+        let jpg = write("e.jpg", b"\xff\xd8\xff\xe0 not a png");
+        assert_eq!(png_creation_time(&jpg), None);
+        let short = write("f.png", &PNG_SIGNATURE[..5]);
+        assert_eq!(png_creation_time(&short), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fallback_order_name_then_png_then_file_dates() {
+        let dir = temp_dir("order");
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let text = [("Creation Time", "Thu 10 Dec 2026 02:03:22 PM -03")];
+        let named = dir.join("Screenshot From 2026-12-10 14-09-45.png");
+        std::fs::write(&named, png(&text, &[])).unwrap();
+        assert_eq!(taken_at_in(&named, &tz), Some((t("2026-12-10T14:09:45-03:00"), Source::Name)), "the name wins");
+        let unnamed = dir.join("slide.png");
+        std::fs::write(&unnamed, png(&text, &[])).unwrap();
+        assert_eq!(taken_at_in(&unnamed, &tz), Some((t("2026-12-10T14:03:22-03:00"), Source::Png)));
+        let plain = dir.join("chart.webp");
+        std::fs::write(&plain, b"RIFF....WEBP").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&plain).unwrap().set_modified(old).unwrap();
+        let (when, source) = taken_at_in(&plain, &tz).unwrap();
+        if std::fs::metadata(&plain).unwrap().created().is_ok() {
+            assert_eq!(source, Source::Created, "birth time before mtime");
+            assert!((Local::now().fixed_offset() - when).num_seconds().abs() < 120);
+        } else {
+            assert_eq!((source, when.timestamp()), (Source::Modified, 1_700_000_000));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dst_gap_and_fall_back() {
+        let ny = chrono_tz::America::New_York;
+        // 2026-03-08 02:30 doesn't exist in New York
+        assert_eq!(name_time("Screenshot From 2026-03-08 02-30-00", &ny), None);
+        assert_eq!(name_time("Screenshot From 2026-03-08 03-30-00", &ny), Some(t("2026-03-08T03:30:00-04:00")));
+        // 2026-11-01 01:30 happens twice: the earlier (EDT) is taken
+        assert_eq!(name_time("Screenshot From 2026-11-01 01-30-00", &ny), Some(t("2026-11-01T01:30:00-04:00")));
+        assert_eq!(name_time("Screenshot From 2026-11-01 02-30-00", &ny), Some(t("2026-11-01T02:30:00-05:00")));
+        // a name in the gap falls through to the PNG's own time
+        let dir = temp_dir("dst");
+        let p = dir.join("Screenshot From 2026-03-08 02-30-00.png");
+        std::fs::write(&p, png(&[("Creation Time", "Sun 08 Mar 2026 03:30:04 AM -04")], &[])).unwrap();
+        assert_eq!(taken_at_in(&p, &ny), Some((t("2026-03-08T03:30:04-04:00"), Source::Png)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn meeting_time_skips_pauses_and_tags_margins() {
+        let m = paused_meeting();
+        assert_eq!(ended_at(&m), Some(t("2026-12-10T14:36:00-03:00")), "derived: start + duration + pause");
+        let at = |s: &str| meeting_time(&m, t(s));
+        let during = |at_s: f64| Some(Placement { at_s, place: Place::During });
+        assert_eq!(at("2026-12-10T13:58:59-03:00"), None, "more than a minute before");
+        assert_eq!(at("2026-12-10T13:59:20-03:00"), Some(Placement { at_s: 0.0, place: Place::Before }));
+        assert_eq!(at("2026-12-10T14:00:00-03:00"), during(0.0));
+        assert_eq!(at("2026-12-10T14:09:45-03:00"), during(585.0));
+        assert_eq!(at("2026-12-10T14:18:19-03:00"), during(1099.0));
+        assert_eq!(at("2026-12-10T14:18:20-03:00"), None, "paused");
+        assert_eq!(at("2026-12-10T14:20:00-03:00"), None, "paused");
+        assert_eq!(at("2026-12-10T14:22:20-03:00"), during(1100.0), "the pause is cut out");
+        assert_eq!(at("2026-12-10T14:25:00-03:00"), during(1260.0));
+        assert_eq!(at("2026-12-10T14:36:00-03:00"), during(1920.0));
+        assert_eq!(at("2026-12-10T14:37:50-03:00"), Some(Placement { at_s: 1920.0, place: Place::After }));
+        assert_eq!(at("2026-12-10T14:39:01-03:00"), None, "more than three minutes after");
+        // instants are compared, not strings: the same time in UTC
+        assert_eq!(at("2026-12-10T17:09:45Z"), during(585.0));
+        // a recorded ended_at wins over the derived one
+        let mut m2 = m.clone();
+        m2.ended_at = Some("2026-12-10T14:40:00-03:00".into());
+        assert_eq!(meeting_time(&m2, t("2026-12-10T14:42:00-03:00")).unwrap().place, Place::After);
+        assert_eq!(meeting_time(&m2, t("2026-12-10T14:38:00-03:00")).unwrap(), Placement { at_s: 1920.0, place: Place::During }, "clamped to the duration");
+        // a pause that never resumed lasts until the end
+        let mut m3 = m.clone();
+        m3.pauses[0].to = None;
+        m3.ended_at = Some("2026-12-10T14:36:00-03:00".into());
+        assert_eq!(meeting_time(&m3, t("2026-12-10T14:30:00-03:00")), None);
+    }
+
+    fn write_named(dir: &Path, at: &str, ext: &str) -> PathBuf {
+        let p = dir.join(format!("Screenshot From {at}.{ext}"));
+        std::fs::write(&p, b"x").unwrap();
+        p
+    }
+
+    #[test]
+    fn scan_matches_files_in_the_window_only() {
+        let dir = temp_dir("scan");
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let m = paused_meeting();
+        write_named(&dir, "2026-12-10 13-59-20", "png"); // before
+        write_named(&dir, "2026-12-10 14-09-45", "png");
+        write_named(&dir, "2026-12-10 14-10-02", "JPG");
+        write_named(&dir, "2026-12-10 14-20-00", "png"); // paused
+        write_named(&dir, "2026-12-10 14-37-50", "webp"); // after
+        write_named(&dir, "2026-12-10 15-00-00", "png"); // outside
+        write_named(&dir, "2026-12-10 14-11-00", "gif"); // not an image type we read
+        std::fs::write(dir.join(".Screenshot From 2026-12-10 14-12-00.png"), b"x").unwrap(); // hidden
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        write_named(&dir.join("old"), "2026-12-10 14-13-00", "png"); // not recursive
+        let items = scan_in(&dir, &m, &[], "2026-12-10T14:40:00-03:00", &tz);
+        let got: Vec<(f64, Place, Source)> = items.iter().map(|i| (i.at_s, i.place, i.source)).collect();
+        assert_eq!(got, vec![(0.0, Place::Before, Source::Name), (585.0, Place::During, Source::Name), (602.0, Place::During, Source::Name), (1920.0, Place::After, Source::Name)]);
+        assert!(items.iter().all(|i| i.choice.is_none() && i.suggestion.is_none() && i.added_at == "2026-12-10T14:40:00-03:00"));
+        assert!(items[1].path.ends_with("Screenshot From 2026-12-10 14-09-45.png"));
+        assert_eq!(items[1].taken_at, "2026-12-10T14:09:45-03:00");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn back_to_back_meetings_core_wins_then_the_nearer_margin() {
+        let dir = temp_dir("b2b");
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let a = meta("a", "2026-12-10T10:00:00-03:00", 1800.0, vec![]); // ends 10:30
+        let b = meta("b", "2026-12-10T10:31:00-03:00", 1740.0, vec![]); // ends 11:00
+        write_named(&dir, "2026-12-10 10-30-20", "png"); // A +20 s, B −40 s → A
+        write_named(&dir, "2026-12-10 10-30-50", "png"); // A +50 s, B −10 s → B
+        write_named(&dir, "2026-12-10 10-31-30", "png"); // A's margin, B's core → B
+        write_named(&dir, "2026-12-10 10-29-00", "png"); // A's core, B's margin → A
+        write_named(&dir, "2026-12-10 10-30-30", "png"); // 30 s from both → the earlier meeting, A
+        let all = [a.clone(), b.clone()];
+        let times = |m: &MeetingMeta| scan_in(&dir, m, &all, "now", &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>();
+        assert_eq!(times(&a), vec!["2026-12-10T10:29:00-03:00", "2026-12-10T10:30:20-03:00", "2026-12-10T10:30:30-03:00"]);
+        assert_eq!(times(&b), vec!["2026-12-10T10:30:50-03:00", "2026-12-10T10:31:30-03:00"]);
+        // an import next door doesn't claim anything
+        let mut imported = b.clone();
+        imported.imported_from = Some("call.m4a".into());
+        assert_eq!(scan_in(&dir, &a, &[a.clone(), imported], "now", &tz).len(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_meeting_still_recording_claims_from_its_start() {
+        let dir = temp_dir("live");
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let a = meta("a", "2026-12-10T10:00:00-03:00", 1800.0, vec![]); // ends 10:30
+        let mut b = meta("b", "2026-12-10T10:31:30-03:00", 0.0, vec![]); // recording
+        b.finished = false;
+        write_named(&dir, "2026-12-10 10-30-20", "png"); // A +20 s, B −70 s → A
+        write_named(&dir, "2026-12-10 10-31-00", "png"); // A +60 s, B −30 s → B
+        write_named(&dir, "2026-12-10 10-32-00", "png"); // A's margin, B's core → B
+        let times = |m: &MeetingMeta, others: &[MeetingMeta], now: &str| {
+            scan_in(&dir, m, others, now, &tz).into_iter().map(|i| i.taken_at).collect::<Vec<_>>()
+        };
+        // A scanned while B is still recording: B's pictures stay out of A
+        assert_eq!(times(&a, &[a.clone(), b.clone()], "2026-12-10T10:40:00-03:00"), vec!["2026-12-10T10:30:20-03:00"]);
+        // the control order: A scanned after B finished gives the same result, and B gets its two
+        let mut done = b.clone();
+        done.finished = true;
+        done.duration_s = 1740.0;
+        let all = [a.clone(), done.clone()];
+        assert_eq!(times(&a, &all, "2026-12-10T11:10:00-03:00"), vec!["2026-12-10T10:30:20-03:00"]);
+        assert_eq!(times(&done, &all, "2026-12-10T11:10:00-03:00"), vec!["2026-12-10T10:31:00-03:00", "2026-12-10T10:32:00-03:00"]);
+        // an unfinished meeting from long ago (it never stopped cleanly) claims nothing
+        assert_eq!(times(&a, &[a.clone(), b.clone()], "2026-12-11T09:00:00-03:00").len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn item(path: &str, taken: &str, added: &str, choice: Option<Choice>) -> Item {
+        Item { path: path.into(), taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
+    }
+
+    #[test]
+    fn merge_keeps_choices_drops_gone_files_and_appends_new_ones() {
+        let existing = vec![
+            item("~/s/a.png", "2026-12-10T14:01:00-03:00", "2026-12-10T14:40:00-03:00", Some(Choice::LeaveOut)),
+            item("~/s/gone.png", "2026-12-10T14:02:00-03:00", "2026-12-10T14:40:00-03:00", Some(Choice::Keep)),
+            item("~/old/kept-from-the-old-folder.png", "2026-12-10T14:03:00-03:00", "2026-12-10T14:40:00-03:00", None),
+            item("~/s/claimed-by-the-next-call.png", "2026-12-10T14:04:00-03:00", "2026-12-10T14:40:00-03:00", None),
+        ];
+        let mut rescanned_a = item("~/s/a.png", "2026-12-10T14:01:00-03:00", "later", None);
+        rescanned_a.at_s = 60.0;
+        let scanned = vec![rescanned_a, item("~/s/new.png", "2026-12-10T14:00:30-03:00", "2026-12-10T15:00:00-03:00", None)];
+        let (out, added) = merge(existing, scanned, |i| !i.path.contains("gone"), |i| i.path.starts_with("~/s/"));
+        assert_eq!(added, 1);
+        let paths: Vec<&str> = out.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["~/s/new.png", "~/s/a.png", "~/old/kept-from-the-old-folder.png"], "sorted by time; a file from the old folder stays; an unchosen one the scan no longer matches is dropped");
+        assert_eq!((out[1].choice, out[1].at_s, out[1].added_at.as_str()), (Some(Choice::LeaveOut), 60.0, "2026-12-10T14:40:00-03:00"), "choice and added_at kept, placement updated");
+        assert_eq!(out[0].added_at, "2026-12-10T15:00:00-03:00");
+    }
+
+    #[test]
+    fn review_pending_and_finish_review_with_and_without_suggestions() {
+        let mut list = ShotList { version: VERSION, folder: "~/s".into(), reviewed_at: None, items: vec![
+            item("a", "2026-12-10T14:01:00-03:00", "2026-12-10T14:40:00-03:00", None),
+            item("b", "2026-12-10T14:02:00-03:00", "2026-12-10T14:40:00-03:00", Some(Choice::LeaveOut)),
+            item("c", "2026-12-10T14:03:00-03:00", "2026-12-10T14:40:00-03:00", None),
+            item("d", "2026-12-10T14:04:00-03:00", "2026-12-10T14:40:00-03:00", None),
+        ] };
+        let sugg = |keep| Some(Suggestion { keep, reason: "invented".into(), model: "m".into(), at: "x".into() });
+        list.items[2].suggestion = sugg(false);
+        list.items[3].suggestion = sugg(true);
+        assert_eq!(review_pending(&list), 3);
+        assert_eq!(kept(&list).count(), 3, "before Done nothing is hidden but the user's own leave-out");
+        finish_review(&mut list, "2026-12-10T15:00:00-03:00");
+        let choices: Vec<_> = list.items.iter().map(|i| i.choice).collect();
+        assert_eq!(choices, vec![Some(Choice::Keep), Some(Choice::LeaveOut), Some(Choice::LeaveOut), Some(Choice::Keep)]);
+        assert_eq!(list.reviewed_at.as_deref(), Some("2026-12-10T15:00:00-03:00"));
+        assert_eq!(review_pending(&list), 0);
+        // a re-scan adds a picture after the review: the banner comes back for it alone
+        list.items.push(item("e", "2026-12-10T14:05:00-03:00", "2026-12-10T15:10:00-03:00", None));
+        assert_eq!(review_pending(&list), 1);
+        // an older one whose choice was cleared during "Review again" isn't new
+        list.items[0].choice = None;
+        assert_eq!(review_pending(&list), 1);
+        assert_eq!(kept(&list).map(|i| i.path.as_str()).collect::<Vec<_>>(), vec!["a", "d", "e"]);
+    }
+
+    #[test]
+    fn json_round_trips_with_null_choice_and_suggestion() {
+        let list = ShotList { version: VERSION, folder: "~/Pictures/Screenshots".into(), reviewed_at: None, items: vec![item("~/Pictures/Screenshots/x.png", "2026-12-10T14:09:45-03:00", "2026-12-10T14:32:10-03:00", None)] };
+        let json = serde_json::to_value(&list).unwrap();
+        assert_eq!(json["items"][0]["choice"], serde_json::Value::Null);
+        assert_eq!(json["items"][0]["suggestion"], serde_json::Value::Null);
+        assert_eq!(json["items"][0]["source"], "name");
+        assert_eq!(json["items"][0]["place"], "during");
+        assert_eq!(serde_json::from_value::<ShotList>(json).unwrap(), list);
+        let left: Item = serde_json::from_str(r#"{"path":"p","taken_at":"t","source":"png","at_s":1,"place":"after","added_at":"a","choice":"leave_out"}"#).unwrap();
+        assert_eq!((left.choice, left.suggestion, left.place, left.source), (Some(Choice::LeaveOut), None, Place::After, Source::Png));
+    }
+
+    #[test]
+    fn refresh_writes_the_list_merges_and_respects_the_setting() {
+        let root = temp_dir("refresh");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(2)).with_nanosecond(0).unwrap();
+        let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        m.finished = true;
+        m.duration_s = 600.0;
+        m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&m).unwrap();
+        let name = |secs: i64| format!("Screenshot From {}.png", (start + Duration::seconds(secs)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"));
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+
+        // nothing matched: no file is written
+        assert_eq!(refresh(&store, &cfg, &m.id, now).unwrap(), None);
+        assert!(!store.dir(&m.id).join("screenshots.json").exists());
+
+        std::fs::write(shots.join(name(30)), b"x").unwrap();
+        std::fs::write(shots.join(name(90)), b"x").unwrap();
+        let list = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!((list.items.len(), list.version), (2, VERSION));
+        assert_eq!(store.screenshots(&m.id).unwrap(), list);
+
+        // opening again with nothing new doesn't rewrite the file
+        let file = store.dir(&m.id).join("screenshots.json");
+        std::fs::write(&file, serde_json::to_vec(&list).unwrap()).unwrap(); // compact: a rewrite would pretty-print it
+        assert_eq!(refresh(&store, &cfg, &m.id, now).unwrap().unwrap(), list);
+        assert_eq!(std::fs::read(&file).unwrap(), serde_json::to_vec(&list).unwrap(), "not rewritten");
+
+        // a choice survives a re-scan; a deleted file is dropped; a later one is added
+        store.update_screenshots(&m.id, |l| l.map(|mut l| { l.items[0].choice = Some(Choice::LeaveOut); l })).unwrap();
+        std::fs::remove_file(shots.join(name(90))).unwrap();
+        std::fs::write(shots.join(name(700)), b"x").unwrap();
+        let list = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        let got: Vec<_> = list.items.iter().map(|i| (i.at_s, i.place, i.choice)).collect();
+        assert_eq!(got, vec![(30.0, Place::During, Some(Choice::LeaveOut)), (600.0, Place::After, None)]);
+
+        // setting off, or folder gone: the list is left as it is
+        std::fs::write(shots.join(name(60)), b"x").unwrap();
+        assert_eq!(refresh(&store, &ScreenshotsConfig { enabled: false, ..cfg.clone() }, &m.id, now).unwrap().unwrap().items.len(), 2);
+        assert_eq!(refresh(&store, &ScreenshotsConfig { dir: root.join("nope"), ..cfg.clone() }, &m.id, now).unwrap().unwrap().items.len(), 2);
+
+        // imports are never matched
+        let imp = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), imported_from: Some("call.m4a".into()), ..Default::default() }).unwrap();
+        store.update_meta(&imp.id, |x| { x.finished = true; x.duration_s = 600.0; }).unwrap();
+        assert_eq!(refresh(&store, &cfg, &imp.id, now).unwrap(), None);
+
+        // the settings status line
+        let st = folder_status(&shots);
+        assert_eq!((st.exists, st.count), (true, 3));
+        assert_eq!(st.newest, Some((start + Duration::seconds(700)).with_timezone(&Local).fixed_offset().to_rfc3339()));
+        assert_eq!(folder_status(&root.join("nope")), FolderStatus { exists: false, count: 0, newest: None });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rescan_drops_unchosen_pictures_a_recording_meeting_claimed() {
+        let root = temp_dir("rescan-live");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut a = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        a.finished = true;
+        a.duration_s = 600.0;
+        a.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&a).unwrap();
+        let name = |secs: i64| format!("Screenshot From {}.png", (start + Duration::seconds(secs)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"));
+        for secs in [620, 660, 700] {
+            std::fs::write(shots.join(name(secs)), b"x").unwrap(); // A's after-margin: +20 s, +60 s, +100 s
+        }
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        let ats = |l: &ShotList| l.items.iter().map(|i| (i.taken_at.clone(), i.choice)).collect::<Vec<_>>();
+        let at = |secs: i64| (start + Duration::seconds(secs)).with_timezone(&Local).fixed_offset().to_rfc3339();
+
+        // A is opened before the next call starts: all three are A's for now; one gets a choice
+        assert_eq!(refresh(&store, &cfg, &a.id, now).unwrap().unwrap().items.len(), 3);
+        store.update_screenshots(&a.id, |l| l.map(|mut l| { l.items[2].choice = Some(Choice::LeaveOut); l })).unwrap();
+
+        // B starts at A's end + 90 s and is still recording when A is opened again
+        let b = store.create(&crate::StartInfo { started_at: Some(at(690)), ..Default::default() }).unwrap();
+        let list = refresh(&store, &cfg, &a.id, now).unwrap().unwrap();
+        assert_eq!(ats(&list), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))], "+60 s (nearer B) dropped; the chosen one stays");
+
+        // B stops: its scan takes the two it claims; A's next scan doesn't take +60 s back
+        store.update_meta(&b.id, |m| { m.finished = true; m.duration_s = 300.0; m.ended_at = Some(at(990)); }).unwrap();
+        let bl = refresh(&store, &cfg, &b.id, now).unwrap().unwrap();
+        assert_eq!(bl.items.iter().map(|i| i.taken_at.clone()).collect::<Vec<_>>(), vec![at(660), at(700)]);
+        assert_eq!(ats(&refresh(&store, &cfg, &a.id, now).unwrap().unwrap()), vec![(at(620), None), (at(700), Some(Choice::LeaveOut))]);
+
+        // a different folder: A's items from the old one are kept, not dropped as "no longer matched"
+        let other = root.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        let moved = ScreenshotsConfig { enabled: true, dir: other };
+        assert_eq!(refresh(&store, &moved, &a.id, now).unwrap().unwrap().items.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

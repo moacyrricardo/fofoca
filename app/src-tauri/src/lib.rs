@@ -1,6 +1,7 @@
 //! Tauri shell: exposes fofoca-core to the UI as commands and forwards session events.
 
 mod export;
+mod screenshots;
 mod settings;
 mod tray;
 
@@ -221,6 +222,22 @@ fn set_audio_policy(state: State<AppState>, audio: fofoca_core::config::AudioCon
     state.cfg.write().unwrap().audio = audio;
     fofoca_core::retention::apply(&state.store, &audio, chrono::Local::now().fixed_offset(), None, false).map_err(err)?;
     storage(state)
+}
+
+/// Native folder picker, starting at `start` (`~` allowed) when it exists, with `title` on the window. Used by
+/// the export dialog (spec 023) and the screenshots folder setting (spec 027).
+#[tauri::command]
+async fn pick_folder(app: AppHandle, start: Option<String>, title: Option<String>) -> CmdResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut d = app.dialog().file().set_title(title.unwrap_or_else(|| "Choose a folder".into()));
+        if let Some(dir) = start.map(|s| fofoca_core::config::expand(std::path::Path::new(&s))).filter(|p| p.is_dir()) {
+            d = d.set_directory(dir);
+        }
+        d.blocking_pick_folder().and_then(|f| f.into_path().ok()).map(|p| p.display().to_string())
+    })
+    .await
+    .map_err(err)
 }
 
 /// Native file picker for an audio/video file to import (spec 012).
@@ -550,11 +567,17 @@ pub fn run() {
             storage,
             set_audio_policy,
             pick_recording,
-            export::pick_export_folder,
+            pick_folder,
             export::export_plan,
             export::export_meeting,
             export::cancel_export,
             export::open_export_folder,
+            screenshots::meeting_screenshots,
+            screenshots::set_screenshot_choice,
+            screenshots::keep_all_screenshots,
+            screenshots::finish_screenshot_review,
+            screenshots::screenshot_settings,
+            screenshots::set_screenshot_settings,
             import_recording,
             retranscribe,
             active_session,
