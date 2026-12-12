@@ -45,6 +45,9 @@ pub struct TaskItem {
     pub refs: Vec<f64>,
 }
 
+/// Held by the recording session for its whole life (spec 027 D17).
+const RECORDING_LOCK: &str = "recording.lock";
+
 /// Serializes read-modify-write of meta.json files (UI commands and the session worker run on
 /// different threads).
 static META_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -73,6 +76,25 @@ impl Store {
 
     /// Create a new meeting folder with an id derived from the local start time.
     pub fn create(&self, info: &StartInfo) -> Result<MeetingMeta> {
+        Ok(self.create_inner(info, false)?.0)
+    }
+
+    /// Create the meeting a recording session writes to, holding its `recording.lock` from
+    /// before `meta.json` exists until the session drops it (spec 027 D17). There's no moment
+    /// when the meeting is unfinished and nobody holds the lock, except after a crash, which is
+    /// exactly when it must not count as recording.
+    pub fn create_recording(&self, info: &StartInfo) -> Result<(MeetingMeta, crate::lockfile::FileLock)> {
+        let (meta, lock) = self.create_inner(info, true)?;
+        Ok((meta, lock.context("the recording lock wasn't taken")?))
+    }
+
+    /// Is this meeting being recorded right now, by this or another fo-foca process (D17)?
+    /// Unfinished, not an import, and someone holds its `recording.lock`.
+    pub fn recording_now(&self, meta: &MeetingMeta) -> bool {
+        !meta.finished && meta.imported_from.is_none() && crate::lockfile::is_held(&self.dir(&meta.id).join(RECORDING_LOCK))
+    }
+
+    fn create_inner(&self, info: &StartInfo, lock: bool) -> Result<(MeetingMeta, Option<crate::lockfile::FileLock>)> {
         let title = info.title.as_str();
         let now = chrono::Local::now();
         let mut id = now.format("%Y-%m-%d-%H%M%S").to_string();
@@ -82,6 +104,7 @@ impl Store {
             id = format!("{}-{n}", now.format("%Y-%m-%d-%H%M%S"));
         }
         std::fs::create_dir_all(self.dir(&id))?;
+        let held = if lock { Some(crate::lockfile::lock_exclusive(&self.dir(&id).join(RECORDING_LOCK), std::time::Duration::from_secs(10))?) } else { None };
         let meta = MeetingMeta {
             id,
             title: if title.trim().is_empty() { format!("Meeting {}", now.format("%d/%m %H:%M")) } else { title.trim().to_string() },
@@ -102,7 +125,7 @@ impl Store {
             separate_mic: false,
         };
         self.save_meta(&meta)?;
-        Ok(meta)
+        Ok((meta, held))
     }
 
     pub fn save_meta(&self, meta: &MeetingMeta) -> Result<()> {
