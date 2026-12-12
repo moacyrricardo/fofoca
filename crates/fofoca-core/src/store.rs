@@ -338,13 +338,12 @@ impl Store {
         Ok(dir)
     }
 
-    /// The picture of item `n` in the meeting's `screenshots.json` (spec 027), when it is an image
-    /// file that exists. Only listed files can be served; left-out items too (the review grid
-    /// and Put back show them).
-    pub fn screenshot_file(&self, id: &str, item: u64) -> Option<PathBuf> {
+    /// The item with stable id `item` in the meeting's `screenshots.json` (spec 027 D14). Only
+    /// listed pictures can be served, left-out ones too (the review grid and Put back show them),
+    /// and only through `screenshots::read_verified` (D16).
+    pub fn screenshot_item(&self, id: &str, item: u64) -> Option<crate::screenshots::Item> {
         self.checked_dir(id).ok()?;
-        let item = self.screenshots(id)?.items.into_iter().find(|i| i.id == item)?;
-        Some(crate::screenshots::file_of(&item)).filter(|p| crate::screenshots::is_candidate(p))
+        self.screenshots(id)?.items.into_iter().find(|i| i.id == item)
     }
 
     pub fn load(&self, id: &str) -> Result<Meeting> {

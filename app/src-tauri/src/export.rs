@@ -34,6 +34,8 @@ struct ExportEvent {
     folder: Option<String>,
     zip: Option<String>,
     error: Option<String>,
+    /// Kept screenshots not exported because they changed since review (spec 027 D16).
+    skipped_screenshots: usize,
 }
 
 /// Refuse the meeting being recorded (its WAVs are still growing) and one being processed.
@@ -80,7 +82,7 @@ pub fn export_meeting(app: AppHandle, id: String, options: ExportOptions) -> Cmd
         .name("export".into())
         .spawn(move || {
             let state = handle.state::<AppState>();
-            let ev = |state, step, file: String, done, total| ExportEvent { meeting_id: id.clone(), state, step, file, done, total, folder: None, zip: None, error: None };
+            let ev = |state, step, file: String, done, total| ExportEvent { meeting_id: id.clone(), state, step, file, done, total, folder: None, zip: None, error: None, skipped_screenshots: 0 };
             let progress = |p: export::ExportProgress| {
                 let _ = handle.emit("export", ev("running", Some(p.step), p.file, p.done, p.total));
             };
@@ -96,6 +98,7 @@ pub fn export_meeting(app: AppHandle, id: String, options: ExportOptions) -> Cmd
                     ExportEvent {
                         folder: Some(done.folder.display().to_string()),
                         zip: done.zip.map(|z| z.display().to_string()),
+                        skipped_screenshots: done.skipped_screenshots,
                         ..ev("done", None, String::new(), done.bytes, done.bytes)
                     }
                 }

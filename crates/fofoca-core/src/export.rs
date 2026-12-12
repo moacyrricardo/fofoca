@@ -436,6 +436,9 @@ pub struct ExportDone {
     pub zip: Option<PathBuf>,
     pub files: usize,
     pub bytes: u64,
+    /// Kept screenshots not exported because their bytes changed since review, or they no longer
+    /// resolve inside their folder (spec 027 D16).
+    pub skipped_screenshots: usize,
 }
 
 /// The export was cancelled (decision 15); everything it wrote is gone.
@@ -457,6 +460,8 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
 enum Source {
     Text(String),
     File(PathBuf),
+    /// A screenshot's verified bytes (spec 027 D16): written as read, never re-read from disk.
+    Bytes(Vec<u8>),
 }
 
 struct Entry {
@@ -465,7 +470,10 @@ struct Entry {
 }
 
 /// What the meeting can export, and the entries the options pick, rendered from one snapshot.
-fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions) -> Result<(Vec<Entry>, Parts)> {
+/// With `verify` (a real export, not the dialog's plan), each kept screenshot is read once and
+/// checked against its fingerprint (spec 027 D16); refused ones are left out, links included, and
+/// counted in the third value.
+fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions, verify: bool) -> Result<(Vec<Entry>, Parts, usize)> {
     let tracks = store.audio_tracks(&m.meta.id)?;
     let imported = m.meta.imported_from.is_some();
     let mut audio: Vec<(String, PathBuf)> = Vec::new();
@@ -479,21 +487,32 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions) -> 
             audio.push((format!("audio/{}.wav", if imported { stem.as_deref().unwrap_or("call") } else { "call" }), p));
         }
     }
-    // Spec 027: the kept screenshots that still exist, named by their meeting time.
-    let kept: Vec<(screenshots::Item, PathBuf)> = store
+    // Spec 027: the kept screenshots, named by their meeting time. Only fingerprinted ones can be
+    // exported; a real export also verifies their bytes now (D16).
+    let mut skipped = 0;
+    let kept: Vec<(screenshots::Item, PathBuf, Option<Vec<u8>>)> = store
         .screenshots(&m.meta.id)
         .map(|l| screenshots::kept(&l).cloned().collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
-        .map(|i| {
+        .filter(|i| i.fingerprint.is_some())
+        .filter_map(|i| {
             let f = screenshots::file_of(&i);
-            (i, f)
+            if !(verify && opts.screenshots) {
+                return Some((i, f, None));
+            }
+            match screenshots::read_verified(&i) {
+                Ok(bytes) => Some((i, f, Some(bytes))),
+                Err(_) => {
+                    skipped += 1;
+                    None
+                }
+            }
         })
-        .filter(|(_, f)| screenshots::is_candidate(f))
         .collect();
-    let exts: Vec<String> = kept.iter().map(|(_, f)| f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-    let names = shot_names(&kept.iter().zip(&exts).map(|((i, _), e)| (i.at_s, i.place, e.as_str())).collect::<Vec<_>>());
-    let shot_files: Vec<ShotFile> = kept.iter().zip(&names).map(|((i, _), name)| ShotFile { at_s: i.at_s, place: i.place, name: name.clone() }).collect();
+    let exts: Vec<String> = kept.iter().map(|(_, f, _)| f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+    let names = shot_names(&kept.iter().zip(&exts).map(|((i, _, _), e)| (i.at_s, i.place, e.as_str())).collect::<Vec<_>>());
+    let shot_files: Vec<ShotFile> = kept.iter().zip(&names).map(|((i, _, _), name)| ShotFile { at_s: i.at_s, place: i.place, name: name.clone() }).collect();
     let notes = notes_md(m, language);
     let tasks = tasks_md(m);
     let parts = Parts {
@@ -532,12 +551,16 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions) -> 
         }
     }
     if opts.screenshots {
-        for ((_, src), name) in kept.into_iter().zip(names) {
-            let bytes = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-            out.push(Entry { file: PlannedFile { part: FilePart::Screenshot, path: format!("screenshots/{name}"), bytes }, source: Source::File(src) });
+        for ((item, _, verified), name) in kept.into_iter().zip(names) {
+            let path = format!("screenshots/{name}");
+            out.push(match verified {
+                Some(b) => Entry { file: PlannedFile { part: FilePart::Screenshot, path, bytes: b.len() as u64 }, source: Source::Bytes(b) },
+                // the plan only: the recorded size
+                None => Entry { file: PlannedFile { part: FilePart::Screenshot, path, bytes: item.fingerprint.map_or(0, |f| f.size) }, source: Source::Text(String::new()) },
+            });
         }
     }
-    Ok((out, parts))
+    Ok((out, parts, skipped))
 }
 
 fn name_taken(dest: &Path, name: &str) -> bool {
@@ -559,7 +582,7 @@ pub fn unique_name(dest: &Path, base: &str) -> String {
 /// What an export with these options would write, without writing anything.
 pub fn plan(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions) -> Result<ExportPlan> {
     let m = store.load(id)?;
-    let (entries, parts) = entries(store, &m, &cfg.language, opts)?;
+    let (entries, parts, _) = entries(store, &m, &cfg.language, opts, false)?;
     let folder_name = unique_name(&opts.dest, &folder_name(&m.meta));
     Ok(ExportPlan {
         dest: opts.dest.clone(),
@@ -611,8 +634,13 @@ fn copy(from: &mut impl Read, to: &mut impl Write, cancel: &AtomicBool, mut on_c
 /// into a hidden temp folder in `dest`, zip from it when asked, then rename both into place. On
 /// error or cancel, the temp folder and the partial zip are removed.
 pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress: &dyn Fn(ExportProgress), cancel: &AtomicBool) -> Result<ExportDone> {
+    // Spec 027 D5: re-scan first, so the export sees the current list (a no-op with the setting off).
+    if opts.screenshots {
+        crate::screenshots::refresh(store, &cfg.screenshots, id, chrono::Local::now().fixed_offset())?;
+    }
     let m = store.load(id)?;
-    let (entries, parts) = entries(store, &m, &cfg.language, opts)?;
+    let (entries, parts, skipped_screenshots) = entries(store, &m, &cfg.language, opts, true)?;
+    anyhow::ensure!(!opts.screenshots || parts.screenshots_kept > 0 || skipped_screenshots == 0, "the kept screenshots changed since review — open the meeting to review them again");
     anyhow::ensure!(!opts.notes || parts.notes.is_some(), "this meeting has no summary or checked notes");
     anyhow::ensure!(!opts.tasks || parts.tasks > 0, "this meeting has no tasks");
     anyhow::ensure!(!opts.audio || parts.audio_tracks > 0, "this meeting's audio isn't kept");
@@ -624,7 +652,7 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
     for e in &entries {
         handles.push(match &e.source {
             Source::File(p) => Some(File::open(p).with_context(|| format!("opening {}", p.display()))?),
-            Source::Text(_) => None,
+            Source::Text(_) | Source::Bytes(_) => None,
         });
     }
     std::fs::create_dir_all(&opts.dest).with_context(|| format!("creating {}", opts.dest.display()))?;
@@ -670,6 +698,11 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
                 })?;
                 out.flush()?;
             }
+            (Source::Bytes(b), _) => {
+                report(ExportStep::Copying, &e.file.path);
+                std::fs::write(&path, b).with_context(|| format!("writing {}", path.display()))?;
+                done.set(done.get() + e.file.bytes);
+            }
             (Source::File(_), None) => unreachable!("file handles are opened above"),
         }
     }
@@ -713,7 +746,7 @@ pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress
         None
     };
     cleanup.0.clear();
-    Ok(ExportDone { folder, zip, files: entries.len(), bytes: files })
+    Ok(ExportDone { folder, zip, files: entries.len(), bytes: files, skipped_screenshots })
 }
 
 #[cfg(test)]
@@ -917,7 +950,10 @@ mod tests {
         fn new(name: &str) -> Fixture {
             let root = std::env::temp_dir().join(format!("fofoca-export-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            Fixture { store: Store::new(root.join("meetings")).unwrap(), root, cfg: Config::default() }
+            // never the user's real screenshots folder: export re-scans first (spec 027 D5)
+            let mut cfg = Config::default();
+            cfg.screenshots.dir = root.join("Screenshots");
+            Fixture { store: Store::new(root.join("meetings")).unwrap(), root, cfg }
         }
 
         /// A finished recording with two lines, checked notes and, when asked, both audio tracks.
@@ -1155,7 +1191,7 @@ mod tests {
         for (name, fill) in [("a.png", 1u8), ("b.png", 2), ("c.png", 3), ("d.JPG", 4)] {
             std::fs::write(pics.join(name), vec![fill; 2000]).unwrap();
         }
-        let item = |name: &str, at_s, place, choice| Item { id: 0, path: pics.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None };
+        let item = |name: &str, at_s, place, choice| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: "t".into(), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None };
         let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![
             item("a.png", 2.0, Place::During, Some(Choice::Keep)),
             item("b.png", 2.5, Place::During, None), // not reviewed yet: kept
@@ -1180,6 +1216,16 @@ mod tests {
         assert!(!md.contains("c.png") && !md.contains("gone"));
         let mut z = zip::ZipArchive::new(File::open(done.zip.as_ref().unwrap()).unwrap()).unwrap();
         assert_eq!(z.by_name("2026-11-20 Sync/screenshots/after.jpg").unwrap().compression(), zip::CompressionMethod::Stored);
+        assert_eq!(done.skipped_screenshots, 0);
+        // D16: bytes that change after the export's re-scan (between it and the copy) are caught
+        // by the verified read: that picture is skipped and counted, its link left out
+        std::fs::write(pics.join("a.png"), vec![9u8; 2000]).unwrap();
+        let m = f.store.load(&id).unwrap();
+        let (entries, parts, skipped) = entries(&f.store, &m, "en", &with, true).unwrap();
+        assert_eq!((skipped, parts.screenshots_kept), (1, 2));
+        let shots: Vec<&str> = entries.iter().filter(|e| e.file.part == FilePart::Screenshot).map(|e| e.file.path.as_str()).collect();
+        assert_eq!(shots, ["screenshots/00-02.png", "screenshots/after.jpg"], "b.png now takes the plain name");
+        assert!(entries.iter().all(|e| !matches!(e.source, super::Source::File(_)) || e.file.part != FilePart::Screenshot), "screenshots are written from verified bytes");
 
         // without the part: no pictures and no links to them
         let without = ExportOptions { screenshots: false, ..with.clone() };
