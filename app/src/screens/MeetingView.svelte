@@ -13,7 +13,7 @@
   import { load as loadAudio, play, player, seek, skip, toggle, unload as unloadAudio } from "../lib/player.svelte";
   import { lineAt, wordAt, wordTimes } from "../lib/replay";
   import { emptyVoicesText, foundVoicesText, micNamed, micToggle, switchMic, voiceGroups, voicesOf } from "../lib/speakers";
-  import { bannerText, currentAt, kept as keptShots, label as shotLabel, lineAtOrAfter, placeInline, tabVisible, ticks, viewerList } from "../lib/screenshots";
+  import { bannerText, currentAt, draftAfterReload, draftChoose, draftEntries, draftKeepAll, kept as keptShots, label as shotLabel, lineAtOrAfter, placeInline, tabVisible, ticks, viewerList, withDraft, type Draft } from "../lib/screenshots";
   import { clockTime } from "../lib/format";
   import ScreenshotsTab from "./ScreenshotsTab.svelte";
   import ScreenshotViewer from "./ScreenshotViewer.svelte";
@@ -111,7 +111,9 @@
   let viewing = $state<number | null>(null);
   let viewAll = $state(false);
   let shotFolder = $state<string | null>(null);
-  let toast = $state<{ n: number; before: ShotChoice | null } | null>(null);
+  let toast = $state<{ item: number; before: ShotChoice | null } | null>(null);
+  /** The review's unapplied edits (D7 A2): kept while this page is open, applied at Done. */
+  let draft = $state<Draft>({});
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   const shotItems = $derived(shots?.items ?? []);
   const showShotsTab = $derived(!!meeting && tabVisible(shots, !!meeting.meta.imported_from));
@@ -125,6 +127,7 @@
     api.meetingScreenshots(want).then((v) => {
       if (want !== id) return;
       shots = v;
+      draft = draftAfterReload(draft, v.items);
       if (preview && ["#review", "#shots", "#viewer"].includes(location.hash) && tab !== "shots") { // browser preview only
         openShots();
         if (location.hash === "#viewer" && v.items.length) openViewer(keptShots(v.items)[0]?.id ?? v.items[0].id, false);
@@ -134,7 +137,31 @@
   }
   function openShots() {
     tab = "shots";
-    reviewing = !!shots && (!shots.reviewed || shots.pending > 0);
+    if (reviewing) return; // back to a review in progress: its draft is still here
+    startReview(!!shots && (!shots.reviewed || shots.pending > 0));
+  }
+  /** Entering review starts the draft from the saved choices (D7: Review again, the banner). */
+  function startReview(on = true) {
+    reviewing = on;
+    draft = {};
+  }
+  /** Done (D7 A2): the whole draft in one write; on "stale" the list is reloaded, the draft kept
+   *  for pictures still listed, and the user presses Done again (D14). */
+  async function applyReview() {
+    if (!shots) return;
+    try {
+      shots = await api.applyScreenshotReview(id, shots.revision, draftEntries(draft));
+      draft = {};
+      reviewing = false;
+    } catch (e) {
+      const msg = String(e);
+      if (!/stale|no_such_picture/.test(msg)) return notify(msg, true);
+      try {
+        shots = await api.meetingScreenshots(id);
+        draft = draftAfterReload(draft, shots.items);
+      } catch { /* keep what we have */ }
+      notify("The screenshots changed meanwhile — your choices are kept; press Done again.", true);
+    }
   }
   async function shotCall(f: () => Promise<ShotView>): Promise<boolean> {
     try { shots = await f(); return true; }
@@ -150,28 +177,38 @@
   }
   /** One picture's choice against the revision last loaded (D14); a refusal reloads the list. */
   const choose = (item: number, choice: ShotChoice | null) => shotCall(() => api.setScreenshotChoice(id, item, choice, shots?.revision ?? 0));
-  function openViewer(n: number, all: boolean) {
+  function openViewer(item: number, all: boolean) {
     viewAll = all;
-    viewing = n;
+    viewing = item;
   }
   /** "Not part of this call" outside the review grid: immediate, with an Undo toast (D8). */
-  async function leaveOut(n: number) {
-    const before = shotItems.find((s) => s.id === n)?.choice ?? null;
-    if (viewing === n && !viewAll) {
-      const list = viewerList(shotItems, false), i = list.findIndex((s) => s.id === n);
+  async function leaveOut(item: number) {
+    const before = shotItems.find((s) => s.id === item)?.choice ?? null;
+    if (viewing === item && !viewAll) {
+      const list = viewerList(shotItems, false), i = list.findIndex((s) => s.id === item);
       const next = list[i + 1] ?? list[i - 1];
-      viewing = next && next.id !== n ? next.id : null;
+      viewing = next && next.id !== item ? next.id : null;
     }
-    await choose(n, "leave_out");
-    toast = { n, before };
+    if (!(await choose(item, "leave_out"))) return;
+    toast = { item, before };
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => (toast = null), 6000);
   }
   async function undo() {
     if (!toast) return;
-    const { n, before } = toast;
+    const { item, before } = toast;
     toast = null;
-    await choose(n, before);
+    await choose(item, before);
+  }
+  /** The viewer inside review edits the draft (D8), outside it acts at once. */
+  const viewerItems = $derived(viewAll ? viewerList(withDraft(shotItems, draft), true) : viewerList(shotItems, false));
+  function viewerExclude(item: number) {
+    if (viewAll) draft = { ...draft, [item]: "leave_out" };
+    else void leaveOut(item);
+  }
+  function viewerPutBack(item: number) {
+    if (viewAll) draft = { ...draft, [item]: "keep" };
+    else void choose(item, "keep");
   }
   async function showInTranscript(t: number) {
     viewing = null;
@@ -236,7 +273,7 @@
       unloadAudio();
       audio = "loading";
     }
-    if (firstLoad) { shots = null; reviewing = false; viewing = null; }
+    if (firstLoad) { shots = null; reviewing = false; viewing = null; draft = {}; }
     untrack(() => loadShots(want));
     api.meeting(want).then((m) => {
       if (current && want === id) {
@@ -444,10 +481,11 @@
       </div>
     {:else if tab === "shots"}
       <ScreenshotsTab items={shotItems} {reviewing} folder={shotFolder} scanNote={shots?.scan.state === "incomplete" ? shots.scan.reason : null}
-        onchoose={choose}
-        onkeepall={async () => { for (const s of shotItems) if (s.choice !== "keep" && !(await choose(s.id, "keep"))) break; }}
-        ondone={async () => { if (await shotCall(() => api.applyScreenshotReview(id, shots?.revision ?? 0, []))) reviewing = false; }}
-        onreviewagain={() => (reviewing = true)}
+        {draft}
+        onchoose={(item, clicked) => { const s = shotItems.find((x) => x.id === item); if (s) draft = draftChoose(draft, s, clicked); }}
+        onkeepall={() => (draft = draftKeepAll(shotItems))}
+        ondone={applyReview}
+        onreviewagain={() => startReview()}
         onexclude={leaveOut}
         onputback={(n) => choose(n, "keep")}
         onopen={(n) => openViewer(n, reviewing)}
@@ -529,9 +567,9 @@
       </div>
     {/if}
     {#if viewing !== null}
-      <ScreenshotViewer items={viewerList(shotItems, viewAll)} n={viewing}
+      <ScreenshotViewer items={viewerItems} n={viewing}
         onclose={() => (viewing = null)} onstep={(n) => (viewing = n)}
-        onexclude={(n) => (viewAll ? choose(n, "leave_out") : leaveOut(n))} onputback={(n) => choose(n, "keep")}
+        onexclude={viewerExclude} onputback={viewerPutBack}
         onshow={showInTranscript} />
     {/if}
     {#if toast}
