@@ -358,7 +358,10 @@ fn start_recording(app: &AppHandle, info: impl FnOnce(&AppState) -> StartInfo) -
     });
     // imports give the GPU back while we record (spec 012)
     state.jobs.set_recording(true);
-    let session = match Session::start(state.cfg(), state.store.clone(), &info, sink) {
+    // Spec 027 D5: the stop scan reads the screenshot setting when it runs, from the live config.
+    let shots_app = app.clone();
+    let shots: fofoca_core::screenshots::SettingsSource = Arc::new(move || shots_app.state::<AppState>().cfg().screenshots);
+    let session = match Session::start(state.cfg(), state.store.clone(), &info, sink, shots) {
         Ok(s) => s,
         Err(e) => {
             state.jobs.set_recording(false);

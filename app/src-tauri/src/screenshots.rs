@@ -119,7 +119,8 @@ pub struct ShotSettings {
 }
 
 fn settings_of(cfg: &ScreenshotsConfig) -> ShotSettings {
-    let st = screenshots::folder_status(&cfg.dir);
+    // With the setting off the folder isn't read (D5).
+    let st = screenshots::settings_status(cfg).unwrap_or(screenshots::FolderStatus { exists: false, count: 0, newest: None });
     ShotSettings { enabled: cfg.enabled, dir: collapse_home(&cfg.dir), default_dir: collapse_home(&default_screenshots_dir()), exists: st.exists, count: st.count, newest: st.newest }
 }
 

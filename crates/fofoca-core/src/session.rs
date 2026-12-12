@@ -122,7 +122,8 @@ impl Shared {
 
 impl Session {
     /// Create the meeting folder, start both captures immediately and start loading Whisper.
-    pub fn start(cfg: Config, store: Store, info: &StartInfo, on_event: EventSink) -> Result<Session> {
+    /// `shots` is read when the stop scan runs, not now (spec 027 D5).
+    pub fn start(cfg: Config, store: Store, info: &StartInfo, on_event: EventSink, shots: crate::screenshots::SettingsSource) -> Result<Session> {
         let meeting = store.create(info)?;
         let mic = Capture::start(Source::Microphone)?;
         let sys = Capture::start(Source::SystemAudio)?;
@@ -141,6 +142,7 @@ impl Session {
         let mut worker = Worker {
             dir: store.dir(&meeting.id),
             cfg,
+            shots,
             store,
             meeting: meeting.clone(),
             emit: on_event.clone(),
@@ -263,6 +265,8 @@ enum Outcome {
 
 struct Worker {
     cfg: Config,
+    /// The screenshot setting, read live at the stop scan (spec 027 D5).
+    shots: crate::screenshots::SettingsSource,
     store: Store,
     dir: std::path::PathBuf,
     meeting: MeetingMeta,
@@ -325,7 +329,7 @@ impl Worker {
         }
         // Spec 027: match the screenshots taken during the call (the after-margin and later
         // files come with the re-scan when the meeting is opened).
-        if let Err(e) = crate::screenshots::refresh(&self.store, &self.cfg.screenshots, &self.meeting.id, chrono::Local::now().fixed_offset()) {
+        if let Err(e) = crate::screenshots::scan_at_stop(&self.store, self.shots.as_ref(), &self.meeting.id, chrono::Local::now().fixed_offset()) {
             self.error(format!("matching screenshots: {e:#}"));
         }
         // Spec 011: with "delete after processing", the audio goes now.
