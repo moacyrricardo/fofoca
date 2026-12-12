@@ -1,7 +1,7 @@
 // Run with `npm test`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bannerText, currentAt, effectiveAfterDone, folderStatus, kept, label, lineAtOrAfter, placeInline, reviewSummary, sourceText, tabVisible, ticks, toggleChoice, viewerList } from "./screenshots";
+import { bannerText, currentAt, draftAfterReload, draftChoice, draftChoose, draftEntries, draftKeepAll, draftPending, effectiveAfterDone, folderStatus, kept, label, lineAtOrAfter, placeInline, reviewSummary, sourceText, tabVisible, ticks, toggleChoice, viewerList, withDraft } from "./screenshots";
 import type { ShotItem, ShotSettings } from "./types";
 
 // An invented 32-minute meeting: one picture just before, three during, one left out, one just after.
@@ -47,16 +47,16 @@ test("ticks: kept pictures as percentages of the bar", () => {
 });
 
 test("review summary without suggestions: untouched pictures count as kept", () => {
-  assert.deepEqual(reviewSummary(items, false), { keep: 5, out: 1, open: 4, text: "5 keep · 1 leave out · 4 not chosen yet" });
-  assert.deepEqual(reviewSummary(items.map((i) => ({ ...i, choice: "keep" as const })), false).text, "6 keep · 0 leave out");
+  assert.deepEqual(reviewSummary(items, {}, false), { keep: 5, out: 1, open: 4, text: "5 keep · 1 leave out · 4 not chosen yet" });
+  assert.deepEqual(reviewSummary(items.map((i) => ({ ...i, choice: "keep" as const })), {}, false).text, "6 keep · 0 leave out");
 });
 
 test("review summary with suggestions (phase 2): untouched pictures follow them; a choice wins", () => {
   const sugg = (keep: boolean) => ({ keep, reason: "invented", model: "m", at: "t" });
   const withSugg = items.map((i, k) => ({ ...i, suggestion: sugg(k % 2 === 1) }));
   // 0 before → out (suggested), 1 keep, 2 chosen keep (suggested out), 3 keep, 4 chosen out, 5 keep
-  assert.deepEqual(reviewSummary(withSugg, true), { keep: 4, out: 2, open: 4, text: "4 keep · 2 leave out · 4 not chosen yet, following the suggestion" });
-  assert.deepEqual(reviewSummary(withSugg, false).keep, 5, "suggestions off: ignored");
+  assert.deepEqual(reviewSummary(withSugg, {}, true), { keep: 4, out: 2, open: 4, text: "4 keep · 2 leave out · 4 not chosen yet, following the suggestion" });
+  assert.deepEqual(reviewSummary(withSugg, {}, false).keep, 5, "suggestions off: ignored");
   assert.deepEqual(effectiveAfterDone(withSugg).map((i) => i.choice), ["leave_out", "keep", "keep", "keep", "leave_out", "keep"]);
   assert.deepEqual(effectiveAfterDone(items).map((i) => i.choice), ["keep", "keep", "keep", "keep", "leave_out", "keep"]);
 });
@@ -94,4 +94,26 @@ test("settings status line", () => {
   assert.equal(folderStatus({ ...s, count: 1, newest: null }, when).text, "1 picture in this folder. Changing it applies to meetings opened from now on.");
   assert.equal(folderStatus({ ...s, exists: false }, when).bad, true);
   assert.match(folderStatus({ ...s, enabled: false, exists: false }, when).text, /^Off/);
+});
+
+test("the review is a draft: nothing hidden before Done, applied whole at Done (D7 A2)", () => {
+  let draft = draftChoose({}, items[1], "leave_out");
+  assert.equal(draftChoice(items[1], draft), "leave_out");
+  // what the transcript, the panel and the ticks use is the saved list: still shown
+  assert.deepEqual(kept(items).map((s) => s.id), [0, 1, 2, 3, 5]);
+  assert.deepEqual(placeInline(starts, items).at.flat().map((s) => s.id), [1, 2, 3]);
+  assert.equal(currentAt(items, 200).current?.id, 1);
+  // the review grid shows the draft, and counts it as not applied yet
+  assert.equal(withDraft(items, draft)[1].choice, "leave_out");
+  assert.equal(draftPending(items, draft), 1);
+  assert.deepEqual(reviewSummary(items, draft, false).out, 2);
+  // clicking the chosen button again clears it; Keep all replaces the draft
+  draft = draftChoose(draft, items[1], "leave_out");
+  assert.equal(draftChoice(items[1], draft), null);
+  draft = draftKeepAll(items);
+  assert.deepEqual(effectiveAfterDone(items, draft, false).map((s) => s.choice), ["keep", "keep", "keep", "keep", "keep", "keep"]);
+  // Done sends only the draft's entries, by stable id
+  assert.deepEqual(draftEntries({ 3: "leave_out", 5: null }), [{ item: 3, choice: "leave_out" }, { item: 5, choice: null }]);
+  // after a reload (stale Done, a re-scan): entries for pictures still listed survive
+  assert.deepEqual(draftAfterReload({ 1: "leave_out", 4: "keep", 99: "keep" }, items), { 1: "leave_out", 4: "keep" });
 });

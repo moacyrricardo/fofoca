@@ -94,20 +94,63 @@ export function effective(i: Pick<ShotItem, "choice" | "suggestion">, hasSuggest
   return "keep";
 }
 
+// ── The review draft (D7 A2) ─────────────────────────────────────────────────────────────
+// Keep, Leave out and Keep all change a draft held by the meeting page; nothing is written and
+// nothing is hidden until Done, which sends the whole draft in one write (D14). Entries are by
+// stable item id; an entry may be `null` (the saved choice cleared).
+
+export type Draft = Readonly<Record<number, ShotChoice | null>>;
+
+/** The choice the review shows for a picture: the draft's, else the saved one. */
+export function draftChoice(i: Pick<ShotItem, "id" | "choice">, draft: Draft): ShotChoice | null {
+  return i.id in draft ? draft[i.id] : i.choice;
+}
+
+/** The items as the review shows them (the draft applied), for the grid and the viewer. */
+export function withDraft<T extends ShotItem>(items: T[], draft: Draft): T[] {
+  return items.map((i) => (i.id in draft ? { ...i, choice: draft[i.id] } : i));
+}
+
+/** Clicking Keep / Leave out in the review: the chosen one again clears it (A3). */
+export function draftChoose(draft: Draft, item: Pick<ShotItem, "id" | "choice">, clicked: ShotChoice): Draft {
+  return { ...draft, [item.id]: toggleChoice(draftChoice(item, draft), clicked) };
+}
+
+/** Keep all: every picture Keep, in the draft. */
+export function draftKeepAll(items: Pick<ShotItem, "id">[]): Draft {
+  return Object.fromEntries(items.map((i) => [i.id, "keep" as ShotChoice]));
+}
+
+/** After the list was reloaded (a re-scan, a stale Done): keep the entries for pictures still listed. */
+export function draftAfterReload(draft: Draft, items: Pick<ShotItem, "id">[]): Draft {
+  const ids = new Set(items.map((i) => i.id));
+  return Object.fromEntries(Object.entries(draft).filter(([id]) => ids.has(Number(id))));
+}
+
+/** What Done sends: only the pictures the draft changed. */
+export function draftEntries(draft: Draft): { item: number; choice: ShotChoice | null }[] {
+  return Object.entries(draft).map(([id, choice]) => ({ item: Number(id), choice }));
+}
+
+/** Entries that differ from what's saved: "not applied yet". */
+export const draftPending = (items: Pick<ShotItem, "id" | "choice">[], draft: Draft): number =>
+  items.filter((i) => i.id in draft && draft[i.id] !== i.choice).length;
+
 export interface ReviewSummary { keep: number; out: number; open: number; text: string }
 
-/** The review bar's line: "4 keep · 2 leave out · 3 not chosen yet". */
-export function reviewSummary(items: ShotItem[], hasSuggestions: boolean): ReviewSummary {
-  const keep = items.filter((i) => effective(i, hasSuggestions) === "keep").length;
-  const open = items.filter((i) => !i.choice).length;
-  const out = items.length - keep;
+/** The review bar's line, from the draft: "4 keep · 2 leave out · 3 not chosen yet". */
+export function reviewSummary(items: ShotItem[], draft: Draft, hasSuggestions: boolean): ReviewSummary {
+  const shown = withDraft(items, draft);
+  const keep = shown.filter((i) => effective(i, hasSuggestions) === "keep").length;
+  const open = shown.filter((i) => !i.choice).length;
+  const out = shown.length - keep;
   const tail = open ? ` · ${open} not chosen yet${hasSuggestions ? ", following the suggestion" : ""}` : "";
   return { keep, out, open, text: `${keep} keep · ${out} leave out${tail}` };
 }
 
-/** What Done does (A2): untouched pictures take the suggestion, or keep without one. */
-export function effectiveAfterDone<T extends ShotItem>(items: T[], hasSuggestions = true): T[] {
-  return items.map((i) => ({ ...i, choice: effective(i, hasSuggestions) }));
+/** What Done does (A2): the draft applied, then untouched pictures take the suggestion, or keep. */
+export function effectiveAfterDone<T extends ShotItem>(items: T[], draft: Draft = {}, hasSuggestions = true): T[] {
+  return withDraft(items, draft).map((i) => ({ ...i, choice: effective(i, hasSuggestions) }));
 }
 
 /** Clicking a review button: the chosen one again clears the choice (A3). */

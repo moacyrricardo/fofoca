@@ -3,19 +3,21 @@
   // and, after review, the kept grid with the left-out list. Follows specs/027-assets/screenshots-mock.html
   // in its "suggestions off" state (phase 1).
   import type { ShotChoice, ShotItem } from "../lib/types";
-  import { isOut, kept, label, reviewSummary, toggleChoice } from "../lib/screenshots";
+  import { draftChoice, isOut, kept, label, reviewSummary, type Draft } from "../lib/screenshots";
   import { clockTime } from "../lib/format";
 
-  let { items, reviewing, folder, scanNote = null, onchoose, onkeepall, ondone, onreviewagain, onexclude, onputback, onopen, onsettings }: {
+  let { items, reviewing, draft = {}, folder, scanNote = null, onchoose, onkeepall, ondone, onreviewagain, onexclude, onputback, onopen, onsettings }: {
     items: ShotItem[]; reviewing: boolean; folder: string | null;
+    /** The review's unapplied edits (D7 A2): shown here, applied at Done. */
+    draft?: Draft;
     /** Why the last scan changed nothing (D15), e.g. "Folder can't be read". */
     scanNote?: string | null;
-    onchoose: (n: number, choice: ShotChoice | null) => void; onkeepall: () => void; ondone: () => void; onreviewagain: () => void;
+    onchoose: (id: number, clicked: ShotChoice) => void; onkeepall: () => void; ondone: () => void; onreviewagain: () => void;
     onexclude: (n: number) => void; onputback: (n: number) => void; onopen: (n: number) => void; onsettings?: () => void;
   } = $props();
 
   let showOut = $state(false);
-  const summary = $derived(reviewSummary(items, false));
+  const summary = $derived(reviewSummary(items, draft, false));
   const shown = $derived(kept(items));
   const out = $derived(items.filter(isOut));
 </script>
@@ -32,21 +34,22 @@
   <p class="faint">No screenshots were taken during this call.</p>
 {:else if reviewing}
   <div class="revbar">
-    <span class="sum"><b>Review:</b> choose which screenshots stay with this meeting. {summary.keep} keep · {summary.out} leave out{#if summary.open}{" · "}<span class="faint">{summary.open} not chosen yet</span>{/if}</span>
+    <span class="sum"><b>Review:</b> choose which screenshots stay with this meeting. {summary.keep} keep · {summary.out} leave out{#if summary.open}{" · "}<span class="faint">{summary.open} not chosen yet</span>{/if}{" · "}<span class="faint">Changes apply when you press Done.</span></span>
     <button class="btn ghost sm" onclick={onkeepall}>Keep all</button>
     <button class="btn teal sm" onclick={ondone}>Done</button>
   </div>
   <div class="shotgrid">
     {#each items as s (s.id)}
-      <div class="shot" class:out={s.choice === "leave_out"}>
+      {@const c = draftChoice(s, draft)}
+      <div class="shot" class:out={c === "leave_out"}>
         <button class="picbtn" onclick={() => onopen(s.id)} title="Open"><img class="pic" src={s.url} alt="" /></button>
         {@render cap(s)}
         <div class="rv">
           <div class="seg2">
-            <button class="k" class:on={s.choice === "keep"} onclick={() => onchoose(s.id, toggleChoice(s.choice, "keep"))}>✓ Keep</button>
-            <button class="o" class:on={s.choice === "leave_out"} onclick={() => onchoose(s.id, toggleChoice(s.choice, "leave_out"))}>✕ Leave out</button>
+            <button class="k" class:on={c === "keep"} onclick={() => onchoose(s.id, "keep")}>✓ Keep</button>
+            <button class="o" class:on={c === "leave_out"} onclick={() => onchoose(s.id, "leave_out")}>✕ Leave out</button>
           </div>
-          {#if s.choice}<span class="chosen you">Your choice</span>{:else}<span class="chosen">Not chosen yet — kept unless you leave it out</span>{/if}
+          {#if c}<span class="chosen you">Your choice{#if c !== s.choice}{" "}(not applied yet){/if}</span>{:else}<span class="chosen">Not chosen yet — kept unless you leave it out</span>{/if}
         </div>
       </div>
     {/each}
