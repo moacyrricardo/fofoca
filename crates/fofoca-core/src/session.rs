@@ -702,8 +702,8 @@ pub(crate) fn tail_chars(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn meta_at(started: &str, pauses: Vec<Pause>) -> MeetingMeta {
-        let store_dir = std::env::temp_dir().join(format!("fofoca-session-close-{}", std::process::id()));
+    fn meta_at(name: &str, started: &str, pauses: Vec<Pause>) -> MeetingMeta {
+        let store_dir = std::env::temp_dir().join(format!("fofoca-session-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&store_dir);
         let store = Store::new(&store_dir).unwrap();
         let mut m = store.create(&StartInfo { started_at: Some(started.into()), ..Default::default() }).unwrap();
@@ -718,7 +718,7 @@ mod tests {
         let (pressed, handled) = ("2026-12-10T14:30:00-03:00", "2026-12-10T14:31:10-03:00");
         let cmd = Command::Stop { summarize: true, at: pressed.into() };
         let Command::Stop { at, .. } = cmd else { unreachable!() };
-        let mut m = meta_at("2026-12-10T14:00:00-03:00", vec![]);
+        let mut m = meta_at("late-worker", "2026-12-10T14:00:00-03:00", vec![]);
         close_meeting(&mut m, 1800.0, &at, true);
         assert_eq!(m.ended_at.as_deref(), Some(pressed));
         assert_ne!(m.ended_at.as_deref(), Some(handled));
@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn stop_during_a_pause_closes_it_at_the_stop_time() {
         let open = Pause { at_s: 1500.0, from: "2026-12-10T14:25:00-03:00".into(), to: None };
-        let mut m = meta_at("2026-12-10T14:00:00-03:00", vec![open]);
+        let mut m = meta_at("stop-in-pause", "2026-12-10T14:00:00-03:00", vec![open]);
         close_meeting(&mut m, 1500.0, "2026-12-10T14:31:00-03:00", false);
         assert_eq!(m.pauses[0].to.as_deref(), Some("2026-12-10T14:31:00-03:00"));
         let w = |s: &str| crate::screenshots::meeting_time(&m, chrono::DateTime::parse_from_rfc3339(s).unwrap());
