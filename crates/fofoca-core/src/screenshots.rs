@@ -269,41 +269,64 @@ fn seconds(d: Duration) -> f64 {
 }
 
 /// When the meeting ended on the wall clock (D4): `ended_at`, or for older meetings the start
-/// plus the duration plus the pauses that ended.
+/// plus the duration plus the pauses that ended. `None` for a legacy meeting that ended inside an
+/// open pause: its stop time is unknowable.
 pub fn ended_at(meta: &MeetingMeta) -> Option<DateTime<FixedOffset>> {
-    if let Some(t) = meta.ended_at.as_deref().and_then(parse) {
-        return Some(t);
-    }
+    window(meta).filter(|w| w.after_margin).map(|w| w.end)
+}
+
+/// A meeting's matching window (D2, D4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Window {
+    pub start: DateTime<FixedOffset>,
+    /// The end of the core window; for a legacy meeting that ended in an open pause, the start of
+    /// that pause (nothing at or after it is matched).
+    pub end: DateTime<FixedOffset>,
+    /// Whether the 3-min after-margin applies (not for the legacy open-pause case).
+    pub after_margin: bool,
+}
+
+pub(crate) fn window(meta: &MeetingMeta) -> Option<Window> {
     let start = parse(&meta.started_at)?;
+    if let Some(end) = meta.ended_at.as_deref().and_then(parse) {
+        return Some(Window { start, end, after_margin: true });
+    }
+    // Legacy (no `ended_at`), conservative: an open pause means the stop time is unknown, so
+    // matching stops where that pause began.
+    if let Some(open) = meta.pauses.iter().filter(|p| p.to.is_none()).filter_map(|p| parse(&p.from)).min() {
+        return Some(Window { start, end: open.max(start), after_margin: false });
+    }
     let paused = meta
         .pauses
         .iter()
         .filter_map(|p| Some(parse(p.to.as_deref()?)? - parse(&p.from)?))
         .fold(Duration::zero(), |a, b| a + b);
-    Some(start + Duration::milliseconds((meta.duration_s * 1000.0) as i64) + paused)
+    Some(Window { start, end: start + Duration::milliseconds((meta.duration_s * 1000.0) as i64) + paused, after_margin: true })
 }
 
-/// Where wall-clock time `t` falls in the meeting (D2, D3): `None` outside the window (1 min
+/// Where wall-clock time `t` falls in the meeting (D2–D4): `None` outside the window (1 min
 /// before the start to 3 min after the end) and during a pause. Meeting time is the wall time
 /// since the start minus the pauses that ended before `t`, clamped to the duration. This is the
 /// only place screenshot times are computed; spec 021's wall → meeting map replaces its body.
 pub fn meeting_time(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> Option<Placement> {
-    let start = parse(&meta.started_at)?;
-    let end = ended_at(meta)?;
-    if t < start - Duration::seconds(BEFORE_S) || t > end + Duration::seconds(AFTER_S) {
+    let w = window(meta)?;
+    let duration = meta.duration_s.max(0.0);
+    if t < w.start - Duration::seconds(BEFORE_S) {
         return None;
     }
-    if t < start {
+    if t < w.start {
         return Some(Placement { at_s: 0.0, place: Place::Before });
     }
-    let duration = meta.duration_s.max(0.0);
-    if t > end {
-        return Some(Placement { at_s: duration, place: Place::After });
+    if !w.after_margin && t >= w.end {
+        return None;
+    }
+    if t > w.end {
+        return (t <= w.end + Duration::seconds(AFTER_S)).then_some(Placement { at_s: duration, place: Place::After });
     }
     let mut paused = Duration::zero();
     for p in &meta.pauses {
         let Some(from) = parse(&p.from) else { continue };
-        let to = p.to.as_deref().and_then(parse).unwrap_or(end);
+        let to = p.to.as_deref().and_then(parse).unwrap_or(w.end);
         if t >= from && t < to {
             return None;
         }
@@ -311,14 +334,14 @@ pub fn meeting_time(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> Option<Plac
             paused += to - from;
         }
     }
-    Some(Placement { at_s: seconds(t - start - paused).clamp(0.0, duration), place: Place::During })
+    Some(Placement { at_s: seconds(t - w.start - paused).clamp(0.0, duration), place: Place::During })
 }
 
 /// How far `t` is outside the meeting's core window, in seconds (0 inside it).
 fn margin_distance(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> f64 {
-    match (parse(&meta.started_at), ended_at(meta)) {
-        (Some(s), _) if t < s => seconds(s - t),
-        (_, Some(e)) if t > e => seconds(t - e),
+    match window(meta) {
+        Some(w) if t < w.start => seconds(w.start - t),
+        Some(w) if t > w.end => seconds(t - w.end),
         _ => 0.0,
     }
 }
@@ -361,7 +384,7 @@ fn claimed_elsewhere(meta: &MeetingMeta, t: DateTime<FixedOffset>, others: &[Mee
             theirs < mine || (theirs == mine && earlier(o))
         }
         // in the other's pause: the file is not this meeting's either way
-        None => parse(&o.started_at).is_some_and(|s| t >= s) && ended_at(o).is_some_and(|e| t <= e),
+        None => window(o).is_some_and(|w| t >= w.start && (t <= w.end || !w.after_margin)),
     })
 }
 
@@ -679,6 +702,25 @@ pub(crate) mod tests {
         std::fs::write(&p, png(&[("Creation Time", "Sun 08 Mar 2026 03:30:04 AM -04")], &[])).unwrap();
         assert_eq!(taken_at_in(&p, &ny), Some((t("2026-03-08T03:30:04-04:00"), Source::Png)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_meeting_stopped_in_an_open_pause_matches_nothing_after_it() {
+        // No `ended_at` (pre-027) and the last pause never closed: the stop time is unknowable.
+        let open = Pause { at_s: 1500.0, from: "2026-12-10T14:25:00-03:00".into(), to: None };
+        let m = meta("legacy", "2026-12-10T14:00:00-03:00", 1500.0, vec![open]);
+        let at = |s: &str| meeting_time(&m, t(s));
+        assert_eq!(ended_at(&m), None);
+        assert_eq!(at("2026-12-10T14:10:00-03:00"), Some(Placement { at_s: 600.0, place: Place::During }));
+        assert_eq!(at("2026-12-10T14:25:00-03:00"), None, "the pause start");
+        assert_eq!(at("2026-12-10T14:26:00-03:00"), None, "inside the open pause");
+        assert_eq!(at("2026-12-10T14:40:00-03:00"), None, "no after-margin");
+        assert_eq!(at("2026-12-10T13:59:30-03:00"), Some(Placement { at_s: 0.0, place: Place::Before }));
+        // the same meeting stopped properly (spec 027 D4): the pause closed at Stop, then a margin
+        let mut new = m.clone();
+        crate::session::close_meeting(&mut new, 1500.0, "2026-12-10T14:31:00-03:00", true);
+        assert_eq!(meeting_time(&new, t("2026-12-10T14:26:00-03:00")), None);
+        assert_eq!(meeting_time(&new, t("2026-12-10T14:33:00-03:00")).map(|p| p.place), Some(Place::After));
     }
 
     #[test]
