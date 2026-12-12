@@ -640,6 +640,7 @@ mod tests {
             keep_audio: None,
             audio_deleted_at: None,
             imported_from: None,
+            separate_mic: false,
         }
     }
 

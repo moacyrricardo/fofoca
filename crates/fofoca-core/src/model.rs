@@ -31,13 +31,15 @@ pub struct Segment {
     pub track: Track,
     #[serde(default)]
     pub words: Vec<Word>,
-    /// After speaker separation (spec 003): `"you"` for the mic, `"s1"`, `"s2"`, … for voices on
-    /// the call. `None` before separation or when no voice could be matched.
+    /// After speaker separation (spec 003): `"s1"`, `"s2"`, … for voices on the call; `"you"` for
+    /// the mic, or `"m1"`, `"m2"`, … when the meeting separates the mic too (spec 025). `None`
+    /// before separation or when no voice could be matched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
 }
 
-/// A voice found on the call (`speakers.json`, keyed by `s1`, `s2`, …).
+/// A voice found on a track (`speakers.json`, keyed by `s1`, `s2`, … on the call and `m1`, `m2`,
+/// … on the mic, spec 025).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct SpeakerInfo {
     /// Name given by the user; shown instead of "Person N".
@@ -114,6 +116,14 @@ pub struct MeetingMeta {
     /// File name it was imported from (spec 012); `None` for meetings recorded in fo-foca.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Separate the voices on the mic track too (spec 025), not only on the call track. Off: every
+    /// mic line is **You**. Set after recording, read by every later run of the speakers step.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub separate_mic: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

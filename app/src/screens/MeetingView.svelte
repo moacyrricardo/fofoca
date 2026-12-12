@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, preview } from "../lib/api";
   import { onDestroy, tick } from "svelte";
-  import { markdown, minutes, mmss, pausesBefore, speakerColor, speakerName, when } from "../lib/format";
+  import { displayIndex, markdown, minutes, mmss, pausesBefore, speakerColor, speakerName, when } from "../lib/format";
   import type { JobEvent, Meeting } from "../lib/types";
   import { JOB_STEPS } from "../lib/api";
   import summaryIcon from "../assets/summary.png";
@@ -12,6 +12,7 @@
   import ExportDialog from "./ExportDialog.svelte";
   import { load as loadAudio, play, player, seek, skip, toggle, unload as unloadAudio } from "../lib/player.svelte";
   import { lineAt, wordAt, wordTimes } from "../lib/replay";
+  import { emptyVoicesText, foundVoicesText, micNamed, micToggle, voiceGroups, voicesOf } from "../lib/speakers";
 
   let { id, job, recording, onback, notify, initialTab, backLabel = "Meetings" }: {
     id: string; recording: boolean; job?: JobEvent; onback: () => void; notify: (t: string, e?: boolean) => void;
@@ -47,6 +48,8 @@
   // ── Replay (spec 014) ────────────────────────────────────────────────────────────────────
   /** "loading" until we know; "none" when the meeting has no audio to play. */
   let audio = $state<"loading" | "ok" | "none">("loading");
+  /** The meeting has a mic track on disk (spec 025); undefined until the tracks are known. */
+  let hasMicAudio = $state<boolean | undefined>(undefined);
   const replay = $derived(audio === "ok" && player.meetingId === id);
   /** Playback has started at least once, so the playing line is shown. */
   const active = $derived(replay && (player.playing || player.time > 0));
@@ -138,7 +141,7 @@
     const want = id;
     void jobFinished;
     const firstLoad = loadedId !== want;
-    if (firstLoad) meeting = null;
+    if (firstLoad) { meeting = null; hasMicAudio = undefined; }
     let current = true;
     if (player.meetingId !== want) {
       unloadAudio();
@@ -153,6 +156,7 @@
           if (!current || want !== id) return;
           loadAudio(want, urls, Math.max(m.meta.duration_s, m.segments.at(-1)?.end ?? 0));
           audio = urls.mic || urls.call ? "ok" : "none";
+          hasMicAudio = !!urls.mic;
         }).catch((e) => { audio = "none"; notify(String(e), true); });
         if (firstLoad) tab = initialTab ?? (m.notes || m.summaries.some((s) => s.kind === "final") ? "summary" : "transcript");
         if (firstLoad && preview && ["#speakers", "#transcript", "#tasks"].includes(location.hash)) tab = location.hash.slice(1) as typeof tab; // browser preview only
@@ -175,17 +179,13 @@
     }
   }
 
-  // Speakers tab (spec 003): each voice with talk time and a couple of example lines.
-  const voices = $derived.by(() => {
-    if (!meeting) return [];
-    const m = meeting;
-    return Object.keys(m.speakers ?? {}).map((key) => {
-      const lines = m.segments.filter((s) => s.speaker === key);
-      const talk = lines.reduce((t, s) => t + (s.end - s.start), 0);
-      const samples = [...lines].sort((a, b) => b.text.length - a.text.length).slice(0, 2);
-      return { key, name: m.speakers?.[key]?.name ?? "", talk, samples, first: lines[0] };
-    });
-  });
+  // Speakers tab (spec 003): each voice with talk time and a couple of example lines, grouped by
+  // track when the mic is separated too (spec 025).
+  const voices = $derived(meeting ? voicesOf(meeting) : []);
+  const groups = $derived(voiceGroups(voices, meeting?.meta.separate_mic === true));
+  /** Asking before turning the mic off clears names given to mic voices. */
+  let confirmMicOff = $state(false);
+  const mic = $derived(meeting ? micToggle(meeting.meta, hasMicAudio, separating || processing, confirmMicOff) : null);
   const attendeeList = $derived(`attendees-${id}`);
 
   async function rename(key: string, name: string) {
@@ -197,17 +197,32 @@
     }
   }
 
-  async function separate() {
+  /** `separateMic` given: save the mic choice first (spec 025). */
+  async function separate(separateMic?: boolean) {
     if (!meeting) return;
+    const mid = meeting.meta.id;
+    confirmMicOff = false;
     separating = true;
     try {
-      meeting = await api.separateSpeakers(meeting.meta.id);
-      notify(`Found ${Object.keys(meeting.speakers ?? {}).length} voice(s) on the call.`);
+      meeting = await api.separateSpeakers(mid, separateMic);
+      notify(foundVoicesText(meeting));
     } catch (e) {
       notify(String(e), true);
+      // the choice may be saved even when the run was skipped: show what is stored
+      if (separateMic !== undefined) api.meeting(mid).then((m) => { if (meeting?.meta.id === mid) meeting = m; }).catch(() => {});
     } finally {
       separating = false;
     }
+  }
+
+  function toggleMic(e: Event) {
+    const box = e.target as HTMLInputElement;
+    if (!box.checked && micNamed(meeting?.speakers)) {
+      box.checked = true; // still on until confirmed
+      confirmMicOff = true;
+      return;
+    }
+    separate(box.checked);
   }
 
   const pauseAts = $derived(meeting?.meta.pauses?.map((p) => p.at_s) ?? []);
@@ -322,26 +337,39 @@
     {:else if tab === "speakers"}
       <div class="voices">
         {#if voices.length === 0}
-          <p class="faint">{meeting.meta.steps_done?.includes("speakers") ? "No other voices were found on the call track." : "Voices on the call haven't been separated for this meeting yet."}</p>
+          <p class="faint">{#each emptyVoicesText(meeting.meta, !!mic?.shown) as t, i}{#if i}<br />{/if}{t}{/each}</p>
         {:else}
           <p class="muted small">Name each voice once — the name is used everywhere in this meeting.{#if meeting.meta.attendees?.length}{" "}Suggestions come from the calendar invite.{/if}</p>
-          {#each voices as v (v.key)}
-            <div class="voice card">
-              <span class="swatch" style="background:{speakerColor({ speaker: v.key, track: 'call' })}"></span>
-              <div class="vtxt">
-                <input type="text" value={v.name} placeholder={`Person ${v.key.replace(/^s/, "")}`} list={attendeeList}
-                  onchange={(e) => rename(v.key, (e.target as HTMLInputElement).value)}
-                  onkeydown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
-                <div class="faint small">talks {minutes(v.talk)}{#if v.first} · first at {mmss(v.first.start)}{/if}</div>
-                {#each v.samples as s}<div class="sample">“{s.text}”</div>{/each}
+          {#each groups as g (g.title)}
+            {#if g.title}<div class="grp">{g.title}</div>{/if}
+            {#each g.voices as v (v.key)}
+              <div class="voice card">
+                <span class="swatch" style="background:{speakerColor({ speaker: v.key, track: 'call' }, meeting.speakers)}"></span>
+                <div class="vtxt">
+                  <input type="text" value={v.name} placeholder={`Person ${displayIndex(v.key, meeting.speakers)}`} list={attendeeList}
+                    onchange={(e) => rename(v.key, (e.target as HTMLInputElement).value)}
+                    onkeydown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
+                  <div class="faint small">talks {minutes(v.talk)}{#if v.first} · first at {mmss(v.first.start)}{/if}</div>
+                  {#each v.samples as s}<div class="sample">“{s.text}”</div>{/each}
+                </div>
               </div>
-            </div>
+            {:else}
+              <div class="faint small">{g.empty}</div>
+            {/each}
           {/each}
           <datalist id={attendeeList}>{#each meeting.meta.attendees ?? [] as a}<option value={a}></option>{/each}</datalist>
         {/if}
         <div class="again">
-          <button class="btn ghost sm" onclick={separate} disabled={separating || processing || !!meeting.meta.audio_deleted_at} title={meeting.meta.audio_deleted_at ? "The audio was deleted" : ""}>{separating ? "Separating voices…" : voices.length ? "↻ Separate again" : "Separate speakers"}</button>
-          {#if voices.length}<span class="faint small">keeps the names given above</span>{/if}
+          {#if confirmMicOff}
+            <span class="sure faint small">Names given to voices on the mic will be cleared. Stop separating the mic? <button class="link danger" onclick={() => separate(false)}>Stop</button> · <button class="link" onclick={() => (confirmMicOff = false)}>Cancel</button></span>
+          {:else}
+            <button class="btn ghost sm" onclick={() => separate()} disabled={separating || processing || !!meeting.meta.audio_deleted_at} title={meeting.meta.audio_deleted_at ? "The audio was deleted" : ""}>{#if separating}<span class="spin"></span>Separating voices…{:else}{voices.length ? "↻ Separate again" : "Separate speakers"}{/if}</button>
+            {#if voices.length && !separating}<span class="faint small">keeps the names given above</span>{/if}
+          {/if}
+          {#if mic?.shown}
+            <label class="keep small" title={mic.reason || "For a meeting in a room: several people on the laptop's mic"}><input type="checkbox" checked={mic.checked} disabled={mic.disabled} onchange={toggleMic} /> Also separate voices on the mic <span class="faint">· for a meeting in a room</span></label>
+            {#if mic.reason}<span class="faint small">{mic.reason}</span>{/if}
+          {/if}
         </div>
       </div>
     {:else}
@@ -363,7 +391,7 @@
             class:playable={replay} class:muted={replay && player.muted[seg.track]} onclick={() => clickLine(seg.start)}
             title={replay ? "Play from here" : undefined}>
             <span class="ts">{mmss(seg.start)}</span>
-            <span class="who" style="color:{speakerColor(seg)}">{speakerName(seg, meeting.speakers)}</span>
+            <span class="who" style="color:{speakerColor(seg, meeting.speakers)}">{speakerName(seg, meeting.speakers)}</span>
             <span>{#if i === nowIdx}{#each nowWords as w, wi}<span class="w" class:said={wi < nowWord} class:cur={wi === nowWord}>{w.text}</span>{" "}{/each}{:else}{seg.text}{/if}</span>
           </div>
         {:else}
@@ -446,6 +474,9 @@
   .swatch { width: 12px; height: 12px; border-radius: 50%; margin-top: 10px; flex: none; }
   .vtxt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
   .vtxt input { max-width: 280px; font-weight: 700; }
-  .again { display: flex; align-items: center; gap: 10px; }
+  .again { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .again .btn .spin { width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; display: inline-block; }
+  .sure { display: inline-flex; gap: 6px; align-items: center; }
+  .grp { font-weight: 800; font-size: 13px; color: var(--ink-2); margin-top: 6px; }
   .sample { font-size: 13px; color: var(--ink-2); border-left: 3px solid var(--line); padding-left: 8px; }
 </style>
