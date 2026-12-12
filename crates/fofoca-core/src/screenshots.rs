@@ -22,8 +22,8 @@ pub const BEFORE_S: i64 = 60;
 pub const AFTER_S: i64 = 180;
 /// File types matched (lowercase extensions), directly in the folder.
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
-/// Format version of `screenshots.json`.
-pub const VERSION: u32 = 1;
+/// Format version of `screenshots.json`: 2 adds stable ids and the revision (D14).
+pub const VERSION: u32 = 2;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 /// A `tEXt` chunk larger than this isn't a creation time; it is skipped unread.
@@ -77,6 +77,10 @@ pub struct Suggestion {
 /// One matched picture.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Item {
+    /// Stable within the meeting and never reused (D14): URLs and commands address pictures by
+    /// it, never by list position. 0 only before it's given one (a v1 file, a fresh scan).
+    #[serde(default)]
+    pub id: u64,
     /// The file, with `~` for the home folder.
     pub path: String,
     /// RFC 3339.
@@ -97,12 +101,104 @@ pub struct Item {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ShotList {
     pub version: u32,
+    /// Incremented by every write (D14). Changes carry the revision they were made against and
+    /// are refused when it's no longer current.
+    #[serde(default)]
+    pub revision: u64,
+    /// The id the next added picture gets.
+    #[serde(default)]
+    pub next_id: u64,
     /// The folder last scanned, with `~`.
     pub folder: String,
     /// RFC 3339 time the review was last finished with Done.
     #[serde(default)]
     pub reviewed_at: Option<String>,
     pub items: Vec<Item>,
+}
+
+impl ShotList {
+    pub fn new(folder: String) -> ShotList {
+        ShotList { version: VERSION, revision: 0, next_id: 1, folder, reviewed_at: None, items: Vec::new() }
+    }
+
+    /// Bring a list read from disk to the current format in memory: a v1 list's items get ids in
+    /// list order. That's deterministic, so a read and the next locked write agree on the ids.
+    pub fn upgraded(mut self) -> ShotList {
+        let mut next = self.next_id.max(1);
+        for i in &self.items {
+            next = next.max(i.id + 1);
+        }
+        for i in self.items.iter_mut().filter(|i| i.id == 0) {
+            i.id = next;
+            next += 1;
+        }
+        self.next_id = next;
+        self.version = VERSION;
+        self
+    }
+
+    /// Give every item without an id (new matches) the next one.
+    pub fn assign_ids(&mut self) {
+        for i in self.items.iter_mut().filter(|i| i.id == 0) {
+            i.id = self.next_id;
+            self.next_id += 1;
+        }
+    }
+
+    pub fn item(&self, id: u64) -> Option<&Item> {
+        self.items.iter().find(|i| i.id == id)
+    }
+}
+
+/// Why a change to the list was refused (D14). Nothing is written in either case.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refused {
+    /// The list changed since the caller loaded it; it holds this revision now.
+    Stale { current: u64 },
+    /// No picture with this id in the meeting's list (gone, or never this meeting's).
+    NoSuchPicture(u64),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The prefixes are what the UI matches on.
+            Refused::Stale { current } => write!(f, "stale: the screenshots changed meanwhile (now revision {current}); reload and try again"),
+            Refused::NoSuchPicture(id) => write!(f, "no_such_picture: picture {id} isn't listed for this meeting any more"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Keep, leave out, or clear (`None`) one picture's choice, against `revision` (D8, D14).
+pub fn set_choice(list: &mut ShotList, revision: u64, id: u64, choice: Option<Choice>) -> std::result::Result<(), Refused> {
+    if list.revision != revision {
+        return Err(Refused::Stale { current: list.revision });
+    }
+    let item = list.items.iter_mut().find(|i| i.id == id).ok_or(Refused::NoSuchPicture(id))?;
+    item.choice = choice;
+    Ok(())
+}
+
+/// Done (D7 A2, D14): apply the whole review draft in one step. Drafted pictures take their
+/// drafted choice (`None` clears it); then every picture without a choice takes the suggestion,
+/// or Keep without one; `reviewed_at` is set. All or nothing: a stale revision or an unknown id
+/// refuses the whole draft.
+pub fn apply_review(list: &mut ShotList, revision: u64, drafts: &[(u64, Option<Choice>)], now: &str) -> std::result::Result<(), Refused> {
+    if list.revision != revision {
+        return Err(Refused::Stale { current: list.revision });
+    }
+    if let Some((id, _)) = drafts.iter().find(|(id, _)| list.item(*id).is_none()) {
+        return Err(Refused::NoSuchPicture(*id));
+    }
+    for (id, choice) in drafts {
+        if let Some(i) = list.items.iter_mut().find(|i| i.id == *id) {
+            i.choice = *choice;
+        }
+    }
+    finish_review(list, now);
+    Ok(())
 }
 
 /// A picture's place on the meeting timeline.
@@ -406,7 +502,7 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
         if p.place != Place::During && claimed_elsewhere(meta, t, others, recording) {
             continue;
         }
-        let item = Item { path: collapse_home(&path), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
+        let item = Item { id: 0, path: collapse_home(&path), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
         found.push((t, item));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
@@ -494,15 +590,24 @@ pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<F
         return Ok(store.screenshots(id));
     }
     let now = now.to_rfc3339();
-    let others = store.list(None)?;
-    let recording: Vec<String> = others.iter().filter(|o| store.recording_now(o)).map(|o| o.id.clone()).collect();
-    let scanned = scan(&cfg.dir, &meta, &others, &recording, &now);
     let folder = collapse_home(&cfg.dir);
-    store.update_screenshots(id, |existing| {
+    let mut failed = None;
+    // The whole scan runs under the meeting's lock (D14): no other writer can slip a change in
+    // between what this scan read and what it writes.
+    let out = store.update_screenshots(id, |existing| {
+        let others = match store.list(None) {
+            Ok(o) => o,
+            Err(e) => {
+                failed = Some(e);
+                return existing;
+            }
+        };
+        let recording: Vec<String> = others.iter().filter(|o| store.recording_now(o)).map(|o| o.id.clone()).collect();
+        let scanned = scan(&cfg.dir, &meta, &others, &recording, &now);
         if existing.is_none() && scanned.is_empty() {
             return None;
         }
-        let mut list = existing.unwrap_or(ShotList { version: VERSION, folder: folder.clone(), reviewed_at: None, items: Vec::new() });
+        let mut list = existing.unwrap_or_else(|| ShotList::new(folder.clone()));
         let dir = std::fs::canonicalize(&cfg.dir).unwrap_or_else(|_| cfg.dir.clone());
         let in_dir = |i: &Item| {
             let f = file_of(i);
@@ -510,9 +615,14 @@ pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<F
         };
         let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_of(i).is_file(), in_dir);
         list.items = items;
+        list.assign_ids();
         list.folder = folder;
         Some(list)
-    })
+    })?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 /// Where the screenshot setting is read from at the moment of each automatic folder read (D5):
@@ -842,7 +952,7 @@ pub(crate) mod tests {
     }
 
     fn item(path: &str, taken: &str, added: &str, choice: Option<Choice>) -> Item {
-        Item { path: path.into(), taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
+        Item { id: 0, path: path.into(), taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
     }
 
     #[test]
@@ -866,7 +976,7 @@ pub(crate) mod tests {
 
     #[test]
     fn review_pending_and_finish_review_with_and_without_suggestions() {
-        let mut list = ShotList { version: VERSION, folder: "~/s".into(), reviewed_at: None, items: vec![
+        let mut list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "~/s".into(), reviewed_at: None, items: vec![
             item("a", "2026-12-10T14:01:00-03:00", "2026-12-10T14:40:00-03:00", None),
             item("b", "2026-12-10T14:02:00-03:00", "2026-12-10T14:40:00-03:00", Some(Choice::LeaveOut)),
             item("c", "2026-12-10T14:03:00-03:00", "2026-12-10T14:40:00-03:00", None),
@@ -893,7 +1003,7 @@ pub(crate) mod tests {
 
     #[test]
     fn json_round_trips_with_null_choice_and_suggestion() {
-        let list = ShotList { version: VERSION, folder: "~/Pictures/Screenshots".into(), reviewed_at: None, items: vec![item("~/Pictures/Screenshots/x.png", "2026-12-10T14:09:45-03:00", "2026-12-10T14:32:10-03:00", None)] };
+        let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "~/Pictures/Screenshots".into(), reviewed_at: None, items: vec![item("~/Pictures/Screenshots/x.png", "2026-12-10T14:09:45-03:00", "2026-12-10T14:32:10-03:00", None)] };
         let json = serde_json::to_value(&list).unwrap();
         assert_eq!(json["items"][0]["choice"], serde_json::Value::Null);
         assert_eq!(json["items"][0]["suggestion"], serde_json::Value::Null);
@@ -986,6 +1096,183 @@ pub(crate) mod tests {
         drop(lock);
         assert!(!store.recording_now(&b) && !store.meta(&b.id).unwrap().finished);
         assert_eq!(refresh(&store, &cfg, &a.id, now).unwrap().unwrap().items.len(), 1, "A's after-margin picture is A's again");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A meeting with `n` listed pictures (no files needed: these tests change choices only).
+    fn listed(name: &str, n: usize) -> (PathBuf, Store, String) {
+        let root = temp_dir(name);
+        let store = Store::new(root.join("meetings")).unwrap();
+        let m = store.create(&crate::StartInfo::default()).unwrap();
+        let mut list = ShotList::new("~/s".into());
+        for k in 0..n {
+            list.items.push(item(&format!("~/s/{k}.png"), "2026-12-10T14:01:00-03:00", "2026-12-10T14:40:00-03:00", None));
+        }
+        list.assign_ids();
+        store.save_screenshots(&m.id, &list).unwrap();
+        (root, store, m.id)
+    }
+
+    /// One locked choice change, retried on `Stale` like the UI does (reload, try again). Returns
+    /// how many attempts were refused.
+    fn choose_retrying(store: &Store, id: &str, item: u64, choice: Option<Choice>) -> usize {
+        let mut refused = 0;
+        loop {
+            let seen = store.screenshots(id).unwrap().revision;
+            let mut stale = false;
+            store
+                .update_screenshots(id, |l| {
+                    let mut l = l?;
+                    let unchanged = l.clone();
+                    match set_choice(&mut l, seen, item, choice) {
+                        Ok(()) => Some(l),
+                        Err(Refused::Stale { .. }) => {
+                            stale = true;
+                            Some(unchanged)
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                })
+                .unwrap();
+            if !stale {
+                return refused;
+            }
+            refused += 1;
+        }
+    }
+
+    #[test]
+    fn ids_are_stable_never_reused_and_v1_lists_upgrade() {
+        let root = temp_dir("ids");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        m.finished = true;
+        m.duration_s = 600.0;
+        m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&m).unwrap();
+        let name = |secs: i64| shots.join(format!("Screenshot From {}.png", (start + Duration::seconds(secs)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S")));
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        std::fs::write(name(30), b"x").unwrap();
+        std::fs::write(name(90), b"x").unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(l.revision, 1);
+        // the first picture leaves: the second keeps id 2 (no shifting onto a neighbour)
+        std::fs::remove_file(name(30)).unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(l.revision, 2);
+        // it comes back: a new id, never the old one
+        std::fs::write(name(30), b"x").unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items.iter().map(|i| (i.id, i.at_s)).collect::<Vec<_>>(), vec![(3, 30.0), (2, 90.0)]);
+        assert!(store.screenshot_file(&m.id, 1).is_none(), "an old id addresses nothing");
+        // a v1 file from a pre-release build: ids in list order on read, persisted on the next write
+        let v1 = r#"{"version":1,"folder":"~/s","reviewed_at":null,"items":[
+            {"path":"~/s/a.png","taken_at":"2026-12-10T14:01:00-03:00","source":"name","at_s":60,"place":"during","added_at":"x","choice":null},
+            {"path":"~/s/b.png","taken_at":"2026-12-10T14:02:00-03:00","source":"name","at_s":120,"place":"during","added_at":"x","choice":"keep"}]}"#;
+        std::fs::write(store.dir(&m.id).join("screenshots.json"), v1).unwrap();
+        let read = store.screenshots(&m.id).unwrap();
+        assert_eq!((read.version, read.next_id, read.items.iter().map(|i| i.id).collect::<Vec<_>>()), (VERSION, 3, vec![1, 2]));
+        choose_retrying(&store, &m.id, 1, Some(Choice::LeaveOut));
+        let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(store.dir(&m.id).join("screenshots.json")).unwrap()).unwrap();
+        assert_eq!((on_disk["version"].as_u64(), on_disk["items"][0]["id"].as_u64(), on_disk["items"][0]["choice"].as_str()), (Some(2), Some(1), Some("leave_out")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_revisions_and_unknown_ids_are_refused_with_nothing_written() {
+        let (root, store, id) = listed("refused", 3);
+        let file = store.dir(&id).join("screenshots.json");
+        let l = store.screenshots(&id).unwrap();
+        let mut copy = l.clone();
+        assert_eq!(set_choice(&mut copy, l.revision + 1, 1, Some(Choice::Keep)), Err(Refused::Stale { current: l.revision }));
+        assert_eq!(set_choice(&mut copy, l.revision, 9, Some(Choice::Keep)), Err(Refused::NoSuchPicture(9)));
+        assert_eq!(copy, l, "a refusal changes nothing");
+        // Done is all or nothing: one unknown id refuses the whole draft
+        let draft = [(1, Some(Choice::LeaveOut)), (9, Some(Choice::Keep))];
+        assert_eq!(apply_review(&mut copy, l.revision, &draft, "now"), Err(Refused::NoSuchPicture(9)));
+        assert_eq!(copy, l);
+        assert_eq!(apply_review(&mut copy, l.revision + 5, &draft[..1], "now"), Err(Refused::Stale { current: l.revision }));
+        // through the store: a stale change leaves the file byte for byte
+        let before = std::fs::read_to_string(&file).unwrap();
+        store.update_screenshots(&id, |x| x.map(|mut x| { let u = x.clone(); if set_choice(&mut x, 99, 1, Some(Choice::Keep)).is_err() { u } else { x } })).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap() == before, "not rewritten");
+        // Done applies the draft, then fills the untouched ones, in one write
+        let mut ok = store.screenshots(&id).unwrap();
+        let rev = ok.revision;
+        apply_review(&mut ok, rev, &[(2, Some(Choice::LeaveOut))], "2026-12-10T15:00:00-03:00").unwrap();
+        assert_eq!(ok.items.iter().map(|i| i.choice).collect::<Vec<_>>(), vec![Some(Choice::Keep), Some(Choice::LeaveOut), Some(Choice::Keep)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_writer_threads_lose_no_update() {
+        let (root, store, id) = listed("threads", 4);
+        let start_rev = store.screenshots(&id).unwrap().revision;
+        const ROUNDS: usize = 25;
+        let handles: Vec<_> = (1..=4u64)
+            .map(|item| {
+                // each thread has its own Store handle: separate opens, as two windows would
+                let (store, id) = (Store::new(store.root()).unwrap(), id.clone());
+                std::thread::spawn(move || {
+                    let mut refused = 0;
+                    for k in 0..ROUNDS {
+                        let choice = if k.is_multiple_of(2) { Choice::LeaveOut } else { Choice::Keep };
+                        refused += choose_retrying(&store, &id, item, Some(choice));
+                    }
+                    refused
+                })
+            })
+            .collect();
+        let refused: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let l = store.screenshots(&id).unwrap();
+        assert_eq!(l.revision, start_rev + 4 * ROUNDS as u64, "every write counted once: none overwrote another ({refused} stale retries)");
+        let last = if (ROUNDS - 1).is_multiple_of(2) { Choice::LeaveOut } else { Choice::Keep };
+        assert!(l.items.iter().all(|i| i.choice == Some(last)), "each thread's last choice survived");
+        let leftovers: Vec<_> = std::fs::read_dir(store.dir(&id)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp")).collect();
+        assert!(leftovers.is_empty(), "unique temp files, all renamed: {leftovers:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The second process of `a_second_process_and_this_one_lose_no_update` (run by it, with
+    /// FOFOCA_SHOTS_CHILD set; does nothing otherwise).
+    #[test]
+    #[ignore]
+    fn child_writer() {
+        let Ok(spec) = std::env::var("FOFOCA_SHOTS_CHILD") else { return };
+        let parts: Vec<&str> = spec.split('|').collect();
+        let store = Store::new(parts[0]).unwrap();
+        let rounds: usize = parts[2].parse().unwrap();
+        for k in 0..rounds {
+            let choice = if k.is_multiple_of(2) { Choice::Keep } else { Choice::LeaveOut };
+            choose_retrying(&store, parts[1], 2, Some(choice));
+        }
+    }
+
+    #[test]
+    fn a_second_process_and_this_one_lose_no_update() {
+        let (root, store, id) = listed("process", 2);
+        let start_rev = store.screenshots(&id).unwrap().revision;
+        const ROUNDS: usize = 30;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "screenshots::tests::child_writer", "--test-threads=1", "--quiet"])
+            .env("FOFOCA_SHOTS_CHILD", format!("{}|{id}|{ROUNDS}", store.root().display()))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for k in 0..ROUNDS {
+            let choice = if k.is_multiple_of(2) { Choice::LeaveOut } else { Choice::Keep };
+            choose_retrying(&store, &id, 1, Some(choice));
+        }
+        assert!(child.wait().unwrap().success(), "the second process ran its writes");
+        let l = store.screenshots(&id).unwrap();
+        assert_eq!(l.revision, start_rev + 2 * ROUNDS as u64, "both processes' writes counted: the lock is shared across processes");
+        assert_eq!((l.items[0].choice, l.items[1].choice), (Some(Choice::Keep), Some(Choice::LeaveOut)));
         std::fs::remove_dir_all(root).unwrap();
     }
 

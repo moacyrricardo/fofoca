@@ -56,9 +56,10 @@ export const api = {
   openExportFolder: (path: string) => call<void>("open_export_folder", { path }),
   /** Meeting screenshots (spec 027): the list re-scans the folder first. */
   meetingScreenshots: (id: string) => call<ShotView>("meeting_screenshots", { id }),
-  setScreenshotChoice: (id: string, n: number, choice: ShotChoice | null) => call<ShotView>("set_screenshot_choice", { id, n, choice }),
-  keepAllScreenshots: (id: string) => call<ShotView>("keep_all_screenshots", { id }),
-  finishScreenshotReview: (id: string) => call<ShotView>("finish_screenshot_review", { id }),
+  /** One picture's choice, against the revision last loaded (D14): "stale: …" when it changed. */
+  setScreenshotChoice: (id: string, item: number, choice: ShotChoice | null, revision: number) => call<ShotView>("set_screenshot_choice", { id, item, choice, revision }),
+  /** Done (D7 A2): the review draft in one write. */
+  applyScreenshotReview: (id: string, revision: number, drafts: { item: number; choice: ShotChoice | null }[]) => call<ShotView>("apply_screenshot_review", { id, revision, drafts }),
   screenshotSettings: () => call<ShotSettings>("screenshot_settings"),
   setScreenshotSettings: (enabled: boolean, dir: string) => call<ShotSettings>("set_screenshot_settings", { enabled, dir }),
   activeSession: () => call<MeetingMeta | null>("active_session"),

@@ -92,8 +92,8 @@ export type ShotSource = "name" | "png" | "created" | "modified";
 export type ShotChoice = "keep" | "leave_out";
 /** Auto-triage (phase 2); always null in phase 1. */
 export interface ShotSuggestion { keep: boolean; reason: string; model: string; at: string }
-export interface ShotItem { n: number; url: string; taken_at: string; at_s: number; place: ShotPlace; source: ShotSource; choice: ShotChoice | null; suggestion: ShotSuggestion | null }
-export interface ShotView { items: ShotItem[]; reviewed: boolean; pending: number; enabled: boolean }
+export interface ShotItem { id: number; url: string; taken_at: string; at_s: number; place: ShotPlace; source: ShotSource; choice: ShotChoice | null; suggestion: ShotSuggestion | null }
+export interface ShotView { revision: number; items: ShotItem[]; reviewed: boolean; pending: number; enabled: boolean }
 export interface ShotSettings { enabled: boolean; dir: string; default_dir: string; exists: boolean; count: number; newest: string | null }
 
 export interface ConfigView {

@@ -51,8 +51,10 @@ const RECORDING_LOCK: &str = "recording.lock";
 /// Serializes read-modify-write of meta.json files (UI commands and the session worker run on
 /// different threads).
 static META_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Serializes read-modify-write of screenshots.json (the stop scan, re-scans and the UI's choices).
-static SHOTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Held around every read-modify-write of screenshots.json, by every process (spec 027 D14).
+const SHOTS_LOCK: &str = "screenshots.lock";
+/// How long a writer waits for another one before giving up with nothing written.
+const SHOTS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct Store {
@@ -137,24 +139,35 @@ impl Store {
         read_json(&self.dir(id).join("meta.json")).with_context(|| format!("meeting {id} not found"))
     }
 
-    /// The meeting's matched screenshots (spec 027); `None` when none were ever matched.
+    /// The meeting's matched screenshots (spec 027); `None` when none were ever matched. A read
+    /// without the lock: the file is only ever replaced whole, so this sees one version.
     pub fn screenshots(&self, id: &str) -> Option<ShotList> {
-        read_json(&self.dir(id).join("screenshots.json")).ok()
+        read_json::<ShotList>(&self.dir(id).join("screenshots.json")).ok().map(ShotList::upgraded)
     }
 
+    /// Write a list as is (tests and tools); the app changes lists through `update_screenshots`.
     pub fn save_screenshots(&self, id: &str, list: &ShotList) -> Result<()> {
-        write_json(&self.dir(id).join("screenshots.json"), list)
+        let _lock = crate::lockfile::lock_exclusive(&self.dir(id).join(SHOTS_LOCK), SHOTS_LOCK_WAIT)?;
+        write_json_unique(&self.dir(id).join("screenshots.json"), list)
     }
 
-    /// Re-read `screenshots.json`, change it and write it back when `f` returns a list that
-    /// differs (opening a meeting re-scans; an unchanged list isn't rewritten).
+    /// The only way the app changes `screenshots.json` (spec 027 D14): under the meeting's
+    /// exclusive `screenshots.lock`, shared by every fo-foca process, re-read the list, change it
+    /// with `f` and, when the result differs, write it with the revision incremented, through a
+    /// unique temp file renamed over the old one. `f` runs inside the lock, so a scan done there
+    /// can't be interleaved with another writer. Waiting is bounded; on timeout nothing is written.
     pub fn update_screenshots(&self, id: &str, f: impl FnOnce(Option<ShotList>) -> Option<ShotList>) -> Result<Option<ShotList>> {
-        let _w = SHOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(self.dir(id).join("meta.json").is_file(), "meeting {id} not found");
+        let _lock = crate::lockfile::lock_exclusive(&self.dir(id).join(SHOTS_LOCK), SHOTS_LOCK_WAIT)?;
         let before = self.screenshots(id);
-        let list = f(before.clone());
-        if let Some(l) = list.as_ref().filter(|l| before.as_ref() != Some(*l)) {
-            self.save_screenshots(id, l)?;
+        let mut list = f(before.clone());
+        if let Some(l) = list.as_mut() {
+            let base = before.as_ref().map(|b| b.revision).unwrap_or(0);
+            l.revision = base;
+            if before.as_ref() != Some(&*l) {
+                l.revision = base + 1;
+                write_json_unique(&self.dir(id).join("screenshots.json"), &*l)?;
+            }
         }
         Ok(list)
     }
@@ -328,9 +341,9 @@ impl Store {
     /// The picture of item `n` in the meeting's `screenshots.json` (spec 027), when it is an image
     /// file that exists. Only listed files can be served; left-out items too (the review grid
     /// and Put back show them).
-    pub fn screenshot_file(&self, id: &str, n: usize) -> Option<PathBuf> {
+    pub fn screenshot_file(&self, id: &str, item: u64) -> Option<PathBuf> {
         self.checked_dir(id).ok()?;
-        let item = self.screenshots(id)?.items.into_iter().nth(n)?;
+        let item = self.screenshots(id)?.items.into_iter().find(|i| i.id == item)?;
         Some(crate::screenshots::file_of(&item)).filter(|p| crate::screenshots::is_candidate(p))
     }
 
@@ -395,6 +408,17 @@ fn write_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
     std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Replace `path` atomically through a temp file with a unique name in the same folder (no two
+/// writers share a temp file), fsynced before the rename.
+fn write_json_unique<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> {
+    let dir = path.parent().context("no parent folder")?;
+    let mut tmp = tempfile::Builder::new().prefix(".screenshots-").suffix(".tmp").tempfile_in(dir)?;
+    tmp.write_all(&serde_json::to_vec_pretty(v)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 

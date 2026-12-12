@@ -6,7 +6,7 @@ import type { ShotItem, ShotSettings } from "./types";
 
 // An invented 32-minute meeting: one picture just before, three during, one left out, one just after.
 const shot = (n: number, at_s: number, place: ShotItem["place"] = "during", choice: ShotItem["choice"] = null): ShotItem =>
-  ({ n, url: `shot/${n}`, taken_at: "2026-12-10T14:00:00-03:00", at_s, place, source: "name", choice, suggestion: null });
+  ({ id: n, url: `shot/${n}`, taken_at: "2026-12-10T14:00:00-03:00", at_s, place, source: "name", choice, suggestion: null });
 const items: ShotItem[] = [shot(0, 0, "before"), shot(1, 190), shot(2, 585, "during", "keep"), shot(3, 602), shot(4, 1290, "during", "leave_out"), shot(5, 1920, "after")];
 const starts = [4, 22, 188, 214, 580, 600, 648, 1286, 1905];
 
@@ -17,26 +17,26 @@ test("labels: meeting time, or the margin", () => {
 
 test("inline rows go before the first line at or after their time; left-out ones never show", () => {
   const p = placeInline(starts, items);
-  assert.deepEqual(p.before.map((s) => s.n), [0]);
-  assert.deepEqual(p.at.map((row) => row.map((s) => s.n)), [[], [], [], [1], [], [2], [3], [], []]);
-  assert.deepEqual(p.after.map((s) => s.n), [5], "21:30 is left out");
+  assert.deepEqual(p.before.map((s) => s.id), [0]);
+  assert.deepEqual(p.at.map((row) => row.map((s) => s.id)), [[], [], [], [1], [], [2], [3], [], []]);
+  assert.deepEqual(p.after.map((s) => s.id), [5], "21:30 is left out");
   // a picture past the last line goes below it, before "just after"
   const late = placeInline(starts, [...items, shot(6, 1910)]);
-  assert.deepEqual(late.after.map((s) => s.n), [6, 5]);
+  assert.deepEqual(late.after.map((s) => s.id), [6, 5]);
   // a picture exactly at a line's start sits above that line
   assert.deepEqual(placeInline([10, 20], [shot(0, 20)]).at, [[], [shot(0, 20)]]);
-  assert.deepEqual(placeInline([], items).after.map((s) => s.n), [1, 2, 3, 5], "no transcript: all at the end");
+  assert.deepEqual(placeInline([], items).after.map((s) => s.id), [1, 2, 3, 5], "no transcript: all at the end");
 });
 
 test("currentAt: the most recent kept picture at the playback time, the next one and the dots", () => {
-  const at = (t: number) => { const c = currentAt(items, t); return [c.current?.n ?? null, c.next?.n ?? null, c.index, c.total, c.dots.join(",")]; };
+  const at = (t: number) => { const c = currentAt(items, t); return [c.current?.id ?? null, c.next?.id ?? null, c.index, c.total, c.dots.join(",")]; };
   assert.deepEqual(at(0), [0, 1, 1, 5, "cur,,,,"]);
   assert.deepEqual(at(189), [0, 1, 1, 5, "cur,,,,"]);
   assert.deepEqual(at(592), [2, 3, 3, 5, "seen,seen,cur,,"]);
   assert.deepEqual(at(1500), [3, 5, 4, 5, "seen,seen,seen,cur,"], "the left-out 21:30 is skipped");
   assert.deepEqual(at(1920), [5, null, 5, 5, "seen,seen,seen,seen,cur"]);
   const none = currentAt(items.slice(1), 10);
-  assert.deepEqual([none.current, none.next?.n, none.index, none.total], [null, 1, 0, 4]);
+  assert.deepEqual([none.current, none.next?.id, none.index, none.total], [null, 1, 0, 4]);
   assert.equal(currentAt([], 10).total, 0);
 });
 
@@ -66,7 +66,7 @@ test("choices toggle; the viewer steps through all while reviewing, kept ones af
   assert.equal(toggleChoice("keep", "keep"), null, "clicking the chosen button clears it");
   assert.equal(toggleChoice("keep", "leave_out"), "leave_out");
   assert.equal(viewerList(items, true).length, 6);
-  assert.deepEqual(viewerList(items, false).map((s) => s.n), [0, 1, 2, 3, 5]);
+  assert.deepEqual(viewerList(items, false).map((s) => s.id), [0, 1, 2, 3, 5]);
   assert.equal(kept(items).length, 5);
 });
 
