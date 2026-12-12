@@ -135,20 +135,9 @@ read, plus the PNG header's text keys; no picture was opened.
       changes.
     - **Reopening** (Review again, or the banner after new pictures): the draft starts from the
       saved choices.
-    - **A draft edit is tied to the bytes it was made on:** the picture's id *and* its sha256 as
-      listed when the edit was made.
     - **If the list changed meanwhile** (a re-scan; Done gets "stale", D14): the page reloads the
-      list.
-      - It **keeps** the draft for pictures still present with the same sha256.
-      - It **drops** the draft for pictures that are gone, and for pictures whose bytes changed.
-        Those show with no choice and the label "Changed since your review" (they're held back,
-        D16).
-      - A notice says what happened ("The list changed. *n* of your choices were for pictures that
-        changed or left and were cleared. Check them and press Done again."), and nothing is
-        applied until the user presses Done again.
-    - **The server checks it too:** each draft entry sent with Done carries its sha256. An entry
-      whose picture's current sha256 differs refuses the whole Done as `stale`, and nothing is
-      written. So an old Keep can't land on new bytes even if a page skipped the reload filter.
+      list. It keeps the draft for pictures still present, drops it for pictures that are gone, and
+      asks the user to press Done again.
   - **A3:** a suggestion is drawn **dashed** (a dashed note with the reason, and a dashed outline
     on the suggested button). The user's choice is a **filled** button (teal Keep, coral Leave out)
     with "Your choice" under it, plus "— differs from the suggestion" when it does. The choice always
@@ -231,26 +220,6 @@ read, plus the PNG header's text keys; no picture was opened.
     - Either way, once both have been scanned after B started, the result is the same.
   - **Ownership removals need a complete candidate set.** If any meeting's `meta.json` can't be
     read during the scan, nothing is removed or added for ownership reasons (D15).
-  - **Export eligibility** is decided again at export time, under the meeting's lock, right before
-    anything is written:
-    - **Matching on:** export runs the re-scan (D5). Only a **complete** scan lets the screenshots
-      part go ahead.
-    - **Matching off:** no folder is read. The arbiter is run again on the saved items, against all
-      meetings' records and the recording probe (D17). That needs no folder.
-    - **Per picture:** in both cases a picture is exported only if all of these hold:
-      - the arbiter gives **this** meeting for its saved time **now**;
-      - it's kept (not left out, not held back and fingerprinted, D16);
-      - its bytes verify (D16).
-    - **Ownership can't be established** (a meeting's record can't be read, or the scan is
-      incomplete): **only the screenshots part is skipped.** The export writes everything else
-      (transcript, notes, tasks, audio) and copies no screenshot. No `screenshots/` folder is
-      written and no image link goes into `transcript.md`. The export result and the dialog's done
-      state say why ("Screenshots not exported: can't confirm which belong to this meeting —
-      <reason>"), next to the existing "changed since review — not exported" count. The decision is
-      still made under the meeting's lock, before the temp folder is created.
-    - **A meeting that finished since the last scan** is judged by its final window. A picture the
-      arbiter now gives to another meeting, or to **nobody** (it falls in that meeting's final pause,
-      say), isn't exported. The next complete scan removes it from the list.
 - **D14 · Stable identity, revisions and one writer at a time.**
   - **Identity:** each item gets an `id` (u64) from the list's `next_id` when it's added. Ids are
     **never reused** within a meeting. A file that leaves and comes back gets a new id. URLs,
@@ -272,19 +241,9 @@ read, plus the PNG header's text keys; no picture was opened.
     error, and every candidate meeting was read (D13). Anything else is **incomplete**: the list is
     left exactly as it is (no additions, removals or ownership changes), and the status says why
     ("Folder can't be read", "Folder not found").
-  - **Confirmed gone:** an item (and its choice) is removed only when all three hold:
-    1. `stat` on the item's own path says *not found*;
-    2. its parent directory can be listed;
-    3. that directory is **the same directory the item was matched in**. The item records its
-       folder's identity, `folder_id = {dev, ino}` (device and inode), when it's added, and the
-       parent's current `{dev, ino}` must equal it.
-
-    Anything else keeps the item. That covers unmounted, permission-denied or erroring paths. It
-    also covers **a mount point whose volume is unavailable**: the empty directory underneath can be
-    listed, but it's another inode on another device, so absence there isn't deletion.
-  - **Items without `folder_id`** (lists from before this rule) get it recorded the first time
-    their file is found present, which proves the directory is the real one. Until then their
-    absence is never taken as deletion.
+  - **Confirmed gone:** `stat` on the item's own path says *not found* **and** its parent directory
+    can be listed. Only then is the item (and its choice) removed. Unmounted, permission-denied or
+    erroring paths keep the item.
   - **Items from a previous folder** are re-checked one by one by their own path, with the same
     rules and D16. A folder change never removes anything by itself.
 - **D16 · A Keep authorizes the reviewed file only.**
@@ -292,11 +251,8 @@ read, plus the PNG header's text keys; no picture was opened.
     when it's added, and its own **`folder`** (the canonical directory it was matched in).
   - **Changed content:** each scan compares size and mtime, and re-hashes when they differ. A
     different hash means the file was replaced. The item takes the new fingerprint, **its choice is
-    cleared**, `added_at = now` and `replaced_at = now`. So it's back in review and the banner
-    returns. Unlike a brand-new picture (A2), a **replaced picture is held back until it's chosen
-    again**. The review grid and its viewer show it, with "Changed since your review". It doesn't
-    appear in the transcript, the replay panel, the ticks or an export. A Keep or Leave out, or Done,
-    clears `replaced_at`.
+    cleared**, and `added_at = now`. So it's back in review and the banner returns. Before review it
+    shows as kept, like any new picture (A2).
   - **Serving and export verify the bytes.** They open the path and refuse it when:
     - its canonical path's parent isn't the item's recorded folder (a symlink or `..` escaping it);
     - it isn't a regular file;
@@ -383,16 +339,10 @@ read, plus the PNG header's text keys; no picture was opened.
     `check` results for each existing item's path (`Present(fingerprint) | Gone | Unknown`).
   - `review_pending(list) -> usize`: items without a choice that were never reviewed, i.e. all of
     them when `reviewed_at` is unset, otherwise those added after it.
-  - `apply_review(list, revision, drafts: [(id, sha256, choice)], now) ->
-    Result<(), Stale|NoSuchPicture>`: D7 A2 in one step, under the write lock. An entry whose
-    sha256 isn't the item's current fingerprint (empty for a row never fingerprinted) refuses the
-    whole draft as `Stale`.
+  - `apply_review(list, revision, drafts: {id → choice}, now) -> Result<(), Stale|NoSuchPicture>`:
+    D7 A2 in one step.
   - `set_choice(list, revision, id, choice)`: the same errors.
-  - `kept(list)`: items not left out, **not held back** (D16: `choice` unset with `replaced_at`
-    set) **and fingerprinted** (a row with `fingerprint: null` has no bytes a choice covers yet,
-    whatever its choice). A brand-new unreviewed picture counts as kept (A2); a replaced one
-    doesn't. The transcript, the replay panel, the ticks and export all use this one predicate (the UI's
-    `kept()` mirrors it). Only the review grid and its viewer list held-back items.
+  - `kept(list)`: items whose effective choice isn't leave-out (unreviewed counts as kept).
   - `read_verified(item) -> Result<Vec<u8>, Refused>`: D16, used by both media and export.
 - **`screenshots.json`** (meeting folder):
 
@@ -414,14 +364,9 @@ read, plus the PNG header's text keys; no picture was opened.
   - Paths are stored with `~` collapsed (as `config.rs` does for the export folder).
   - No image data and no thumbnails. The only content-derived field is the sha256 (D16).
   - A version-1 file (from a pre-release build) is upgraded on its first locked write: ids are
-    assigned in list order and the fingerprints computed. A v1 choice was never tied to bytes, so
-    at the **first fingerprint**:
-    - **Leave out** stays. It authorizes nothing.
-    - **Keep**, or no choice: the choice is cleared and `replaced_at` is set, so the row is **held
-      back** until it's chosen again on the bytes just fingerprinted.
-    - **A file that can't be fingerprinted yet** keeps its row with `fingerprint: null` and its v1
-      choice. It's never served, exported or counted as kept. When a later scan fingerprints it,
-      the rules above apply then.
+    assigned in list order and the fingerprints computed. Any item whose file can't be
+    fingerprinted keeps its row with `fingerprint: null`. It isn't served or exported until a scan
+    fingerprints it, and it then goes back to review.
 - **`model.rs`**: `MeetingMeta.ended_at: Option<String>`.
 - **`session.rs`** (D4, D17):
   - `Command::Stop { at }`, `Pause { at }` and `Resume { at }` carry the press time;
@@ -438,11 +383,9 @@ read, plus the PNG header's text keys; no picture was opened.
   `flock` comes from `libc`, already a dependency.
 - **`config.rs`**: `[screenshots] enabled = true`, `dir = "~/Pictures/Screenshots"`, written with
   `toml_edit` like `[audio]`. Phase 2 adds `suggest = false`.
-- **`media.rs`**: `/<token>/<meeting>/shot/<item id>/<sha256>` serves the item with that id
-  through `read_verified` (D16), only while `<sha256>` is its listed fingerprint, with
-  `Content-Type` from the extension (`image/png|jpeg|webp`). Unknown ids, another sha256 (an
-  older URL after a replacement), a row never fingerprinted and refused files give a 404.
-  Leave-out items are served too (the review grid and Put back
+- **`media.rs`**: `/<token>/<meeting>/shot/<item id>` serves the item with that id through
+  `read_verified` (D16), with `Content-Type` from the extension (`image/png|jpeg|webp`). Unknown
+  ids and refused files give a 404. Leave-out items are served too (the review grid and Put back
   need them); the UI decides what to show.
 - **`export.rs`** (023): the `screenshots` part (D11). It re-scans first (D5) and copies the
   verified bytes. A refused picture is skipped and reported. `PartsAvailability` gets
@@ -452,23 +395,15 @@ read, plus the PNG header's text keys; no picture was opened.
 
 ### Tauri (`app/src-tauri`)
 
-- `meeting_screenshots(id) -> ShotView { revision, items: [{ id, url, sha256, taken_at, at_s,
-  place, source, choice, suggestion, replaced }], reviewed: bool, pending: usize, scan: "complete" |
-  "incomplete" | "off" }`.
-  - `replaced` is true while the item is held back (D16). The UI hides it everywhere but the review
-    grid and its viewer, which label it "Changed since your review".
-  - `url` names the listed bytes (it ends in their sha256), so an older view can't load replacement
-    bytes. `sha256` is the same value, for the draft (D7).
-  - A row never fingerprinted (`fingerprint: null`) has `sha256: ""` and a URL that serves
-    nothing. It's never kept, so the UI shows it only in the review grid. Without a choice it
-    counts in `pending` like any other unreviewed picture.
+- `meeting_screenshots(id) -> ShotView { revision, items: [{ id, url, taken_at, at_s, place,
+  source, choice, suggestion }], reviewed: bool, pending: usize, scan: "complete" | "incomplete" |
+  "off" }`.
   - It re-scans and merges first (D5), only when the setting (read now) is on and the meeting isn't
     recording.
   - Errors are typed: `stale` and `no_such_picture` (D14).
 - `set_screenshot_choice(id, item, choice: Option<"keep"|"leave_out">, revision) -> ShotView`:
   outside review, Undo and Put back.
-- `apply_screenshot_review(id, revision, drafts: [{ item, sha256, choice }]) -> ShotView`: Done.
-  A draft entry whose sha256 isn't the item's current one refuses the whole Done as `stale` (D7).
+- `apply_screenshot_review(id, revision, drafts: [{ item, choice }]) -> ShotView`: Done.
 - `screenshot_settings() -> { enabled, dir, default_dir, exists, count, newest }`;
   `set_screenshot_settings(enabled, dir)`.
 - **The folder picker:** `pick_export_folder` is generalized to `pick_folder(start)`, and the
@@ -482,9 +417,8 @@ read, plus the PNG header's text keys; no picture was opened.
   - `currentAt(items, t)`: the replay panel's picture, next, and index;
   - `ticks(items, duration)`;
   - `reviewSummary(items, draft, hasSuggestions)`;
-  - the draft helpers: `draftChoose`, `draftKeepAll`, `draftAfterReload` (keep an entry only
-    while its id is still listed **with the same sha256**; the rest are dropped and counted), and
-    `effectiveAfterDone(items, draft)`;
+  - the draft helpers: `draftChoose`, `draftKeepAll`, `draftAfterReload` (keep entries for ids
+    still present), and `effectiveAfterDone(items, draft)`;
   - `label(item)`: `09:45` / "just before" / "just after".
 - **`MeetingView.svelte`**:
   - the review banner;
@@ -522,12 +456,10 @@ read, plus the PNG header's text keys; no picture was opened.
   - **D16:** a replaced file goes back to review. A symlink escaping the folder is refused.
     Media and export refuse changed bytes;
   - **D17:** a held lock makes a meeting a candidate; a released one (crash) doesn't;
-  - media serves listed shots by id and current sha256 only (an unknown or another meeting's id,
-    or an older URL after a replacement, gives 404);
+  - media serves listed shots by id only (an unknown or another meeting's id gives 404);
   - an export with screenshots (names, collisions, md links).
 - **UI tests:** `screenshots.test.ts` for placement, `currentAt`, ticks, the review summary and
-  the draft (nothing hidden before Done; the draft kept across a reload for ids still present
-  with the same sha256, a replaced picture's entry dropped beside an unchanged sibling's).
+  the draft (nothing hidden before Done; the draft kept across a reload for ids still present).
 - **Fixtures:** generated PNGs only, written by the tests into temp dirs. No real screenshot is
   used.
 - **Checks:** `cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets` (no warnings),
@@ -545,23 +477,8 @@ read, plus the PNG header's text keys; no picture was opened.
 - **Deleted or moved screenshots vanish from the meeting** at the next re-scan once the deletion is
   confirmed (D15), since files are referenced, not copied. A per-meeting "keep copies" option is
   open.
-- **A folder deleted and recreated** under the same path is another directory (D15). Its old items
-  are never confirmed gone. They stay listed, unserved because their bytes can't be read, until
-  the user leaves them out by hand.
 - **A meeting that never stopped cleanly** (crash) matches no screenshots: its end is unknown, and
   it holds no recording lock (D17).
-- **A meeting that stops during an export's metadata walk** can lose one edge picture to its
-  neighbour. If the walk reads meeting B as unfinished, then B saves its end and releases its
-  recording lock before the probe, B looks crashed (D17) and is left out of the candidates. A
-  picture in another meeting's margin that B would win can then be exported with that meeting.
-  It takes a Stop inside a window of milliseconds, with a picture in both meetings' windows.
-  Re-reading an unfinished record after a free probe would close it.
-- **A CLI export reads the config file again while it waits for the meeting's lock** (D5). If the
-  file is deleted in that wait, it's recreated with the defaults, so matching is on with the
-  default folder, and pictures from that folder can be copied. If matching was off when the export
-  started and is turned on during the wait, the read under the lock is skipped: the saved pictures
-  are exported without a re-scan. The app is not affected: it reads the live setting. Reading the existing file
-  without creating it, a failed read counting as off, would close it.
 - **A review draft** lives only while the meeting page is open (D7). Leaving the page discards it.
 - **Imports (012) aren't matched.** A manual "Find screenshots from <date, time>" is open.
 - **Timezone changes** (travel) between meeting and screenshot: name times are off by the
