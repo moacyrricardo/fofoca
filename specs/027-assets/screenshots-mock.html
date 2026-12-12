@@ -276,7 +276,7 @@ code { font-size: 12.5px; color: var(--ink-2); }
   <h4>Decided (spec 027, 2026-12-10) — this mock is the source of truth</h4>
   <ul>
     <li><b>A1 · decided (D7) · Where/when the review appears:</b> a banner on the meeting page once processing is done ("6 screenshots matched this call · Review"). It opens the Screenshots tab in review mode. The tab stays the place to review again later.</li>
-    <li><b>A2 · decided (D7) · Before review nothing is hidden:</b> suggestions alone exclude nothing. <b>Done</b> applies the choices; pictures the user didn't touch take the suggestion. "Keep all" marks every picture Keep.</li>
+    <li><b>A2 · decided (D7) · The review is a draft:</b> Keep, Leave out, Keep all (and the viewer while reviewing) change a draft only. Nothing is hidden or written before <b>Done</b>: the transcript, panel and ticks keep the saved choices. Done applies the whole draft at once; pictures the user didn't touch take the suggestion (or Keep). Switching tabs keeps the draft; leaving the meeting discards it; Review again starts from the saved choices. Outside review, the viewer's "Not part of this call" is immediate with Undo.</li>
     <li><b>A3 · decided (D7) · Suggestion vs choice:</b> a suggestion is <i>dashed</i> (a dashed note with the reason, plus a dashed outline on the suggested button). The user's choice is a <i>filled</i> button (teal Keep, coral Leave out) and "Your choice" under it. A choice always wins over the suggestion.</li>
     <li><b>A4 · decided (D12, phase 2) · The model's reason is shown</b>, one line, under each suggestion.</li>
     <li><b>A5 · decided (D9) · During replay: a panel beside the transcript</b> (inside the transcript card, under the player, sticky while scrolling) shows the most recent kept screenshot at the playback time, and the matching inline row and thumbnail are highlighted. Not a pop-over.</li>
@@ -507,6 +507,8 @@ code { font-size: 12.5px; color: var(--ink-2); }
   var triage = function(){ return state === "triage"; };
   // Effective: left out only by the user's choice / exclusion. Suggestions never hide anything (A2).
   var isOut = function(s){ return s.ex || s.choice === "o"; };
+  // Review edits are a draft (D7 A2): shown only in review mode, applied together at Done.
+  var dv = function(s){ return s.draft !== undefined ? s.draft : s.choice; };
   var kept = function(){ return SHOTS.filter(function(s){ return !isOut(s); }); };
   var shotTime = function(s){ return s.where === "after" ? DUR : s.at; };
 
@@ -577,14 +579,14 @@ code { font-size: 12.5px; color: var(--ink-2); }
     return '<div class="sugg">Suggested: <b class="' + s.sug[0] + '">' + (k ? "keep" : "leave out") + '</b><span class="why">“' + esc(s.sug[1]) + '”</span></div>';
   }
   function reviewCard(s){
-    var hint = triage() && !s.choice ? s.sug[0] : null, eff = s.choice || (triage() ? s.sug[0] : "k");
-    var chosen = s.choice ? '<span class="chosen you">Your choice' + (triage() && s.choice !== s.sug[0] ? " — differs from the suggestion" : "") + '</span>'
+    var c = dv(s), hint = triage() && !c ? s.sug[0] : null;
+    var chosen = c ? '<span class="chosen you">Your choice' + (s.draft !== undefined && s.draft !== s.choice ? " (not applied yet)" : "") + (triage() && c !== s.sug[0] ? " — differs from the suggestion" : "") + '</span>'
       : '<span class="chosen">' + (triage() ? "Not chosen yet — the suggestion applies when you press Done" : "Not chosen yet — kept unless you leave it out") + '</span>';
-    return '<div class="shot' + (s.choice === "o" ? " out" : "") + '"><img class="pic" src="' + s.pic + '" alt="" data-open="' + s.n + '">' +
+    return '<div class="shot' + (c === "o" ? " out" : "") + '"><img class="pic" src="' + s.pic + '" alt="" data-open="' + s.n + '">' +
       '<div class="cap"><span class="t">' + (s.where === "during" ? mmss(s.at) : "") + '</span>' + tag(s) + '<span class="faint">taken ' + clock(s.wall) + '</span></div>' +
       '<div class="rv">' + sugHtml(s) +
-      '<div class="seg2"><button class="k' + (s.choice === "k" ? " on" : "") + (hint === "k" ? " hint" : "") + '" data-choose="' + s.n + ':k">✓ Keep</button>' +
-      '<button class="o' + (s.choice === "o" ? " on" : "") + (hint === "o" ? " hint" : "") + '" data-choose="' + s.n + ':o">✕ Leave out</button></div>' + chosen + '</div></div>';
+      '<div class="seg2"><button class="k' + (c === "k" ? " on" : "") + (hint === "k" ? " hint" : "") + '" data-choose="' + s.n + ':k">✓ Keep</button>' +
+      '<button class="o' + (c === "o" ? " on" : "") + (hint === "o" ? " hint" : "") + '" data-choose="' + s.n + ':o">✕ Leave out</button></div>' + chosen + '</div></div>';
   }
   function normalCard(s){
     return '<div class="shot"><img class="pic" src="' + s.pic + '" alt="" data-open="' + s.n + '"><button class="x" data-ex="' + s.n + '" title="Not part of this call">✕</button>' +
@@ -593,9 +595,9 @@ code { font-size: 12.5px; color: var(--ink-2); }
   function renderGrid(){
     var out = SHOTS.filter(isOut);
     if (reviewing) {
-      var nk = SHOTS.filter(function(s){ return (s.choice || (triage() ? s.sug[0] : "k")) === "k"; }).length, open = SHOTS.filter(function(s){ return !s.choice; }).length;
+      var nk = SHOTS.filter(function(s){ return (dv(s) || (triage() ? s.sug[0] : "k")) === "k"; }).length, open = SHOTS.filter(function(s){ return !dv(s); }).length;
       $("revbar").innerHTML = '<span class="sum"><b>Review:</b> choose which screenshots stay with this meeting. ' + nk + ' keep · ' + (SHOTS.length - nk) + ' leave out' +
-        (open ? ' · <span class="faint">' + open + ' not chosen yet' + (triage() ? ", following the suggestion" : "") + '</span>' : "") + '</span>' +
+        (open ? ' · <span class="faint">' + open + ' not chosen yet' + (triage() ? ", following the suggestion" : "") + '</span>' : "") + ' · <span class="faint">Changes apply when you press Done.</span></span>' +
         '<button class="btn ghost sm" id="keepAll">Keep all</button><button class="btn teal sm" id="done">Done</button>';
       $("grid").innerHTML = SHOTS.map(reviewCard).join("");
       $("shotfoot").innerHTML = triage() ? 'Suggestions by Qwen3.5-2B on this computer, from each picture and the lines said around it. They change nothing until you press Done.' : "";
@@ -650,12 +652,13 @@ code { font-size: 12.5px; color: var(--ink-2); }
     $("vwall").textContent = "taken " + clock(s.wall); $("vpos").textContent = "· " + (i+1) + " of " + v.length;
     $("vsrc").textContent = s.src === "name" ? "Matched by the time in its file name." : "Matched by the creation time stored in the picture.";
     $("vprev").disabled = i === 0; $("vnext").disabled = i === v.length - 1;
-    $("vex").textContent = isOut(s) ? "↩ Put back" : "✕ Not part of this call";
+    $("vex").textContent = (reviewing ? dv(s) === "o" : isOut(s)) ? "↩ Put back" : "✕ Not part of this call";
   }
   function step(d){ var v = viewList(), i = v.findIndex(function(s){ return s.n === cur; }); if (v[i+d]) { cur = v[i+d].n; paintV(); } }
   function closeV(){ $("scrim").classList.remove("show"); cur = -1; }
   function exclude(n){
     var s = SHOTS[n];
+    if (reviewing) { s.draft = dv(s) === "o" ? "k" : "o"; renderGrid(); paintV(); return; } // review: edits the draft, writes nothing
     if (isOut(s)) { s.ex = false; s.choice = "k"; render(); paintV(); return; }
     var v = viewList(), i = v.indexOf(s);
     s.ex = true; s.choice = "o"; lastEx = n;
@@ -675,7 +678,7 @@ code { font-size: 12.5px; color: var(--ink-2); }
     if (!t) return;
     if (t.dataset.ex) { e.stopPropagation(); exclude(+t.dataset.ex); }
     else if (t.dataset.open) openV(+t.dataset.open);
-    else if (t.dataset.choose) { var p = t.dataset.choose.split(":"), s = SHOTS[+p[0]]; s.choice = s.choice === p[1] ? null : p[1]; s.ex = false; renderGrid(); }
+    else if (t.dataset.choose) { var p = t.dataset.choose.split(":"), s = SHOTS[+p[0]]; s.draft = dv(s) === p[1] ? null : p[1]; renderGrid(); }
     else if (t.dataset.back) { var b = SHOTS[+t.dataset.back]; b.ex = false; b.choice = "k"; render(); }
     else if (t.dataset.tab) { tab = t.dataset.tab; focusAt = null; render(); }
     else if (t.dataset.jump) jump(+t.dataset.jump);
@@ -683,11 +686,11 @@ code { font-size: 12.5px; color: var(--ink-2); }
     else if (t.dataset.p) { $("fpath").textContent = t.dataset.p; $("picker").classList.remove("show"); if (state === "missing") $("state").value = state = "plain"; render(); }
     else if (t.dataset.line) seekTo(+t.dataset.line, true);
     else if (t.id === "toggleEx") { showEx = !showEx; renderGrid(); }
-    else if (t.id === "keepAll") { SHOTS.forEach(function(s){ s.choice = "k"; s.ex = false; }); renderGrid(); }
-    else if (t.id === "done") { SHOTS.forEach(function(s){ if (!s.choice) s.choice = triage() ? s.sug[0] : "k"; s.ex = s.choice === "o"; }); reviewing = false; reviewed = true; render(); }
-    else if (t.id === "reviewAgain") { reviewing = true; render(); }
+    else if (t.id === "keepAll") { SHOTS.forEach(function(s){ s.draft = "k"; }); renderGrid(); }
+    else if (t.id === "done") { SHOTS.forEach(function(s){ var c = dv(s); delete s.draft; s.choice = c || (triage() ? s.sug[0] : "k"); s.ex = s.choice === "o"; }); reviewing = false; reviewed = true; render(); }
+    else if (t.id === "reviewAgain") { SHOTS.forEach(function(s){ delete s.draft; }); reviewing = true; render(); }
   });
-  $("rbGo").onclick = function(){ tab = "shots"; reviewing = true; render(); };
+  $("rbGo").onclick = function(){ if (!reviewing) SHOTS.forEach(function(s){ delete s.draft; }); tab = "shots"; reviewing = true; render(); };
   $("play").onclick = function(){ if (time >= DUR) time = 0; setPlaying(!playing); };
   $("back10").onclick = function(){ seekTo(time - 10, playing); };
   $("speed").onclick = function(){ rate = rate === 1 ? 1.5 : rate === 1.5 ? 2 : 1; renderPlayer(); };
