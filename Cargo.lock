@@ -1229,6 +1229,7 @@ dependencies = [
  "rrule",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml 0.8.23",
  "toml_edit 0.22.27",

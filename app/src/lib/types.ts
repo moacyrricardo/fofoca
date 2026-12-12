@@ -84,6 +84,8 @@ export interface ExportPlan { dest: string; dest_display: string; folder_name: s
 export interface ExportEvent {
   meeting_id: string; state: "running" | "done" | "failed" | "cancelled"; step: "writing" | "copying" | "zipping" | null;
   file: string; done: number; total: number; folder: string | null; zip: string | null; error: string | null;
+  /** Kept screenshots left out because they changed since review (spec 027 D16). */
+  skipped_screenshots: number;
 }
 
 /** Meeting screenshots (spec 027). */

@@ -83,6 +83,14 @@ pub struct Item {
     pub id: u64,
     /// The file, with `~` for the home folder.
     pub path: String,
+    /// The folder it was matched in, with `~` (D16): served and exported only while the file
+    /// resolves to a file directly inside it.
+    #[serde(default)]
+    pub folder: String,
+    /// What the file held when it was matched (D16). `None` until a scan could read it: such an
+    /// item isn't served or exported.
+    #[serde(default)]
+    pub fingerprint: Option<Fingerprint>,
     /// RFC 3339.
     pub taken_at: String,
     pub source: Source,
@@ -95,6 +103,80 @@ pub struct Item {
     pub choice: Option<Choice>,
     #[serde(default)]
     pub suggestion: Option<Suggestion>,
+}
+
+/// A file's identity for D16: a Keep covers these exact bytes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Fingerprint {
+    pub size: u64,
+    pub mtime_ns: i128,
+    /// Lowercase hex.
+    pub sha256: String,
+}
+
+/// Pictures larger than this are neither fingerprinted nor served (D16).
+pub const MAX_PICTURE_BYTES: u64 = 32 << 20;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mtime_ns(m: &std::fs::Metadata) -> i128 {
+    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i128).unwrap_or(0)
+}
+
+/// Read a file whole (≤ [`MAX_PICTURE_BYTES`]) and fingerprint it, from the same open handle.
+fn read_and_fingerprint(file: &mut std::fs::File) -> std::io::Result<(Vec<u8>, Fingerprint)> {
+    let m = file.metadata()?;
+    if !m.is_file() || m.len() > MAX_PICTURE_BYTES {
+        return Err(std::io::Error::other("not a picture file"));
+    }
+    let mut bytes = Vec::with_capacity(m.len() as usize);
+    file.take(MAX_PICTURE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PICTURE_BYTES {
+        return Err(std::io::Error::other("too large"));
+    }
+    let fp = Fingerprint { size: bytes.len() as u64, mtime_ns: mtime_ns(&m), sha256: sha256_hex(&bytes) };
+    Ok((bytes, fp))
+}
+
+/// The fingerprint of the file at `path` now.
+pub fn fingerprint(path: &Path) -> std::io::Result<Fingerprint> {
+    Ok(read_and_fingerprint(&mut std::fs::File::open(path)?)?.1)
+}
+
+/// Why a picture wasn't served or exported (D16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unverified {
+    /// Never fingerprinted (a pre-release list, or unreadable when scanned).
+    NoFingerprint,
+    /// It resolves outside the folder it was matched in (a link, `..`).
+    OutsideFolder,
+    /// Not a regular file, too large, or unreadable.
+    Unreadable,
+    /// Its bytes aren't the ones that were reviewed.
+    Changed,
+}
+
+/// The picture's bytes, if they're still exactly what was matched (D16): the path must resolve to
+/// a regular file directly inside the item's folder, opened without following a final link,
+/// and the bytes read **once** must hash to the recorded sha256. The caller sends or writes these
+/// bytes, never re-reading the path, so the file can't be swapped between check and use.
+pub fn read_verified(item: &Item) -> std::result::Result<Vec<u8>, Unverified> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let fp = item.fingerprint.as_ref().ok_or(Unverified::NoFingerprint)?;
+    let canon = std::fs::canonicalize(file_of(item)).map_err(|_| Unverified::Unreadable)?;
+    let folder = std::fs::canonicalize(expand(Path::new(&item.folder))).map_err(|_| Unverified::Unreadable)?;
+    if canon.parent() != Some(folder.as_path()) {
+        return Err(Unverified::OutsideFolder);
+    }
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&canon).map_err(|_| Unverified::Unreadable)?;
+    let (bytes, now) = read_and_fingerprint(&mut file).map_err(|_| Unverified::Unreadable)?;
+    if now.sha256 != fp.sha256 {
+        return Err(Unverified::Changed);
+    }
+    Ok(bytes)
 }
 
 /// `<meeting>/screenshots.json`.
@@ -131,6 +213,10 @@ impl ShotList {
         for i in self.items.iter_mut().filter(|i| i.id == 0) {
             i.id = next;
             next += 1;
+        }
+        // lists from before D16: the items were matched in the list's folder
+        for i in self.items.iter_mut().filter(|i| i.folder.is_empty()) {
+            i.folder = self.folder.clone();
         }
         self.next_id = next;
         self.version = VERSION;
@@ -540,11 +626,18 @@ pub fn is_candidate(path: &Path) -> bool {
 /// or a file that vanished meanwhile is simply not a picture.
 fn candidates(dir: &Path) -> Option<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
     for entry in std::fs::read_dir(dir).ok()? {
         let path = entry.ok()?.path();
         let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if name.starts_with('.') || !EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        // D16: a link that leads out of the folder isn't one of its pictures
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::canonicalize(&path).ok().and_then(|c| c.parent().map(Path::to_path_buf)) != Some(canon_dir.clone())
+        {
             continue;
         }
         match std::fs::metadata(&path) {
@@ -598,7 +691,15 @@ pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &
 
 /// [`scan`] with the zone file names are read in.
 pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz) -> Option<Vec<Item>> {
+    scan_in_with(dir, meta, others, recording, now, tz, &std::collections::HashMap::new())
+}
+
+/// [`scan_in`], reusing `known` fingerprints (by `~` path) when size and mtime are unchanged, so
+/// a re-scan doesn't re-hash every picture. A matched file that can't be read whole makes the scan
+/// incomplete (D15).
+pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz, known: &std::collections::HashMap<String, Fingerprint>) -> Option<Vec<Item>> {
     let cands = candidates_of(meta, others, recording);
+    let folder = collapse_home(&std::fs::canonicalize(dir).ok()?);
     let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
     for path in candidates(dir)? {
         let Some((t, source)) = taken_at_in(&path, tz) else { continue };
@@ -607,16 +708,35 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
             continue;
         }
         let Some(p) = meeting_time(meta, t) else { continue };
-        let item = Item { id: 0, path: collapse_home(&path), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
+        let tilde = collapse_home(&path);
+        let m = std::fs::metadata(&path).ok()?;
+        let fp = match known.get(&tilde) {
+            Some(k) if k.size == m.len() && k.mtime_ns == mtime_ns(&m) => k.clone(),
+            _ => fingerprint(&path).ok()?,
+        };
+        let item = Item { id: 0, path: tilde, folder: folder.clone(), fingerprint: Some(fp), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
         found.push((t, item));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
     Some(found.into_iter().map(|(_, i)| i).collect())
 }
 
-/// Merge a **complete** scan into the existing list (D5, D15):
-/// - items whose file is confirmed gone are dropped (`exists` is false only then: not found in a
-///   folder that can be listed);
+/// What a re-check of an existing item found (D15, D16).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Check {
+    /// The file is there; its fingerprint now, `None` when it couldn't be read whole.
+    Present(Option<Fingerprint>),
+    /// Confirmed gone ([`FileState::Gone`]).
+    Gone,
+    /// Can't tell: keep the item as it is.
+    Unknown,
+}
+
+/// Merge a **complete** scan into the existing list (D5, D15, D16):
+/// - items whose file is confirmed gone are dropped (`check` → `Gone`);
+/// - an item whose bytes changed (another sha256) takes the new fingerprint, **loses its choice**
+///   and gets `added_at = now`: it's back in review. A changed mtime with the same bytes only
+///   updates the fingerprint;
 /// - items this meeting no longer owns (`owned`, D13: a later meeting's core or a nearer margin
 ///   took them) are dropped **with their choice**; the owner picks them up at its own scan. Items
 ///   from a previous folder stay while this meeting owns them;
@@ -624,8 +744,30 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
 /// - new ones are appended.
 ///
 /// Returns the list, oldest first, and how many were added.
-pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, exists: impl Fn(&Item) -> bool, owned: impl Fn(&Item) -> bool) -> (Vec<Item>, usize) {
-    let mut out: Vec<Item> = existing.into_iter().filter(|i| exists(i) && owned(i)).collect();
+pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, check: impl Fn(&Item) -> Check, owned: impl Fn(&Item) -> bool, now: &str) -> (Vec<Item>, usize) {
+    let mut out: Vec<Item> = Vec::new();
+    for mut i in existing {
+        if !owned(&i) {
+            continue;
+        }
+        let fp_now = match scanned.iter().find(|s| s.path == i.path) {
+            Some(s) => s.fingerprint.clone(),
+            None => match check(&i) {
+                Check::Gone => continue,
+                Check::Unknown => None,
+                Check::Present(fp) => fp,
+            },
+        };
+        if let Some(fp) = fp_now {
+            let same_bytes = i.fingerprint.as_ref().is_some_and(|old| old.sha256 == fp.sha256);
+            if !same_bytes {
+                i.choice = None;
+                i.added_at = now.into();
+            }
+            i.fingerprint = Some(fp);
+        }
+        out.push(i);
+    }
     let mut added = 0;
     for s in scanned {
         match out.iter_mut().find(|o| o.path == s.path) {
@@ -711,7 +853,8 @@ pub fn refresh_status(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: Dat
             return existing;
         };
         let recording: Vec<String> = others.iter().filter(|o| store.recording_now(o)).map(|o| o.id.clone()).collect();
-        let Some(scanned) = scan(&cfg.dir, &meta, &others, &recording, &now) else {
+        let known: std::collections::HashMap<String, Fingerprint> = existing.iter().flat_map(|l| l.items.iter()).filter_map(|i| Some((i.path.clone(), i.fingerprint.clone()?))).collect();
+        let Some(scanned) = scan_in_with(&cfg.dir, &meta, &others, &recording, &now, &Local, &known) else {
             status = ScanStatus::Incomplete("Folder can't be read".into());
             return existing;
         };
@@ -721,7 +864,16 @@ pub fn refresh_status(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: Dat
         let mut list = existing.unwrap_or_else(|| ShotList::new(folder.clone()));
         let cands = candidates_of(&meta, &others, &recording);
         let owned = |i: &Item| parse(&i.taken_at).is_none_or(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id));
-        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, |i| file_state(&file_of(i)) != FileState::Gone, owned);
+        let check = |i: &Item| match file_state(&file_of(i)) {
+            FileState::Gone => Check::Gone,
+            FileState::Unknown => Check::Unknown,
+            FileState::Present => {
+                let path = file_of(i);
+                let reuse = std::fs::metadata(&path).ok().and_then(|m| i.fingerprint.clone().filter(|f| f.size == m.len() && f.mtime_ns == mtime_ns(&m)));
+                Check::Present(reuse.or_else(|| fingerprint(&path).ok()))
+            }
+        };
+        let (items, _added) = merge(std::mem::take(&mut list.items), scanned, check, owned, &now);
         list.items = items;
         list.assign_ids();
         list.folder = folder;
@@ -1168,7 +1320,7 @@ pub(crate) mod tests {
     }
 
     fn item(path: &str, taken: &str, added: &str, choice: Option<Choice>) -> Item {
-        Item { id: 0, path: path.into(), taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
+        Item { id: 0, path: path.into(), folder: String::new(), fingerprint: None, taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
     }
 
     #[test]
@@ -1182,7 +1334,7 @@ pub(crate) mod tests {
         let mut rescanned_a = item("~/s/a.png", "2026-12-10T14:01:00-03:00", "later", None);
         rescanned_a.at_s = 60.0;
         let scanned = vec![rescanned_a, item("~/s/new.png", "2026-12-10T14:00:30-03:00", "2026-12-10T15:00:00-03:00", None)];
-        let (out, added) = merge(existing, scanned, |i| !i.path.contains("gone"), |i| !i.path.contains("claimed"));
+        let (out, added) = merge(existing, scanned, |i| if i.path.contains("gone") { Check::Gone } else { Check::Present(None) }, |i| !i.path.contains("claimed"), "2026-12-10T15:30:00-03:00");
         assert_eq!(added, 1);
         let paths: Vec<&str> = out.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(paths, vec!["~/s/new.png", "~/s/a.png", "~/old/kept-from-the-old-folder.png"], "sorted by time; a file from the old folder stays while owned; one another meeting owns now is dropped");
@@ -1386,7 +1538,7 @@ pub(crate) mod tests {
         std::fs::write(name(30), b"x").unwrap();
         let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
         assert_eq!(l.items.iter().map(|i| (i.id, i.at_s)).collect::<Vec<_>>(), vec![(3, 30.0), (2, 90.0)]);
-        assert!(store.screenshot_file(&m.id, 1).is_none(), "an old id addresses nothing");
+        assert!(store.screenshot_item(&m.id, 1).is_none(), "an old id addresses nothing");
         // a v1 file from a pre-release build: ids in list order on read, persisted on the next write
         let v1 = r#"{"version":1,"folder":"~/s","reviewed_at":null,"items":[
             {"path":"~/s/a.png","taken_at":"2026-12-10T14:01:00-03:00","source":"name","at_s":60,"place":"during","added_at":"x","choice":null},
@@ -1555,6 +1707,63 @@ pub(crate) mod tests {
             assert_eq!(file_state(&name(&shots, 60)), FileState::Gone);
             assert_eq!(refresh(&store, &moved, &m.id, now).unwrap().unwrap().items.len(), 1);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_keep_covers_the_reviewed_bytes_only() {
+        let root = temp_dir("fingerprint");
+        let shots = root.join("Screenshots");
+        let elsewhere = root.join("Elsewhere");
+        std::fs::create_dir_all(&shots).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        m.finished = true;
+        m.duration_s = 600.0;
+        m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&m).unwrap();
+        let name = |secs: i64| format!("Screenshot From {}.png", (start + Duration::seconds(secs)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"));
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        std::fs::write(shots.join(name(30)), png(&[("Comment", "invented slide")], &[])).unwrap();
+        // a link in the folder that leads out of it is not one of its pictures
+        std::fs::write(elsewhere.join(name(60)), png(&[], &[])).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join(name(60)), shots.join(name(60))).unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items.len(), 1, "the escaping link is skipped");
+        let fp = l.items[0].fingerprint.clone().unwrap();
+        assert_eq!(fp.sha256.len(), 64);
+        let rev = l.revision;
+        store.update_screenshots(&m.id, |x| x.map(|mut x| { apply_review(&mut x, rev, &[], "2026-12-10T15:00:00-03:00").unwrap(); x })).unwrap();
+        let kept = store.screenshots(&m.id).unwrap().items[0].clone();
+        assert_eq!(kept.choice, Some(Choice::Keep));
+        assert!(read_verified(&kept).is_ok(), "the reviewed bytes verify");
+        // touched but the same bytes: still the reviewed picture, the Keep stands
+        let same = std::fs::read(shots.join(name(30))).unwrap();
+        std::fs::write(shots.join(name(30)), &same).unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items[0].choice, Some(Choice::Keep));
+        // replaced with other bytes at the same path: not served or exported, and back in review
+        std::fs::write(shots.join(name(30)), png(&[("Comment", "a different picture")], &[])).unwrap();
+        assert_eq!(read_verified(&kept), Err(Unverified::Changed));
+        let later = (now + Duration::minutes(5)).to_rfc3339();
+        let l = refresh(&store, &cfg, &m.id, now + Duration::minutes(5)).unwrap().unwrap();
+        let i = &l.items[0];
+        assert_eq!((i.choice, i.added_at.as_str(), i.id), (None, later.as_str(), kept.id), "same id, choice cleared, new again");
+        assert_ne!(i.fingerprint.as_ref().unwrap().sha256, fp.sha256);
+        assert_eq!(review_pending(&l), 1, "the banner comes back for it");
+        assert!(read_verified(i).is_ok(), "the new bytes are what's listed now");
+        // an item whose path now resolves outside its folder is refused
+        std::fs::remove_file(shots.join(name(30))).unwrap();
+        std::fs::write(elsewhere.join("x.png"), std::fs::read(elsewhere.join(name(60))).unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("x.png"), shots.join(name(30))).unwrap();
+        assert_eq!(read_verified(i), Err(Unverified::OutsideFolder));
+        // never fingerprinted: refused
+        let mut bare = i.clone();
+        bare.fingerprint = None;
+        assert_eq!(read_verified(&bare), Err(Unverified::NoFingerprint));
         std::fs::remove_dir_all(root).unwrap();
     }
 

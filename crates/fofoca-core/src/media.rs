@@ -88,6 +88,18 @@ fn handle(stream: TcpStream, store: &Store, token: &str) -> std::io::Result<()> 
     if method != "GET" && method != "HEAD" {
         return status(&mut out, "405 Method Not Allowed");
     }
+    // Spec 027 D16: a screenshot is served from bytes read once and verified, never re-read.
+    if let Some(shot) = shot_route(token, path) {
+        let Some((bytes, kind)) = shot.and_then(|(id, item)| verified_shot(store, id, item)) else {
+            return status(&mut out, "404 Not Found");
+        };
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", bytes.len());
+        out.write_all(head.as_bytes())?;
+        if method == "GET" {
+            out.write_all(&bytes)?;
+        }
+        return out.flush();
+    }
     let Some((file, content_type)) = resolve(store, token, path) else {
         return status(&mut out, "404 Not Found");
     };
@@ -121,25 +133,36 @@ fn status(out: &mut TcpStream, code: &str) -> std::io::Result<()> {
     out.write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
 }
 
-/// `/<token>/<meeting-id>/<mic|call>.wav` or `/<token>/<meeting-id>/shot/<n>` → the file and its
-/// content type, if the token matches and the meeting has it.
+/// `Some(..)` when `path` is a screenshot route (`/<token>/<meeting>/shot/<item id>`), with the
+/// meeting and item when the token matches and the id is a number.
+fn shot_route<'a>(token: &str, path: &'a str) -> Option<Option<(&'a str, u64)>> {
+    let seg: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+    match seg[..] {
+        [t, id, "shot", n] => Some((t == token && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok().map(|n| (id, n))).flatten()),
+        _ => None,
+    }
+}
+
+/// The picture's verified bytes and content type (D16), or `None` (unknown id, refused file).
+fn verified_shot(store: &Store, id: &str, item: u64) -> Option<(Vec<u8>, &'static str)> {
+    let item = store.screenshot_item(id, item)?;
+    let kind = match crate::screenshots::file_of(&item).extension()?.to_string_lossy().to_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    Some((crate::screenshots::read_verified(&item).ok()?, kind))
+}
+
+/// `/<token>/<meeting-id>/<mic|call>.wav` → the file and its content type, if the token matches
+/// and the meeting has it.
 fn resolve(store: &Store, token: &str, path: &str) -> Option<(PathBuf, &'static str)> {
     let seg: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     if seg.first() != Some(&token) {
         return None;
     }
     match seg[1..] {
-        [id, "shot", n] if n.bytes().all(|b| b.is_ascii_digit()) => {
-            let file = store.screenshot_file(id, n.parse().ok()?)?;
-            let ext = file.extension()?.to_string_lossy().to_lowercase();
-            let kind = match ext.as_str() {
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "webp" => "image/webp",
-                _ => return None,
-            };
-            Some((file, kind))
-        }
         [id, name] => {
             let tracks = store.audio_tracks(id).ok()?;
             let file = match name {
@@ -200,7 +223,7 @@ mod tests {
         for name in ["listed.png", "listed.JPG", "unlisted.png", "notes.txt"] {
             std::fs::write(shots.join(name), &picture).unwrap();
         }
-        let item = |name: &str, place| Item { id: 0, path: shots.join(name).display().to_string(), taken_at: "t".into(), source: Source::Name, at_s: 0.0, place, added_at: "a".into(), choice: None, suggestion: None };
+        let item = |name: &str, place| Item { id: 0, path: shots.join(name).display().to_string(), folder: shots.display().to_string(), fingerprint: crate::screenshots::fingerprint(&shots.join(name)).ok(), taken_at: "t".into(), source: Source::Name, at_s: 0.0, place, added_at: "a".into(), choice: None, suggestion: None };
         let mut left_out = item("listed.JPG", Place::After);
         left_out.choice = Some(crate::screenshots::Choice::LeaveOut);
         let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![item("listed.png", Place::During), left_out, item("gone.png", Place::During), item("notes.txt", Place::During)] }.upgraded(); // ids 1..=4
@@ -227,6 +250,9 @@ mod tests {
         assert_eq!(fetch(&format!("{base}/{}/shot/1/extra", a.id)).0, 404);
         assert_eq!(fetch(&format!("{base}/{}/screenshots.json", a.id)).0, 404);
         assert_eq!(fetch(&server.shot_url(&a.id, 1).replace(&server.token, "0000")).0, 404, "wrong token");
+        // D16: other bytes at the listed path are not served
+        std::fs::write(shots.join("listed.png"), png(&[("Comment", "replaced")], &[])).unwrap();
+        assert_eq!(fetch(&server.shot_url(&a.id, 1)).0, 404, "changed since it was matched");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
