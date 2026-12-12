@@ -172,10 +172,14 @@ pub fn set_separate_mic(store: &Store, id: &str, on: bool) -> Result<()> {
         if let Some(why) = mic_unavailable(store, id)? {
             anyhow::bail!("Can't separate the voices on the mic: {why}.");
         }
+        store.update_meta(id, |m| m.separate_mic = true)?;
     } else {
+        // The choice first, then the cleanup: if a write fails partway, the mic is already off and
+        // the names are still there, and repeating this finishes the job. Never the other way
+        // round (names gone while the mic still says on).
+        store.update_meta(id, |m| m.separate_mic = false)?;
         drop_mic_voices(store, id)?;
     }
-    store.update_meta(id, |m| m.separate_mic = on)?;
     Ok(())
 }
 
@@ -202,6 +206,22 @@ fn drop_mic_voices(store: &Store, id: &str) -> Result<()> {
         store.save_speakers(id, &roster)?;
     }
     Ok(())
+}
+
+/// Write a speakers run's result. Each file is replaced atomically; the order makes a failure at
+/// any point recoverable by running again:
+/// 1. the mic choice, when the run turns it off: if this fails, nothing has changed;
+/// 2. the transcript, then 3. the speaker list: these drop the mic voices and their names, so they
+///    only happen once the choice already says off (never names gone while it still says on);
+/// 4. the step mark. A failure after 1 leaves the mic off with the old lines and names, which the
+///    next run (mic off) replaces the same way.
+fn publish_speakers(store: &Store, id: &str, segments: &[Segment], roster: &std::collections::BTreeMap<String, crate::model::SpeakerInfo>, turn_mic_off: bool) -> Result<()> {
+    if turn_mic_off {
+        store.update_meta(id, |m| m.separate_mic = false)?;
+    }
+    store.replace_transcript(id, segments)?;
+    store.save_speakers(id, roster)?;
+    mark_done(store, id, STEP_SPEAKERS)
 }
 
 /// Separate the voices on the call track (CPU), and on the mic track too when the meeting asks
@@ -246,14 +266,9 @@ pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepRe
     let mic_turns = mic_wav.as_deref().map(turns_of).transpose()?;
     let segments = speakers::assign(&store.base_transcript(id)?, &call_turns, mic_turns.as_deref());
     // With the mic off, the mic voices aren't on the new lines, so `roster` drops them and their
-    // names. The flag is cleared last: an interrupted run is simply repeated.
+    // names.
     let roster = speakers::roster(&segments, &store.speakers(id));
-    store.replace_transcript(id, &segments)?;
-    store.save_speakers(id, &roster)?;
-    if turn_mic_off {
-        store.update_meta(id, |m| m.separate_mic = false)?;
-    }
-    mark_done(store, id, STEP_SPEAKERS)?;
+    publish_speakers(store, id, &segments, &roster, turn_mic_off)?;
     let count = |prefix: &str| roster.keys().filter(|k| k.starts_with(prefix)).count();
     Ok(StepResult::Done {
         call: count(speakers::CALL_PREFIX),
@@ -372,6 +387,73 @@ mod tests {
         assert!(m.meta.separate_mic, "choice changed by a failed run");
         assert_eq!(m.speakers["m1"].name.as_deref(), Some("Bia"));
         assert_eq!(m.segments, segs);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Make the next atomic write of `file` (e.g. "meta.json") fail: its temp path is a directory.
+    fn break_write(store: &Store, id: &str, file: &str) -> std::path::PathBuf {
+        let tmp = store.dir(id).join(file).with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        tmp
+    }
+
+    /// A meeting with the mic separated, a named call voice and a named mic voice, and the result
+    /// of a run that turns the mic off (mic lines back to You, mic voice gone).
+    fn fallback_fixture(store: &Store) -> (String, Vec<Segment>, std::collections::BTreeMap<String, SpeakerInfo>) {
+        let id = meeting_with(store, false, true);
+        set_separate_mic(store, &id, true).unwrap();
+        store.replace_transcript(&id, &[line(0.0, Track::Call, "s1"), line(1.0, Track::You, "m1")]).unwrap();
+        let named = |n: &str| SpeakerInfo { name: Some(n.into()) };
+        store.save_speakers(&id, &[("s1".to_string(), named("Ana")), ("m1".to_string(), named("Bia"))].into()).unwrap();
+        let after = vec![line(0.0, Track::Call, "s1"), line(1.0, Track::You, speakers::YOU)];
+        let roster = speakers::roster(&after, &store.speakers(&id));
+        (id, after, roster)
+    }
+
+    #[test]
+    fn a_failed_publish_never_drops_names_while_the_mic_says_on() {
+        let (root, store) = scratch("publish");
+        // the choice can't be written: nothing changes
+        let (id, after, roster) = fallback_fixture(&store);
+        let before = store.load(&id).unwrap();
+        let tmp = break_write(&store, &id, "meta.json");
+        assert!(publish_speakers(&store, &id, &after, &roster, true).is_err());
+        let m = store.load(&id).unwrap();
+        assert!(m.meta.separate_mic);
+        assert_eq!((m.segments, m.speakers), (before.segments, before.speakers));
+        std::fs::remove_dir(&tmp).unwrap();
+
+        // the speaker list can't be written: the mic is off, the names are still there
+        let (id, after, roster) = fallback_fixture(&store);
+        let tmp = break_write(&store, &id, "speakers.json");
+        assert!(publish_speakers(&store, &id, &after, &roster, true).is_err());
+        let m = store.load(&id).unwrap();
+        assert!(!m.meta.separate_mic);
+        assert_eq!(m.speakers["m1"].name.as_deref(), Some("Bia"));
+        // running again finishes it
+        std::fs::remove_dir(&tmp).unwrap();
+        publish_speakers(&store, &id, &after, &roster, false).unwrap();
+        let m = store.load(&id).unwrap();
+        assert_eq!(m.speakers.keys().collect::<Vec<_>>(), ["s1"]);
+        assert_eq!(m.segments, after);
+        assert!(m.meta.steps_done.contains(&STEP_SPEAKERS.to_string()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_turn_off_keeps_names_and_a_retry_finishes_it() {
+        let (root, store) = scratch("off-fail");
+        let (id, _, _) = fallback_fixture(&store);
+        let tmp = break_write(&store, &id, "speakers.json");
+        assert!(set_separate_mic(&store, &id, false).is_err());
+        let m = store.load(&id).unwrap();
+        assert!(!m.meta.separate_mic, "the choice is written first");
+        assert_eq!(m.speakers["m1"].name.as_deref(), Some("Bia"), "names survive the failure");
+        std::fs::remove_dir(&tmp).unwrap();
+        set_separate_mic(&store, &id, false).unwrap();
+        let m = store.load(&id).unwrap();
+        assert_eq!(m.speakers.keys().collect::<Vec<_>>(), ["s1"]);
+        assert!(m.segments.iter().all(|s| s.speaker.as_deref() != Some("m1")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
