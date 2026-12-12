@@ -33,11 +33,13 @@ pub struct ShotView {
     pending: usize,
     /// The setting is on (with it off, the tab hides for meetings with nothing listed).
     enabled: bool,
+    /// How the scan behind this view went (D15); an incomplete one changed nothing.
+    scan: screenshots::ScanStatus,
 }
 
-fn view_of(state: &AppState, id: &str, list: Option<ShotList>) -> ShotView {
+fn view_of(state: &AppState, id: &str, list: Option<ShotList>, scan: screenshots::ScanStatus) -> ShotView {
     let enabled = state.cfg().screenshots.enabled;
-    let Some(list) = list else { return ShotView { revision: 0, items: Vec::new(), reviewed: false, pending: 0, enabled } };
+    let Some(list) = list else { return ShotView { revision: 0, items: Vec::new(), reviewed: false, pending: 0, enabled, scan } };
     let pending = screenshots::review_pending(&list);
     let reviewed = list.reviewed_at.is_some();
     let items = list
@@ -45,7 +47,7 @@ fn view_of(state: &AppState, id: &str, list: Option<ShotList>) -> ShotView {
         .into_iter()
         .map(|i| ShotItemView { id: i.id, url: state.media.shot_url(id, i.id), taken_at: i.taken_at, at_s: i.at_s, place: i.place, source: i.source, choice: i.choice, suggestion: i.suggestion })
         .collect();
-    ShotView { revision: list.revision, items, reviewed, pending, enabled }
+    ShotView { revision: list.revision, items, reviewed, pending, enabled, scan }
 }
 
 /// The meeting's screenshots, re-scanning the folder first (D5) when the setting, read now, is on
@@ -55,12 +57,12 @@ pub async fn meeting_screenshots(app: AppHandle, id: String) -> CmdResult<ShotVi
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let recording = state.session.lock().unwrap().as_ref().is_some_and(|s| s.meeting.id == id);
-        let list = if recording {
-            state.store.screenshots(&id)
+        let (list, scan) = if recording {
+            (state.store.screenshots(&id), screenshots::ScanStatus::Off)
         } else {
-            screenshots::refresh(&state.store, &state.cfg().screenshots, &id, chrono::Local::now().fixed_offset()).map_err(err)?
+            screenshots::refresh_status(&state.store, &state.cfg().screenshots, &id, chrono::Local::now().fixed_offset()).map_err(err)?
         };
-        Ok(view_of(&state, &id, list))
+        Ok(view_of(&state, &id, list, scan))
     })
     .await
     .map_err(err)?
@@ -90,7 +92,8 @@ fn change(state: &AppState, id: &str, f: impl FnOnce(&mut ShotList) -> Result<()
     if let Some(e) = refused {
         return Err(e);
     }
-    Ok(view_of(state, id, list))
+    // a choice doesn't scan: the view reports the scan as complete (nothing was skipped)
+    Ok(view_of(state, id, list, screenshots::ScanStatus::Complete))
 }
 
 /// Keep, leave out, or clear (`null`) one picture's choice, outside the review: the viewer's

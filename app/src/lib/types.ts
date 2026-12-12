@@ -93,7 +93,9 @@ export type ShotChoice = "keep" | "leave_out";
 /** Auto-triage (phase 2); always null in phase 1. */
 export interface ShotSuggestion { keep: boolean; reason: string; model: string; at: string }
 export interface ShotItem { id: number; url: string; taken_at: string; at_s: number; place: ShotPlace; source: ShotSource; choice: ShotChoice | null; suggestion: ShotSuggestion | null }
-export interface ShotView { revision: number; items: ShotItem[]; reviewed: boolean; pending: number; enabled: boolean }
+/** How the scan went (D15): an incomplete one changed nothing. */
+export type ShotScan = { state: "complete" } | { state: "incomplete"; reason: string } | { state: "off" };
+export interface ShotView { revision: number; items: ShotItem[]; reviewed: boolean; pending: number; enabled: boolean; scan: ShotScan }
 export interface ShotSettings { enabled: boolean; dir: string; default_dir: string; exists: boolean; count: number; newest: string | null }
 
 export interface ConfigView {
