@@ -533,8 +533,11 @@ are kept on Done.
   updated.
 - **D16:** the scan reuses a known fingerprint while size and mtime are unchanged, and re-hashes
   otherwise. Export re-scans first, so a picture replaced **before** the export is already back in
-  review. Unreviewed, it counts as kept (A2) and is exported with its new bytes, like any new
-  picture; the banner shows. "Changed since review — not exported" (`skipped_screenshots`, shown in
+  review. It's **held back** (`replaced_at`, `held_back()`): `kept()` in the core and the UI leaves
+  it out of the transcript, the replay panel, the ticks and the export until a new Keep or Leave
+  out, or Done. The review grid shows it with "Changed since your review". (The first build of this
+  round exported it as an ordinary unreviewed picture. Caught in self-review and fixed, with the
+  spec, in its own commit.) "Changed since review — not exported" (`skipped_screenshots`, shown in
   the export dialog) covers bytes that change between that re-scan and the copy. Items without a
   fingerprint (pre-release lists) are neither served nor exported until a scan fingerprints them.
 - **D5 / D6:** no `screenshots.json` is written for a meeting where nothing ever matched, and the
@@ -559,7 +562,7 @@ are kept on Done.
 ### What was measured and checked
 
 - `cargo test -p fofoca-core`: 120 passed, 4 ignored (3 need real models; the 4th is the second
-  writer process, which its test runs itself). `npm test`: 33 passed. Clippy and `svelte-check`
+  writer process, which its test runs itself). `npm test`: 34 passed. Clippy and `svelte-check`
   have no warnings. The second review round added tests for:
   - the press time through a late worker, a stop during a pause, and the legacy open pause;
   - the setting read at each folder read;
