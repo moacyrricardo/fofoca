@@ -183,6 +183,7 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       const it = l.items.find((i) => i.id === Number(args?.item));
       if (!it) throw new Error(`no_such_picture: picture ${args?.item} isn't listed for this meeting any more`);
       it.choice = (args?.choice as ShotChoice | null) ?? null;
+      if (it.choice) it.replaced = false; // a new choice covers the current bytes (D16)
       l.revision++;
       return shotView(String(args?.id)) as T;
     }
@@ -192,7 +193,7 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       const missing = drafts.find((d) => !l.items.some((i) => i.id === d.item));
       if (missing) throw new Error(`no_such_picture: picture ${missing.item} isn't listed for this meeting any more`);
       for (const d of drafts) l.items.find((i) => i.id === d.item)!.choice = d.choice;
-      l.items.forEach((i) => (i.choice ??= i.suggestion && !i.suggestion.keep ? "leave_out" : "keep"));
+      l.items.forEach((i) => { i.choice ??= i.suggestion && !i.suggestion.keep ? "leave_out" : "keep"; i.replaced = false; });
       l.reviewed_at = new Date().toISOString();
       l.revision++;
       return shotView(String(args?.id)) as T;
