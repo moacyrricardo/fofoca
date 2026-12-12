@@ -66,12 +66,27 @@ pub enum SessionEvent {
 
 pub type EventSink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
+/// Capture controls carry the wall-clock time (RFC 3339) read when they were pressed, before
+/// they're queued: the worker may handle them much later (busy transcribing or summarizing), and
+/// the meeting's times must not move with it (spec 027 D4).
 enum Command {
     Summarize,
-    Pause,
-    Resume,
-    Stop { summarize: bool },
+    Pause { at: String },
+    Resume { at: String },
+    Stop { summarize: bool, at: String },
     Discard,
+}
+
+/// Write the end of a recording into its meta: `ended_at` is Stop's press time, and a pause still
+/// open at Stop is closed at that same time, so the last stretch stays a pause (spec 027 D4).
+pub fn close_meeting(m: &mut MeetingMeta, duration_s: f64, ended_at: &str, processed: bool) {
+    m.duration_s = duration_s;
+    m.ended_at = Some(ended_at.to_string());
+    for p in m.pauses.iter_mut().filter(|p| p.to.is_none()) {
+        p.to = Some(ended_at.to_string());
+    }
+    m.finished = true;
+    m.processed = processed;
 }
 
 /// Below this many transcribed words a summary would only be invented — don't ask the LLM.
@@ -152,6 +167,7 @@ impl Session {
     /// Stop keeping audio until `resume` — takes effect immediately, even mid model swap.
     /// What was already captured is transcribed right away.
     pub fn pause(&self) {
+        let at = chrono::Local::now().to_rfc3339();
         {
             let mut p = self.shared.paused.lock().unwrap();
             if p.0.is_some() {
@@ -162,10 +178,11 @@ impl Session {
         for b in &self.buffers {
             b.set_discard(true);
         }
-        let _ = self.tx.send(Command::Pause);
+        let _ = self.tx.send(Command::Pause { at });
     }
 
     pub fn resume(&self) {
+        let at = chrono::Local::now().to_rfc3339();
         {
             let mut p = self.shared.paused.lock().unwrap();
             let Some(since) = p.0.take() else { return };
@@ -174,7 +191,7 @@ impl Session {
         for b in &self.buffers {
             b.set_discard(false);
         }
-        let _ = self.tx.send(Command::Resume);
+        let _ = self.tx.send(Command::Resume { at });
     }
 
     pub fn is_paused(&self) -> bool {
@@ -189,9 +206,10 @@ impl Session {
     /// Stop recording. Returns immediately; the session finishes transcription, writes the final
     /// summary if `summarize` (and enough was said), and emits `Finished`.
     pub fn stop(&self, summarize: bool) {
+        let at = chrono::Local::now().to_rfc3339();
         self.stop_capture();
         (self.emit)(SessionEvent::Stopping);
-        let _ = self.tx.send(Command::Stop { summarize });
+        let _ = self.tx.send(Command::Stop { summarize, at });
     }
 
     /// Stop recording and delete everything recorded so far. Emits `Discarded`.
@@ -267,7 +285,8 @@ struct Worker {
     pause_checked_at: usize,
     /// Meeting time of the last "summary so far" (for the automatic cadence, spec 015).
     last_summary_at: f64,
-    /// Wall-clock time Stop was asked for: the meeting's `ended_at` (spec 027).
+    /// Wall-clock time Stop was pressed (carried by the command): the meeting's `ended_at`
+    /// (spec 027 D4).
     stopped_at: Option<String>,
 }
 
@@ -297,17 +316,10 @@ impl Worker {
         let duration = self.offset_s;
         let processed = self.post_ok;
         let ended_at = self.stopped_at.clone().unwrap_or_else(|| chrono::Local::now().to_rfc3339());
-        match self.store.update_meta(&self.meeting.id, |m| {
-            m.duration_s = duration;
-            m.ended_at = Some(ended_at.clone());
-            m.finished = true;
-            m.processed = processed;
-        }) {
+        match self.store.update_meta(&self.meeting.id, |m| close_meeting(m, duration, &ended_at, processed)) {
             Ok(m) => self.meeting = m,
             Err(_) => {
-                self.meeting.duration_s = duration;
-                self.meeting.ended_at = Some(ended_at);
-                self.meeting.finished = true;
+                close_meeting(&mut self.meeting, duration, &ended_at, processed);
                 let _ = self.store.save_meta(&self.meeting);
             }
         }
@@ -353,20 +365,19 @@ impl Worker {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     Command::Summarize => pending_summary = true,
-                    Command::Pause => {
+                    Command::Pause { at } => {
                         // Capture is already discarding; what's buffered goes before the pause.
                         let buffered = self.mic.buffer.len().max(self.sys.buffer.len());
                         let at_s = self.offset_s + buffered as f64 / SAMPLE_RATE as f64;
                         flush = true;
-                        let pause = Pause { at_s, from: chrono::Local::now().to_rfc3339(), to: None };
+                        let pause = Pause { at_s, from: at, to: None };
                         self.update_meta(|m| m.pauses.push(pause));
                         (self.emit)(SessionEvent::Paused { at_s });
                     }
-                    Command::Resume => {
-                        let now = chrono::Local::now().to_rfc3339();
+                    Command::Resume { at } => {
                         self.update_meta(|m| {
                             if let Some(p) = m.pauses.last_mut().filter(|p| p.to.is_none()) {
-                                p.to = Some(now);
+                                p.to = Some(at);
                             }
                         });
                         (self.emit)(SessionEvent::Resumed { at_s: self.offset_s });
@@ -378,9 +389,9 @@ impl Worker {
                         let _ = sys_wav.finish();
                         return Ok(Outcome::Discarded);
                     }
-                    Command::Stop { summarize } if !stopping => {
+                    Command::Stop { summarize, at } if !stopping => {
                         stopping = true;
-                        self.stopped_at = Some(chrono::Local::now().to_rfc3339());
+                        self.stopped_at = Some(at);
                         final_summary = summarize;
                         self.mic.stop();
                         self.sys.stop();
@@ -679,6 +690,40 @@ pub(crate) fn tail_chars(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meta_at(started: &str, pauses: Vec<Pause>) -> MeetingMeta {
+        let store_dir = std::env::temp_dir().join(format!("fofoca-session-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store_dir);
+        let store = Store::new(&store_dir).unwrap();
+        let mut m = store.create(&StartInfo { started_at: Some(started.into()), ..Default::default() }).unwrap();
+        m.pauses = pauses;
+        let _ = std::fs::remove_dir_all(&store_dir);
+        m
+    }
+
+    #[test]
+    fn stop_keeps_the_pressed_time_even_when_the_worker_is_late() {
+        // Stop pressed at 14:30:00; the worker, busy with a summary, handles it at 14:31:10.
+        let (pressed, handled) = ("2026-12-10T14:30:00-03:00", "2026-12-10T14:31:10-03:00");
+        let cmd = Command::Stop { summarize: true, at: pressed.into() };
+        let Command::Stop { at, .. } = cmd else { unreachable!() };
+        let mut m = meta_at("2026-12-10T14:00:00-03:00", vec![]);
+        close_meeting(&mut m, 1800.0, &at, true);
+        assert_eq!(m.ended_at.as_deref(), Some(pressed));
+        assert_ne!(m.ended_at.as_deref(), Some(handled));
+        assert!(m.finished && m.processed);
+    }
+
+    #[test]
+    fn stop_during_a_pause_closes_it_at_the_stop_time() {
+        let open = Pause { at_s: 1500.0, from: "2026-12-10T14:25:00-03:00".into(), to: None };
+        let mut m = meta_at("2026-12-10T14:00:00-03:00", vec![open]);
+        close_meeting(&mut m, 1500.0, "2026-12-10T14:31:00-03:00", false);
+        assert_eq!(m.pauses[0].to.as_deref(), Some("2026-12-10T14:31:00-03:00"));
+        let w = |s: &str| crate::screenshots::meeting_time(&m, chrono::DateTime::parse_from_rfc3339(s).unwrap());
+        assert_eq!(w("2026-12-10T14:28:00-03:00"), None, "inside the last pause: not matched");
+        assert_eq!(w("2026-12-10T14:32:00-03:00").map(|p| p.place), Some(crate::screenshots::Place::After), "the after-margin starts at Stop");
+    }
 
     #[test]
     fn tail_is_char_safe() {
