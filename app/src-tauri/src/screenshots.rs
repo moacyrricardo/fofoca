@@ -20,6 +20,9 @@ pub struct ShotItemView {
     choice: Option<Choice>,
     /// Phase 2 (D12); always `null` until auto-triage is built.
     suggestion: Option<Suggestion>,
+    /// The file was replaced since it was first seen and isn't chosen again yet (D16): shown only
+    /// in the review grid.
+    replaced: bool,
 }
 
 #[derive(Serialize)]
@@ -45,7 +48,10 @@ fn view_of(state: &AppState, id: &str, list: Option<ShotList>, scan: screenshots
     let items = list
         .items
         .into_iter()
-        .map(|i| ShotItemView { id: i.id, url: state.media.shot_url(id, i.id), taken_at: i.taken_at, at_s: i.at_s, place: i.place, source: i.source, choice: i.choice, suggestion: i.suggestion })
+        .map(|i| {
+            let replaced = screenshots::held_back(&i);
+            ShotItemView { id: i.id, url: state.media.shot_url(id, i.id), taken_at: i.taken_at, at_s: i.at_s, place: i.place, source: i.source, choice: i.choice, suggestion: i.suggestion, replaced }
+        })
         .collect();
     ShotView { revision: list.revision, items, reviewed, pending, enabled, scan }
 }

@@ -20,9 +20,10 @@ export function label(i: Placed): string {
 /** Left out by the user's choice (or "Not part of this call"). Suggestions never hide anything (A2). */
 export const isOut = (i: Pick<ShotItem, "choice">): boolean => i.choice === "leave_out";
 
-/** What the transcript, the panel and the ticks show: everything not left out (A7). */
-export function kept<T extends Pick<ShotItem, "choice">>(items: T[]): T[] {
-  return items.filter((i) => !isOut(i));
+/** What the transcript, the panel and the ticks show: everything not left out (A7), except a
+ *  replaced file that wasn't chosen again (D16). */
+export function kept<T extends Pick<ShotItem, "choice"> & { replaced?: boolean }>(items: T[]): T[] {
+  return items.filter((i) => !isOut(i) && !i.replaced);
 }
 
 export interface Inline<T> {

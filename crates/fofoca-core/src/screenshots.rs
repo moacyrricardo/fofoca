@@ -103,6 +103,10 @@ pub struct Item {
     pub choice: Option<Choice>,
     #[serde(default)]
     pub suggestion: Option<Suggestion>,
+    /// RFC 3339 time a scan found other bytes at this path (D16). Until the user chooses again,
+    /// the picture is shown only in the review grid: never inline, in replay or in an export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_at: Option<String>,
 }
 
 /// A file's identity for D16: a Keep covers these exact bytes.
@@ -264,6 +268,9 @@ pub fn set_choice(list: &mut ShotList, revision: u64, id: u64, choice: Option<Ch
     }
     let item = list.items.iter_mut().find(|i| i.id == id).ok_or(Refused::NoSuchPicture(id))?;
     item.choice = choice;
+    if choice.is_some() {
+        item.replaced_at = None;
+    }
     Ok(())
 }
 
@@ -714,7 +721,7 @@ pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[Meet
             Some(k) if k.size == m.len() && k.mtime_ns == mtime_ns(&m) => k.clone(),
             _ => fingerprint(&path).ok()?,
         };
-        let item = Item { id: 0, path: tilde, folder: folder.clone(), fingerprint: Some(fp), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None };
+        let item = Item { id: 0, path: tilde, folder: folder.clone(), fingerprint: Some(fp), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None, replaced_at: None };
         found.push((t, item));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
@@ -763,6 +770,10 @@ pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, check: impl Fn(&Item) -> C
             if !same_bytes {
                 i.choice = None;
                 i.added_at = now.into();
+                // a file seen before: held back until reviewed again (a brand-new picture isn't)
+                if i.fingerprint.is_some() {
+                    i.replaced_at = Some(now.into());
+                }
             }
             i.fingerprint = Some(fp);
         }
@@ -805,7 +816,11 @@ pub fn review_pending(list: &ShotList) -> usize {
 
 /// Done (D7, A2): each picture without a choice takes the suggestion, or is kept without one.
 pub fn finish_review(list: &mut ShotList, now: &str) {
-    for i in list.items.iter_mut().filter(|i| i.choice.is_none()) {
+    for i in list.items.iter_mut() {
+        i.replaced_at = None; // Done covers every picture in the grid, replaced ones included
+        if i.choice.is_some() {
+            continue;
+        }
         i.choice = Some(match &i.suggestion {
             Some(s) if !s.keep => Choice::LeaveOut,
             _ => Choice::Keep,
@@ -814,9 +829,15 @@ pub fn finish_review(list: &mut ShotList, now: &str) {
     list.reviewed_at = Some(now.into());
 }
 
-/// Pictures shown with the meeting: everything not left out (unreviewed ones count as kept).
+/// Pictures shown with the meeting: everything not left out (unreviewed ones count as kept), except
+/// a picture whose file was replaced after it was first seen, until it's chosen again (D16).
 pub fn kept(list: &ShotList) -> impl Iterator<Item = &Item> {
-    list.items.iter().filter(|i| i.choice != Some(Choice::LeaveOut))
+    list.items.iter().filter(|i| i.choice != Some(Choice::LeaveOut) && !held_back(i))
+}
+
+/// A replaced file not chosen again yet (D16): only the review grid shows it.
+pub fn held_back(i: &Item) -> bool {
+    i.choice.is_none() && i.replaced_at.is_some()
 }
 
 /// The file an item points at.
@@ -1320,7 +1341,7 @@ pub(crate) mod tests {
     }
 
     fn item(path: &str, taken: &str, added: &str, choice: Option<Choice>) -> Item {
-        Item { id: 0, path: path.into(), folder: String::new(), fingerprint: None, taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None }
+        Item { id: 0, path: path.into(), folder: String::new(), fingerprint: None, taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None, replaced_at: None }
     }
 
     #[test]
@@ -1755,6 +1776,16 @@ pub(crate) mod tests {
         assert_ne!(i.fingerprint.as_ref().unwrap().sha256, fp.sha256);
         assert_eq!(review_pending(&l), 1, "the banner comes back for it");
         assert!(read_verified(i).is_ok(), "the new bytes are what's listed now");
+        // held back until chosen again: only the review grid shows it; never inline, replay or export
+        assert!(held_back(i) && super::kept(&l).next().is_none(), "the replaced picture isn't shown as kept");
+        let mut chosen = l.clone();
+        let r = chosen.revision;
+        set_choice(&mut chosen, r, i.id, Some(Choice::Keep)).unwrap();
+        assert!(!held_back(&chosen.items[0]) && super::kept(&chosen).count() == 1, "a new Keep covers the new bytes");
+        let mut done = l.clone();
+        let r = done.revision;
+        apply_review(&mut done, r, &[], "2026-12-10T16:00:00-03:00").unwrap();
+        assert_eq!((done.items[0].choice, done.items[0].replaced_at.as_deref()), (Some(Choice::Keep), None), "Done covers it too");
         // an item whose path now resolves outside its folder is refused
         std::fs::remove_file(shots.join(name(30))).unwrap();
         std::fs::write(elsewhere.join("x.png"), std::fs::read(elsewhere.join(name(60))).unwrap()).unwrap();

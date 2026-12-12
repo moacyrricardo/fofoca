@@ -117,3 +117,11 @@ test("the review is a draft: nothing hidden before Done, applied whole at Done (
   // after a reload (stale Done, a re-scan): entries for pictures still listed survive
   assert.deepEqual(draftAfterReload({ 1: "leave_out", 4: "keep", 99: "keep" }, items), { 1: "leave_out", 4: "keep" });
 });
+
+test("a replaced picture not chosen again is held back everywhere but the review grid (D16)", () => {
+  const replaced: ShotItem = { ...shot(7, 700), replaced: true };
+  const list = [shot(6, 600), replaced];
+  assert.deepEqual(kept(list).map((s) => s.id), [6], "not inline, in replay or ticks");
+  assert.deepEqual(viewerList(list, true).map((s) => s.id), [6, 7], "the review grid and its viewer still show it");
+  assert.deepEqual(kept([shot(6, 600), { ...replaced, choice: "keep", replaced: false }]).map((s) => s.id), [6, 7], "a new Keep shows it again");
+});

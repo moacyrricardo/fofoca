@@ -49,7 +49,7 @@
             <button class="k" class:on={c === "keep"} onclick={() => onchoose(s.id, "keep")}>✓ Keep</button>
             <button class="o" class:on={c === "leave_out"} onclick={() => onchoose(s.id, "leave_out")}>✕ Leave out</button>
           </div>
-          {#if c}<span class="chosen you">Your choice{#if c !== s.choice}{" "}(not applied yet){/if}</span>{:else}<span class="chosen">Not chosen yet — kept unless you leave it out</span>{/if}
+          {#if c}<span class="chosen you">Your choice{#if c !== s.choice}{" "}(not applied yet){/if}</span>{:else if s.replaced}<span class="chosen">Changed since your review — shown again once you choose</span>{:else}<span class="chosen">Not chosen yet — kept unless you leave it out</span>{/if}
         </div>
       </div>
     {/each}
