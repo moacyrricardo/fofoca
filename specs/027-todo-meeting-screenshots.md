@@ -69,8 +69,8 @@ read, plus the PNG header's text keys; no picture was opened.
 - **D2 · Window: 1 min before `started_at` to 3 min after `ended_at`.** It's fixed, not a setting.
   Matches in the margins are tagged **just before** / **just after** and placed at 00:00 / at the
   end. Screenshots **taken while paused are not matched**, like the dropped audio.
-  - **Back-to-back meetings:** a file in one meeting's core window and another's margin belongs to
-    the core match. In two margins, it goes to the nearer meeting.
+  - **Back-to-back meetings:** one arbiter decides which meeting owns a picture (D13). A core
+    match beats a margin match, and in two margins the nearer meeting wins.
   - **Files:** `.png`, `.jpg`/`.jpeg`, `.webp` directly in the folder (not recursive). Hidden files
     are skipped.
   - **Imports (012) are not matched.**
@@ -78,19 +78,37 @@ read, plus the PNG header's text keys; no picture was opened.
   `at_s = (t − started_at) − Σ(to − from)` over pauses that ended before `t`, clamped to
   `[0, duration_s]`. Spec 021's wall → meeting map replaces its body when it lands. Nothing else
   computes screenshot times.
-- **D4 · `ended_at`** (RFC 3339) is added to `MeetingMeta` and set at stop. For older meetings it's
-  derived as `started_at + duration_s + Σ pause lengths`.
-- **D5 · When:** scan **at stop** (in the session's finish path, before `Finished`) and **re-scan
-  each time the meeting is opened**. The re-scan adds the after-margin and later files, and drops
-  files that are gone. There's no live file watching. A scan is a `readdir` plus `stat`, and a header
-  read only for names that don't parse. It runs off the UI thread.
+- **D4 · Wall-clock times come from the moment a control is pressed.**
+  - **New recordings:** Stop, Pause and Resume each carry the wall-clock time read when the user
+    pressed them (in the command handler, before the command is queued). The session stores *that*
+    time. It never stores the time the capture worker handled the command, so a worker busy with
+    transcription or a summary can't stretch the window. `ended_at` (RFC 3339, new in
+    `MeetingMeta`) is Stop's time.
+  - **Stop while paused:** the open pause is closed at Stop's time (`to = ended_at`). So the
+    meeting's last stretch is a pause: pictures in it aren't matched, and the after-margin starts at
+    `ended_at`.
+  - **Legacy meetings** (no `ended_at`), conservative:
+    - **all pauses closed:** the end is `started_at + duration_s + Σ pause lengths`;
+    - **ended inside an open pause** (`to` missing): the true stop time is unknowable, so matching
+      **stops at that pause's `from`**. Nothing after it is matched: no pause, no after-margin.
+- **D5 · When:** scan **at stop** (in the session's finish path, after `ended_at` and `finished`
+  are written, before `Finished`), and **re-scan each time the meeting is opened** and before an
+  export.
+  - The re-scan adds the after-margin and later files, re-checks ownership (D13) and files (D15,
+    D16).
+  - **The setting is read at the moment of each automatic folder read**, from the live config, not
+    a copy taken at session start. When it's off, no folder is read: not at stop, not on open, not
+    for the Settings status line.
+  - There's no live file watching. A scan is a `readdir` plus `stat`, a header read only for names
+    that don't parse, and a hash of new or changed files (D16). It runs off the UI thread, under the
+    meeting's lock (D14).
 
 ### Storage
 
 - **D6 · Reference in place; never copy, move or delete the user's screenshots.** The only copy is
   an export (D11). `<meeting>/screenshots.json` holds the list and the user's choices (format in
-  Implementation). A file that's gone at a re-scan is dropped from the list. Audio retention (011)
-  doesn't touch it.
+  Implementation). An item leaves the list only by the rules of D13 (another meeting owns it) and
+  D15 (its file is confirmed gone). Audio retention (011) doesn't touch it.
 
 ### Review, viewing and replay (the mock's A1–A3, A5–A7)
 
@@ -100,10 +118,23 @@ read, plus the PNG header's text keys; no picture was opened.
     **Screenshots tab in review mode**. The tab keeps a **Review again** button. If a re-scan adds
     pictures after review, the banner returns for the new ones.
   - **Review mode:** a grid with **✓ Keep / ✕ Leave out** per picture, **Keep all** and **Done**.
-    A summary line reads "*k* keep · *o* leave out · *n* not chosen yet".
-  - **A2:** **before Done nothing is hidden.** Unreviewed pictures show everywhere, as kept.
-    **Done applies the choices, and pictures the user didn't touch take the triage suggestion**
-    (phase 2). Without a suggestion they're kept. **Keep all** marks every picture Keep.
+    A summary line reads "*k* keep · *o* leave out · *n* not chosen yet · Changes apply when you
+    press Done."
+  - **A2, the review is a draft:**
+    - Keep, Leave out and Keep all change a **draft** held by the meeting page. Nothing is written
+      and **nothing is hidden** before Done. The transcript, replay panel, ticks and kept grid keep
+      showing the saved choices, and unreviewed pictures show as kept.
+    - **Done applies the whole draft in one write** (D14). Drafted pictures take their drafted
+      choice. Pictures the user didn't touch take the triage suggestion (phase 2), or Keep without
+      one. `reviewed_at` is set in the same write.
+    - **Leaving review:** switching tabs on the meeting page keeps the draft, and coming back shows
+      it. Leaving the meeting page or closing the app discards it. Nothing was written, so nothing
+      changes.
+    - **Reopening** (Review again, or the banner after new pictures): the draft starts from the
+      saved choices.
+    - **If the list changed meanwhile** (a re-scan; Done gets "stale", D14): the page reloads the
+      list. It keeps the draft for pictures still present, drops it for pictures that are gone, and
+      asks the user to press Done again.
   - **A3:** a suggestion is drawn **dashed** (a dashed note with the reason, and a dashed outline
     on the suggested button). The user's choice is a **filled** button (teal Keep, coral Leave out)
     with "Your choice" under it, plus "— differs from the suggestion" when it does. The choice always
@@ -114,8 +145,9 @@ read, plus the PNG header's text keys; no picture was opened.
   meeting time and its tag, "taken 2:09 PM", "*i* of *n*", prev/next (← →, Esc), the time-source
   line, **Show in transcript** (jumps to the first line at or after that time) and **✕ Not part of
   this call**. In the viewer that's **↩ Put back** for a picture already left out. Leaving one out
-  outside review is immediate, with a toast: "Left out of this meeting — the file stays in its
-  folder. **Undo**".
+  outside review is immediate: one revisioned write (D14), then a toast "Left out of this meeting —
+  the file stays in its folder. **Undo**" (another write). **Inside review mode the viewer edits the
+  draft** (A2) like the grid buttons, and nothing is written.
 - **D9 · Transcript and replay (A5–A7).**
   - **Inline rows:** each kept screenshot sits in a row before the first line at or after its
     meeting time: a 96×60 thumbnail and "📷 09:45", styled like the pause marker. "just before" goes
@@ -135,8 +167,11 @@ read, plus the PNG header's text keys; no picture was opened.
   - **"Add screenshots taken during a meeting"**, **on by default**.
   - **Folder**, default `~/Pictures/Screenshots`, with **Choose folder…** (native picker) and
     **Use the default** (shown only when it differs).
-  - A status line: "*N* pictures in this folder · newest …", "Folder not found — …" or the off
-    text. A changed folder applies to meetings opened from then on; matched items keep their paths.
+  - A status line: "*N* pictures in this folder · newest …", "Folder not found — …",
+    "Folder can't be read — …" or the off text.
+  - **A changed folder** applies to scans from then on. Items already matched keep their path and
+    their own recorded folder, and are re-checked file by file (D15). The change never removes an
+    item by itself.
   - With the setting off, no scan runs and the tab is hidden for meetings without
     `screenshots.json`. Existing lists stay.
 - **D11 · Export (023): a "Screenshots" part.** Kept pictures are copied into `screenshots/`:
@@ -147,6 +182,93 @@ read, plus the PNG header's text keys; no picture was opened.
 
   This adds a row to the existing 023 dialog in the style of its Audio row. It isn't drawn in the
   027 mock.
+
+### Ownership, identity and integrity (concurrency-safe by construction)
+
+- **D13 · One arbiter decides who owns a picture.**
+  - **Arbiter:** `owner(t, candidates) -> Option<(meeting, Placement)>` is the only place meetings
+    are compared. It runs inside every scan of every meeting, on the full candidate set read under
+    that meeting's lock.
+  - **Candidates:**
+    - every finished, non-imported meeting (with its D4 window);
+    - plus the one meeting **recording now** (D17), whose window is "from its start on", with its
+      own 1-min before-margin. Its pauses so far count. An open pause covers everything after its
+      `from`, so nobody gets those pictures yet.
+    - Other meetings' `meta.json` are read without their locks. Meta writes are whole-file atomic
+      replaces, so a read sees one consistent version.
+    - Unfinished meetings that aren't recording (a crash) are not candidates.
+  - **Claims for `t`:**
+    - **core:** inside a meeting's window, at or after its start and at or before its end. If `t`
+      falls in one of that meeting's pauses, the claim is still a core claim, but it yields no item:
+      nobody gets the picture;
+    - **margin:** within 1 min before a start or 3 min after an end, at a distance in seconds.
+  - **Ranking:** core beats margin. Between margins, the smaller distance wins. Exact ties (also
+    two overlapping cores) go to the earlier `started_at`, then the smaller meeting id. So the order
+    is total, and exactly one meeting, or nobody, owns each picture.
+  - **A meeting's list holds only pictures it owns.** Every scan re-checks ownership of all its
+    items, not just new files. An item now owned by another meeting is removed **with its choice**,
+    even a reviewed Keep or Leave out. Examples: a later meeting's core covers it, or a nearer margin
+    appears. The choice was about a picture of the other call. The other meeting picks it up,
+    unreviewed, at its own next scan.
+  - **Both opening orders converge.**
+    - **A opened first:** A may list a margin picture while B doesn't exist yet. Once B is recording
+      or finished, A's next scan drops it, and opening and export both scan first. B's scan adds it.
+    - **B scanned first:** A never adds it.
+    - Either way, once both have been scanned after B started, the result is the same.
+  - **Ownership removals need a complete candidate set.** If any meeting's `meta.json` can't be
+    read during the scan, nothing is removed or added for ownership reasons (D15).
+- **D14 · Stable identity, revisions and one writer at a time.**
+  - **Identity:** each item gets an `id` (u64) from the list's `next_id` when it's added. Ids are
+    **never reused** within a meeting. A file that leaves and comes back gets a new id. URLs,
+    commands and the UI address pictures by `(meeting id, item id)`, never by list position.
+  - **Revisions:** every write increments the list's `revision`. Commands that change choices
+    (a choice outside review, Undo, Put back, Done) carry the revision the UI last loaded.
+    - A different current revision → **`stale`**, and nothing is written.
+    - An id that isn't in the list → **`no such picture`**, and nothing is written.
+    - So an old viewer can't act on a neighbour, and a stale command can't overwrite newer state.
+  - **Serialization:** every read-modify-write of `screenshots.json` holds an exclusive advisory
+    lock (`flock`) on `<meeting>/screenshots.lock` from before the read until after the rename. That
+    covers scan + merge (folder read included), a choice, and Done. The lock is shared by every
+    process (app and CLI). Waiting is bounded (10 s, then an error with nothing written).
+  - **Atomic replace:** the new list goes to a **unique** temp file in the meeting folder (pid and a
+    random suffix), is fsynced, then renamed over `screenshots.json`. A reader without the lock sees
+    the old or the new file, never a partial one.
+- **D15 · An incomplete scan changes nothing; deletion must be confirmed.**
+  - **Complete scan:** the folder is a readable directory, every entry was listed and stat'd without
+    error, and every candidate meeting was read (D13). Anything else is **incomplete**: the list is
+    left exactly as it is (no additions, removals or ownership changes), and the status says why
+    ("Folder can't be read", "Folder not found").
+  - **Confirmed gone:** `stat` on the item's own path says *not found* **and** its parent directory
+    can be listed. Only then is the item (and its choice) removed. Unmounted, permission-denied or
+    erroring paths keep the item.
+  - **Items from a previous folder** are re-checked one by one by their own path, with the same
+    rules and D16. A folder change never removes anything by itself.
+- **D16 · A Keep authorizes the reviewed file only.**
+  - **Fingerprint:** each item records a fingerprint `{size, mtime_ns, sha256}` of the file's bytes
+    when it's added, and its own **`folder`** (the canonical directory it was matched in).
+  - **Changed content:** each scan compares size and mtime, and re-hashes when they differ. A
+    different hash means the file was replaced. The item takes the new fingerprint, **its choice is
+    cleared**, and `added_at = now`. So it's back in review and the banner returns. Before review it
+    shows as kept, like any new picture (A2).
+  - **Serving and export verify the bytes.** They open the path and refuse it when:
+    - its canonical path's parent isn't the item's recorded folder (a symlink or `..` escaping it);
+    - it isn't a regular file;
+    - it's larger than 32 MB.
+
+    Otherwise they **read the bytes once**, hash them, and compare with the recorded sha256. A
+    mismatch gives a 404, or for export "changed since review — not exported" with that picture
+    skipped. **The verified bytes are the ones sent or written**, with no second read, so a swap
+    between check and use can't slip through.
+  - **The scan** skips candidates that are symlinks resolving outside the folder.
+- **D17 · "Recording now" is a held lock, not a flag in `meta.json`.**
+  - **The lock:** the recording session takes an exclusive `flock` on `<meeting>/recording.lock`
+    when it creates the meeting. It holds the lock until it has written `ended_at` and `finished`,
+    and only then releases it. The kernel releases it if the process dies.
+  - **The probe:** "is meeting M recording now?" means M is unfinished and a non-blocking lock
+    attempt on its `recording.lock` fails. A missing file means no.
+  - **Results:** a crashed or stopped recording can never claim later pictures. The probe gives the
+    same answer to the app and the CLI. Between the stop write and the release, the meeting already
+    counts as finished, so the probe isn't needed.
 
 ### Phase 2: auto-triage (A4, A8) — built only after the bake-off
 
@@ -205,20 +327,29 @@ read, plus the PNG header's text keys; no picture was opened.
 - **`screenshots.rs`** (new; pure functions with unit tests):
   - `taken_at(path) -> Option<(DateTime<FixedOffset>, Source)>`: D1, with a minimal PNG chunk
     reader (signature, chunk walk to `IDAT`, `tEXt` key `Creation Time`). No new crate.
-  - `meeting_time(meta, t) -> Option<Placement { at_s, place: Before|During|After }>`: D2–D4.
-    Returns `None` in a pause or outside the window.
-  - `scan(dir, meta) -> Vec<Item>`; `merge(existing, scanned) -> (Vec<Item>, added)`. The merge
-    keeps choices and suggestions, drops gone files and appends new ones with `added_at`.
+  - `meeting_time(meta, t) -> Option<Placement { at_s, place: Before|During|After }>`: D2–D4,
+    including the legacy open-pause rule. Returns `None` in a pause or outside the window.
+  - `owner(t, candidates) -> Option<(MeetingId, Placement)>`: D13. It's pure, with a total order.
+  - `scan(dir, meta, candidates) -> Scan { complete: bool, items }`. It keeps a file only if
+    `owner` is `meta`.
+  - `merge(existing, scan, check) -> Merged`. It applies D13, D15 and D16, and is pure given the
+    `check` results for each existing item's path (`Present(fingerprint) | Gone | Unknown`).
   - `review_pending(list) -> usize`: items without a choice that were never reviewed, i.e. all of
     them when `reviewed_at` is unset, otherwise those added after it.
-  - `finish_review(list, now)`: D7 A2. Each item without a choice takes `suggestion.keep`, else
-    keep. Sets `reviewed_at`.
+  - `apply_review(list, revision, drafts: {id → choice}, now) -> Result<(), Stale|NoSuchPicture>`:
+    D7 A2 in one step.
+  - `set_choice(list, revision, id, choice)`: the same errors.
   - `kept(list)`: items whose effective choice isn't leave-out (unreviewed counts as kept).
+  - `read_verified(item) -> Result<Vec<u8>, Refused>`: D16, used by both media and export.
 - **`screenshots.json`** (meeting folder):
 
   ```json
-  { "version": 1, "folder": "~/Pictures/Screenshots", "reviewed_at": null,
-    "items": [ { "path": "~/Pictures/Screenshots/Screenshot From 2026-12-10 14-09-45.png",
+  { "version": 2, "revision": 7, "next_id": 4, "folder": "~/Pictures/Screenshots",
+    "reviewed_at": null,
+    "items": [ { "id": 3, "path": "~/Pictures/Screenshots/Screenshot From 2026-12-10 14-09-45.png",
+                 "folder": "~/Pictures/Screenshots",
+                 "fingerprint": { "size": 148213, "mtime_ns": 1797000000000000000,
+                                  "sha256": "9f…" },
                  "taken_at": "2026-12-10T14:09:45-03:00", "source": "name",
                  "at_s": 585.0, "place": "during", "added_at": "2026-12-10T14:32:10-03:00",
                  "choice": null, "suggestion": null } ] }
@@ -228,29 +359,48 @@ read, plus the PNG header's text keys; no picture was opened.
   - `choice`: `null` | `"keep"` | `"leave_out"`.
   - `suggestion` (phase 2): `{ "keep": bool, "reason": str, "model": str, "at": str }`.
   - Paths are stored with `~` collapsed (as `config.rs` does for the export folder).
-  - No image data, no thumbnails, no content-derived fields in phase 1.
-- **`model.rs`**: `MeetingMeta.ended_at: Option<String>`. **`session.rs`** sets it at stop, then
-  runs the scan if enabled (D5).
-- **`store.rs`**: `screenshots(id) -> Option<ShotList>` and `save_screenshots(id, &ShotList)`
-  (atomic write, like `save_meta`).
+  - No image data and no thumbnails. The only content-derived field is the sha256 (D16).
+  - A version-1 file (from a pre-release build) is upgraded on its first locked write: ids are
+    assigned in list order and the fingerprints computed. Any item whose file can't be
+    fingerprinted keeps its row with `fingerprint: null`. It isn't served or exported until a scan
+    fingerprints it, and it then goes back to review.
+- **`model.rs`**: `MeetingMeta.ended_at: Option<String>`.
+- **`session.rs`** (D4, D17):
+  - `Command::Stop { at }`, `Pause { at }` and `Resume { at }` carry the press time;
+  - takes `recording.lock` at creation and releases it after the stop write;
+  - runs the stop scan with the setting read then (D5).
+
+  The session gets a config **provider** (a closure that reads the live config: the app's
+  `RwLock`, or the config file for the CLI), not a copy.
+- **`store.rs`**:
+  - `screenshots(id) -> Option<ShotList>` (an unlocked read: always a whole file);
+  - `update_screenshots(id, f)`: the `flock` read-modify-write with a unique temp file (D14);
+  - `recording_now(id) -> bool`, the D17 probe.
+
+  `flock` comes from `libc`, already a dependency.
 - **`config.rs`**: `[screenshots] enabled = true`, `dir = "~/Pictures/Screenshots"`, written with
   `toml_edit` like `[audio]`. Phase 2 adds `suggest = false`.
-- **`media.rs`**: `/<token>/<id>/shot/<n>` serves item `n` of that meeting's `screenshots.json`
-  when the file exists, with `Content-Type` from the extension (`image/png|jpeg|webp`). It's
-  resolved through the `Store` like the audio. Leave-out items are served too (the review grid and
-  Put back need them); the UI decides what to show.
-- **`export.rs`** (023): the `screenshots` part (D11). `PartsAvailability` gets `screenshots_kept`.
-  Image links go into `transcript_md`.
+- **`media.rs`**: `/<token>/<meeting>/shot/<item id>` serves the item with that id through
+  `read_verified` (D16), with `Content-Type` from the extension (`image/png|jpeg|webp`). Unknown
+  ids and refused files give a 404. Leave-out items are served too (the review grid and Put back
+  need them); the UI decides what to show.
+- **`export.rs`** (023): the `screenshots` part (D11). It re-scans first (D5) and copies the
+  verified bytes. A refused picture is skipped and reported. `PartsAvailability` gets
+  `screenshots_kept`. Image links go into `transcript_md`.
 - **CLI**: `fofoca-cli screenshots <id> [--rescan] [--json]` prints counts, times, sources and
   choices (no paths unless `--json`). `fofoca-cli export … --parts …,screenshots`.
 
 ### Tauri (`app/src-tauri`)
 
-- `meeting_screenshots(id) -> ShotView { items: [{ n, url, taken_at, at_s, place, source, choice,
-  suggestion }], reviewed: bool, pending: usize }`. It re-scans and merges first (D5), only when the
-  setting is on and the meeting isn't recording.
-- `set_screenshot_choice(id, n, choice: Option<"keep"|"leave_out">) -> ShotView`;
-  `keep_all_screenshots(id)`; `finish_screenshot_review(id)`.
+- `meeting_screenshots(id) -> ShotView { revision, items: [{ id, url, taken_at, at_s, place,
+  source, choice, suggestion }], reviewed: bool, pending: usize, scan: "complete" | "incomplete" |
+  "off" }`.
+  - It re-scans and merges first (D5), only when the setting (read now) is on and the meeting isn't
+    recording.
+  - Errors are typed: `stale` and `no_such_picture` (D14).
+- `set_screenshot_choice(id, item, choice: Option<"keep"|"leave_out">, revision) -> ShotView`:
+  outside review, Undo and Put back.
+- `apply_screenshot_review(id, revision, drafts: [{ item, choice }]) -> ShotView`: Done.
 - `screenshot_settings() -> { enabled, dir, default_dir, exists, count, newest }`;
   `set_screenshot_settings(enabled, dir)`.
 - **The folder picker:** `pick_export_folder` is generalized to `pick_folder(start)`, and the
@@ -263,8 +413,9 @@ read, plus the PNG header's text keys; no picture was opened.
   - `placeInline(segments, items)`: which row goes before which line, plus before/after;
   - `currentAt(items, t)`: the replay panel's picture, next, and index;
   - `ticks(items, duration)`;
-  - `reviewSummary(items, hasSuggestions)`;
-  - `effectiveAfterDone(items)`;
+  - `reviewSummary(items, draft, hasSuggestions)`;
+  - the draft helpers: `draftChoose`, `draftKeepAll`, `draftAfterReload` (keep entries for ids
+    still present), and `effectiveAfterDone(items, draft)`;
   - `label(item)`: `09:45` / "just before" / "just after".
 - **`MeetingView.svelte`**:
   - the review banner;
@@ -287,11 +438,25 @@ read, plus the PNG header's text keys; no picture was opened.
   - DST (spring gap, fall-back ambiguity);
   - pause skipping, margins and back-to-back meetings;
   - `meeting_time` around pauses;
-  - merge keeps choices, drops gone files and flags new ones;
-  - `finish_review` with and without suggestions;
-  - media serves listed shots only (an unlisted path or another meeting's index gives 404);
+  - merge keeps choices, drops confirmed-gone files and flags new ones;
+  - `apply_review` with and without suggestions, a stale revision and an unknown id;
+  - **D13:** `owner` for core vs margin, nearer margin, ties and pauses. Both opening orders (A
+    then B; B then A; A while B records) give the same final lists. A reviewed margin item moves to
+    a later core owner;
+  - **D4:** a press time carried through a delayed worker; a stop during a pause; the legacy
+    open-pause rule;
+  - **D14:** ids never reused after a file leaves and returns. Two writers (threads with separate
+    store handles, and a second process) interleave choices and re-scans with no update lost.
+    A stale revision is rejected;
+  - **D15:** an unreadable folder, a missing folder, a changed folder and an unreadable `meta.json`
+    each leave the list unchanged. A confirmed deletion drops its item;
+  - **D16:** a replaced file goes back to review. A symlink escaping the folder is refused.
+    Media and export refuse changed bytes;
+  - **D17:** a held lock makes a meeting a candidate; a released one (crash) doesn't;
+  - media serves listed shots by id only (an unknown or another meeting's id gives 404);
   - an export with screenshots (names, collisions, md links).
-- **UI tests:** `screenshots.test.ts` for placement, `currentAt`, ticks and the review summary.
+- **UI tests:** `screenshots.test.ts` for placement, `currentAt`, ticks, the review summary and
+  the draft (nothing hidden before Done; the draft kept across a reload for ids still present).
 - **Fixtures:** generated PNGs only, written by the tests into temp dirs. No real screenshot is
   used.
 - **Checks:** `cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets` (no warnings),
@@ -306,14 +471,21 @@ read, plus the PNG header's text keys; no picture was opened.
   phase 2 gets its own branch. Until then the review has no suggestions: untouched pictures are
   kept on Done.
 - **Margins are fixed** (1 min / 3 min). Making them a setting is open.
-- **Deleted or moved screenshots vanish from the meeting** at the next re-scan, since files are
-  referenced, not copied. A per-meeting "keep copies" option is open.
+- **Deleted or moved screenshots vanish from the meeting** at the next re-scan once the deletion is
+  confirmed (D15), since files are referenced, not copied. A per-meeting "keep copies" option is
+  open.
+- **A meeting that never stopped cleanly** (crash) matches no screenshots: its end is unknown, and
+  it holds no recording lock (D17).
+- **A review draft** lives only while the meeting page is open (D7). Leaving the page discards it.
 - **Imports (012) aren't matched.** A manual "Find screenshots from <date, time>" is open.
 - **Timezone changes** (travel) between meeting and screenshot: name times are off by the
   difference. The PNG creation time is right but comes second.
 - **Other screenshot tools** fall back to the creation time or file dates. Only the GNOME and KDE
   name patterns are parsed.
 - **No live matching** during the recording. A counter on the Live screen could poll later.
+- **Advisory locks** protect fo-foca's own processes only (D14, D17). Another program editing
+  `screenshots.json` by hand isn't coordinated. That's covered by the revision and full-file
+  replace, not by the lock.
 - **Spec 021:** until its wall → meeting map lands, placement uses the simple formula (D3), which is
   off by the track drift 021 measures. In practice that's seconds.
 - **Summaries (005)** don't use screenshots. Screen recordings, OCR search and adding pictures by
