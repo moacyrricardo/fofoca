@@ -742,8 +742,9 @@ pub enum Check {
 /// Merge a **complete** scan into the existing list (D5, D15, D16):
 /// - items whose file is confirmed gone are dropped (`check` → `Gone`);
 /// - an item whose bytes changed (another sha256) takes the new fingerprint, **loses its choice**
-///   and gets `added_at = now`: it's back in review. A changed mtime with the same bytes only
-///   updates the fingerprint;
+///   and gets `added_at = now`: it's back in review, held back until chosen again. A changed mtime
+///   with the same bytes only updates the fingerprint. An item never fingerprinted (a list from
+///   before D16) keeps a Leave out; otherwise it's held back the same way;
 /// - items this meeting no longer owns (`owned`, D13: a later meeting's core or a nearer margin
 ///   took them) are dropped **with their choice**; the owner picks them up at its own scan. Items
 ///   from a previous folder stay while this meeting owns them;
@@ -766,12 +767,14 @@ pub fn merge(existing: Vec<Item>, scanned: Vec<Item>, check: impl Fn(&Item) -> C
             },
         };
         if let Some(fp) = fp_now {
-            let same_bytes = i.fingerprint.as_ref().is_some_and(|old| old.sha256 == fp.sha256);
-            if !same_bytes {
-                i.choice = None;
-                i.added_at = now.into();
-                // a file seen before: held back until reviewed again (a brand-new picture isn't)
-                if i.fingerprint.is_some() {
+            match &i.fingerprint {
+                Some(old) if old.sha256 == fp.sha256 => {}
+                // never fingerprinted (a list from before D16): which bytes the choice was made on
+                // is unknown. A Leave out stays; anything else is held back until chosen again.
+                None if i.choice == Some(Choice::LeaveOut) => {}
+                _ => {
+                    i.choice = None;
+                    i.added_at = now.into();
                     i.replaced_at = Some(now.into());
                 }
             }
@@ -1588,6 +1591,36 @@ pub(crate) mod tests {
         choose_retrying(&store, &m.id, 1, Some(Choice::LeaveOut));
         let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(store.dir(&m.id).join("screenshots.json")).unwrap()).unwrap();
         assert_eq!((on_disk["version"].as_u64(), on_disk["items"][0]["id"].as_u64(), on_disk["items"][0]["choice"].as_str()), (Some(2), Some(1), Some("leave_out")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_old_list_keeps_its_exclusions_when_first_fingerprinted() {
+        let root = temp_dir("v1-upgrade");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        m.finished = true;
+        m.duration_s = 600.0;
+        m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&m).unwrap();
+        let at = |s: i64| start + Duration::seconds(s);
+        let name = |s: i64| format!("Screenshot From {}.png", at(s).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"));
+        for s in [60, 120, 180] {
+            std::fs::write(shots.join(name(s)), format!("picture {s}")).unwrap();
+        }
+        let folder = collapse_home(&std::fs::canonicalize(&shots).unwrap());
+        let item = |s: i64, choice: &str| format!(r#"{{"path":"{folder}/{}","taken_at":"{}","source":"name","at_s":{s},"place":"during","added_at":"x","choice":{choice}}}"#, name(s), at(s).to_rfc3339());
+        let v1 = format!(r#"{{"version":1,"folder":"{folder}","reviewed_at":"y","items":[{},{},{}]}}"#, item(60, r#""leave_out""#), item(120, r#""keep""#), item(180, "null"));
+        std::fs::write(store.dir(&m.id).join("screenshots.json"), v1).unwrap();
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let l = refresh(&store, &cfg, &m.id, Local::now().fixed_offset()).unwrap().unwrap();
+        assert!(l.items.iter().all(|i| i.fingerprint.is_some()));
+        assert_eq!(l.items[0].choice, Some(Choice::LeaveOut), "the exclusion survives the first fingerprint");
+        assert!(l.items[1..].iter().all(held_back), "the rest wait for a choice on bytes now known");
+        assert_eq!(super::kept(&l).count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
