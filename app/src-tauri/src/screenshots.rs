@@ -50,7 +50,7 @@ fn view_of(state: &AppState, id: &str, list: Option<ShotList>, scan: screenshots
         .into_iter()
         .map(|i| {
             let replaced = screenshots::held_back(&i);
-            ShotItemView { id: i.id, url: state.media.shot_url(id, i.id), taken_at: i.taken_at, at_s: i.at_s, place: i.place, source: i.source, choice: i.choice, suggestion: i.suggestion, replaced }
+            ShotItemView { id: i.id, url: state.media.shot_url(id, &i), taken_at: i.taken_at, at_s: i.at_s, place: i.place, source: i.source, choice: i.choice, suggestion: i.suggestion, replaced }
         })
         .collect();
     ShotView { revision: list.revision, items, reviewed, pending, enabled, scan }
