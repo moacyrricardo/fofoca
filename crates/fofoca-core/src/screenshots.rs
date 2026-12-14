@@ -905,7 +905,16 @@ pub fn refresh_live(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id:
         }
         let mut list = existing.unwrap_or_else(|| ShotList::new(folder.clone()));
         let cands = candidates_of(&meta, &others, &recording);
-        let owned = |i: &Item| parse(&i.taken_at).is_none_or(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id));
+        // D13 by the time the file holds now when it was rewritten since it was fingerprinted
+        // (size or mtime differ): a replacement under the same name can carry another time, and
+        // then belongs to whichever meeting that time falls in. An untouched file keeps its saved
+        // time, and so does one that can't be read.
+        let owned = |i: &Item| {
+            let path = file_of(i);
+            let rewritten = std::fs::metadata(&path).ok().is_some_and(|m| i.fingerprint.as_ref().is_none_or(|f| f.size != m.len() || f.mtime_ns != mtime_ns(&m)));
+            let now_t = if rewritten { taken_at_in(&path, &Local).map(|(t, _)| t) } else { None };
+            now_t.or_else(|| parse(&i.taken_at)).is_none_or(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id))
+        };
         let check = |i: &Item| match file_state(&file_of(i)) {
             FileState::Gone => Check::Gone,
             FileState::Unknown => Check::Unknown,
@@ -1591,6 +1600,42 @@ pub(crate) mod tests {
         choose_retrying(&store, &m.id, 1, Some(Choice::LeaveOut));
         let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(store.dir(&m.id).join("screenshots.json")).unwrap()).unwrap();
         assert_eq!((on_disk["version"].as_u64(), on_disk["items"][0]["id"].as_u64(), on_disk["items"][0]["choice"].as_str()), (Some(2), Some(1), Some("leave_out")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_replacement_with_another_time_moves_to_that_meeting() {
+        let root = temp_dir("replaced-time");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(4)).with_nanosecond(0).unwrap();
+        let meeting = |at: DateTime<FixedOffset>| {
+            let mut m = store.create(&crate::StartInfo { started_at: Some(at.to_rfc3339()), ..Default::default() }).unwrap();
+            m.finished = true;
+            m.duration_s = 600.0;
+            m.ended_at = Some((at + Duration::seconds(600)).to_rfc3339());
+            store.save_meta(&m).unwrap();
+            m
+        };
+        let (a, b) = (meeting(start), meeting(start + Duration::hours(2)));
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        // one ordinary name, no time in it: the PNG's creation time decides
+        let file = shots.join("shot.png");
+        std::fs::write(&file, png(&[("Creation Time", &(start + Duration::seconds(60)).to_rfc3339())], &[])).unwrap();
+        assert_eq!(refresh(&store, &cfg, &a.id, now).unwrap().unwrap().items.len(), 1);
+        assert_eq!(refresh(&store, &cfg, &b.id, now).unwrap(), None);
+        // replaced by a picture taken during B
+        std::fs::write(&file, png(&[("Creation Time", &(start + Duration::hours(2) + Duration::seconds(60)).to_rfc3339())], &[])).unwrap();
+        // same size: the rewrite shows in the mtime, which a fast test could otherwise repeat
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        let bl = refresh(&store, &cfg, &b.id, now).unwrap().unwrap();
+        assert_eq!(bl.items.len(), 1, "B owns the new picture");
+        assert!(read_verified(&bl.items[0]).is_ok());
+        let al = refresh(&store, &cfg, &a.id, now).unwrap().unwrap();
+        assert!(al.items.is_empty(), "A no longer lists it, not even held back for review");
+        assert_eq!(review_pending(&al), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
