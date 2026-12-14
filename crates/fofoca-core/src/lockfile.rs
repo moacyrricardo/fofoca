@@ -92,13 +92,16 @@ mod tests {
         assert!(is_held(&p));
         assert!(lock_exclusive(&p, Duration::from_millis(60)).is_err(), "a second handle waits, then gives up");
         drop(held);
-        // the waiter that gave up takes the lock for an instant, then releases it
+        // the waiter that gave up may take the lock for an instant after this, then releases it:
+        // a second probe could land in that instant, so the loop's own answer is what's checked
         let t0 = Instant::now();
-        while is_held(&p) && t0.elapsed() < Duration::from_secs(2) {
+        let mut released = false;
+        while !released && t0.elapsed() < Duration::from_secs(2) {
+            released = !is_held(&p);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!is_held(&p), "released on drop (and by the kernel when a process dies)");
-        let again = lock_exclusive(&p, Duration::from_millis(60)).unwrap();
+        assert!(released, "released on drop (and by the kernel when a process dies)");
+        let again = lock_exclusive(&p, Duration::from_secs(1)).unwrap();
         drop(again);
         std::fs::remove_dir_all(dir).unwrap();
     }
