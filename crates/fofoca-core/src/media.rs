@@ -6,9 +6,11 @@
 //! files of a real meeting folder (resolved through [`Store::audio_tracks`]). `Range` requests are
 //! honoured so the player can seek without reading the whole file.
 //!
-//! Spec 027 adds the meeting's screenshots: `/<token>/<meeting>/shot/<item id>` is the item with
-//! that stable id in its `screenshots.json` ([`Store::screenshot_file`]); ids are never reused, so
-//! an old URL can't reach another picture, and nothing that isn't listed is served.
+//! Spec 027 adds the meeting's screenshots: `/<token>/<meeting>/shot/<item id>/<sha256>` is the
+//! item with that stable id in its `screenshots.json`, as long as its listed fingerprint is still
+//! that sha256. Ids are never reused and a replaced file gets a new fingerprint, so an old URL
+//! reaches neither another picture nor newer bytes the view that asked never showed; nothing that
+//! isn't listed is served.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -48,9 +50,12 @@ impl MediaServer {
         format!("http://127.0.0.1:{}/{}/{id}/{track}.wav", self.port, self.token)
     }
 
-    /// URL of the picture with stable id `item` in a meeting's screenshots (spec 027 D14).
-    pub fn shot_url(&self, id: &str, item: u64) -> String {
-        format!("http://127.0.0.1:{}/{}/{id}/shot/{item}", self.port, self.token)
+    /// URL of one version of a picture in a meeting's screenshots (spec 027 D14, D16): its stable
+    /// id and the fingerprint it's listed with. A picture never fingerprinted gets a URL that
+    /// serves nothing.
+    pub fn shot_url(&self, id: &str, item: &crate::screenshots::Item) -> String {
+        let version = item.fingerprint.as_ref().map_or("none", |f| f.sha256.as_str());
+        format!("http://127.0.0.1:{}/{}/{id}/shot/{}/{version}", self.port, self.token, item.id)
     }
 
     /// The origin to allow in the CSP's `media-src` and `img-src`.
@@ -90,7 +95,7 @@ fn handle(stream: TcpStream, store: &Store, token: &str) -> std::io::Result<()> 
     }
     // Spec 027 D16: a screenshot is served from bytes read once and verified, never re-read.
     if let Some(shot) = shot_route(token, path) {
-        let Some((bytes, kind)) = shot.and_then(|(id, item)| verified_shot(store, id, item)) else {
+        let Some((bytes, kind)) = shot.and_then(|(id, item, version)| verified_shot(store, id, item, version)) else {
             return status(&mut out, "404 Not Found");
         };
         let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", bytes.len());
@@ -133,19 +138,24 @@ fn status(out: &mut TcpStream, code: &str) -> std::io::Result<()> {
     out.write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
 }
 
-/// `Some(..)` when `path` is a screenshot route (`/<token>/<meeting>/shot/<item id>`), with the
-/// meeting and item when the token matches and the id is a number.
-fn shot_route<'a>(token: &str, path: &'a str) -> Option<Option<(&'a str, u64)>> {
+/// `Some(..)` when `path` is a screenshot route (`/<token>/<meeting>/shot/<item id>/<sha256>`),
+/// with the meeting, item and version when the token matches and the id is a number.
+fn shot_route<'a>(token: &str, path: &'a str) -> Option<Option<(&'a str, u64, &'a str)>> {
     let seg: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     match seg[..] {
-        [t, id, "shot", n] => Some((t == token && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok().map(|n| (id, n))).flatten()),
+        [t, id, "shot", n, version] => Some((t == token && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok().map(|n| (id, n, version))).flatten()),
+        [_, _, "shot", ..] => Some(None),
         _ => None,
     }
 }
 
-/// The picture's verified bytes and content type (D16), or `None` (unknown id, refused file).
-fn verified_shot(store: &Store, id: &str, item: u64) -> Option<(Vec<u8>, &'static str)> {
+/// The picture's verified bytes and content type (D16), or `None`: unknown id, a version that
+/// isn't the listed one any more, or a refused file.
+fn verified_shot(store: &Store, id: &str, item: u64, version: &str) -> Option<(Vec<u8>, &'static str)> {
     let item = store.screenshot_item(id, item)?;
+    if item.fingerprint.as_ref()?.sha256 != version {
+        return None;
+    }
     let kind = match crate::screenshots::file_of(&item).extension()?.to_string_lossy().to_lowercase().as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -228,31 +238,45 @@ mod tests {
         left_out.choice = Some(crate::screenshots::Choice::LeaveOut);
         let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![item("listed.png", Place::During), left_out, item("gone.png", Place::During), item("notes.txt", Place::During)] }.upgraded(); // ids 1..=4
         store.save_screenshots(&a.id, &list).unwrap();
-        let server = MediaServer::start(store).unwrap();
+        let server = MediaServer::start(store.clone()).unwrap();
+        let url = |m: &str, n: u64| server.shot_url(m, &store.screenshot_item(&a.id, n).unwrap());
         let fetch = |url: &str| {
             let res = reqwest::blocking::get(url).unwrap();
             let kind = res.headers().get("content-type").map(|v| v.to_str().unwrap().to_string());
             (res.status().as_u16(), kind, res.bytes().unwrap().to_vec())
         };
 
-        let (code, kind, body) = fetch(&server.shot_url(&a.id, 1));
+        let (code, kind, body) = fetch(&url(&a.id, 1));
         assert_eq!((code, kind.as_deref(), body), (200, Some("image/png"), picture.clone()));
-        assert_eq!(fetch(&server.shot_url(&a.id, 2)).1.as_deref(), Some("image/jpeg"), "left-out items are served too");
-        assert_eq!(fetch(&server.shot_url(&a.id, 3)).0, 404, "listed but gone");
-        assert_eq!(fetch(&server.shot_url(&a.id, 4)).0, 404, "listed but not an image");
-        assert_eq!(fetch(&server.shot_url(&a.id, 5)).0, 404, "no such id");
-        assert_eq!(fetch(&server.shot_url(&a.id, 0)).0, 404, "id 0 is never given");
-        assert_eq!(fetch(&server.shot_url(&b.id, 1)).0, 404, "another meeting's id");
+        assert_eq!(fetch(&url(&a.id, 2)).1.as_deref(), Some("image/jpeg"), "left-out items are served too");
+        assert_eq!(fetch(&url(&a.id, 3)).0, 404, "listed but gone");
+        assert_eq!(fetch(&url(&a.id, 4)).0, 404, "listed but not an image");
+        let v1 = store.screenshot_item(&a.id, 1).unwrap().fingerprint.unwrap().sha256;
         let base = format!("{}/{}", server.origin(), server.token);
+        assert_eq!(fetch(&format!("{base}/{}/shot/5/{v1}", a.id)).0, 404, "no such id");
+        assert_eq!(fetch(&format!("{base}/{}/shot/0/{v1}", a.id)).0, 404, "id 0 is never given");
+        assert_eq!(fetch(&url(&b.id, 1)).0, 404, "another meeting's id");
+        assert_eq!(fetch(&format!("{base}/{}/shot/1", a.id)).0, 404, "no version");
+        assert_eq!(fetch(&format!("{base}/{}/shot/1/{}", a.id, "0".repeat(64))).0, 404, "not the listed version");
         assert_eq!(fetch(&format!("{base}/{}/shot/x", a.id)).0, 404);
         assert_eq!(fetch(&format!("{base}/{}/shot/-1", a.id)).0, 404);
         assert_eq!(fetch(&format!("{base}/{}/shot/unlisted.png", a.id)).0, 404);
-        assert_eq!(fetch(&format!("{base}/{}/shot/1/extra", a.id)).0, 404);
+        assert_eq!(fetch(&format!("{base}/{}/shot/1/{v1}/extra", a.id)).0, 404);
         assert_eq!(fetch(&format!("{base}/{}/screenshots.json", a.id)).0, 404);
-        assert_eq!(fetch(&server.shot_url(&a.id, 1).replace(&server.token, "0000")).0, 404, "wrong token");
+        assert_eq!(fetch(&url(&a.id, 1).replace(&server.token, "0000")).0, 404, "wrong token");
         // D16: other bytes at the listed path are not served
-        std::fs::write(shots.join("listed.png"), png(&[("Comment", "replaced")], &[])).unwrap();
-        assert_eq!(fetch(&server.shot_url(&a.id, 1)).0, 404, "changed since it was matched");
+        let old = url(&a.id, 1);
+        let replaced = png(&[("Comment", "replaced")], &[]);
+        std::fs::write(shots.join("listed.png"), &replaced).unwrap();
+        assert_eq!(fetch(&old).0, 404, "changed since it was matched");
+        // the list takes the new bytes (a re-scan): same id, a new URL; the old one stays refused
+        let mut l = store.screenshots(&a.id).unwrap();
+        l.items[0].fingerprint = crate::screenshots::fingerprint(&shots.join("listed.png")).ok();
+        store.save_screenshots(&a.id, &l).unwrap();
+        let new = url(&a.id, 1);
+        assert_ne!(new, old);
+        assert_eq!(fetch(&old).0, 404, "a URL from an older view never shows the newer bytes");
+        assert_eq!(fetch(&new).2, replaced);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
