@@ -223,7 +223,9 @@ read, plus the PNG header's text keys; no picture was opened.
 - **D14 · Stable identity, revisions and one writer at a time.**
   - **Identity:** each item gets an `id` (u64) from the list's `next_id` when it's added. Ids are
     **never reused** within a meeting. A file that leaves and comes back gets a new id. URLs,
-    commands and the UI address pictures by `(meeting id, item id)`, never by list position.
+    commands and the UI address pictures by `(meeting id, item id)`, never by list position. A
+    picture's URL also names the fingerprint it's listed with (D16), so a URL from an older view
+    never serves bytes that replaced the ones it showed.
   - **Revisions:** every write increments the list's `revision`. Commands that change choices
     (a choice outside review, Undo, Put back, Done) carry the revision the UI last loaded.
     - A different current revision → **`stale`**, and nothing is written.
@@ -558,10 +560,21 @@ are kept on Done.
   Browser-preview routes: `#review`, `#shots` (a reviewed meeting), `#viewer`, `#replay` and
   `#storage` (the mock's `#settings`).
 - **CLI:** `screenshots <id> --rescan` scans even when the setting is off.
+- **Third review round:**
+  - **D5:** a scan reads the setting again under the list lock, right before listing the folder
+    (`refresh_live`). A scan that waited for the lock while matching was turned off reads
+    nothing. The CLI's stop scan treats an unreadable config file as off.
+  - **D13:** a listed file whose size or mtime changed since its fingerprint is owned by the time
+    it holds now, not the saved one. A replacement with another time moves to that meeting
+    instead of staying in both. An untouched file keeps its saved time.
+  - **D16:** media URLs are `/<token>/<meeting>/shot/<id>/<sha256>`. A superseded version is
+    refused, and a re-listed picture gets a new URL, so the grid reloads it.
+  - **v1 lists:** an item never fingerprinted keeps a Leave out at its first fingerprint. Anything
+    else is held back until chosen again: the bytes the choice was made on are unknown.
 
 ### What was measured and checked
 
-- `cargo test -p fofoca-core`: 120 passed, 4 ignored (3 need real models; the 4th is the second
+- `cargo test -p fofoca-core`: 122 passed, 4 ignored (3 need real models; the 4th is the second
   writer process, which its test runs itself). `npm test`: 34 passed. Clippy and `svelte-check`
   have no warnings. The second review round added tests for:
   - the press time through a late worker, a stop during a pause, and the legacy open pause;
@@ -574,7 +587,11 @@ are kept on Done.
   - missing and unreadable folders, an unreadable `meta.json`, confirmed deletion and folder
     changes;
   - replaced bytes, links escaping the folder, and media and export refusing changed bytes;
-  - the UI draft. All fixtures are invented: PNGs written byte by byte in temp
+  - the UI draft;
+  - (third round) the setting turned off while a scan waits for the lock, a replacement whose time
+    falls in another meeting, a v1 Leave out surviving its first fingerprint, and old URLs refused
+    after a re-listing. The lock test no longer probes during an abandoned waiter's instant: it
+    failed once in about ten runs. All fixtures are invented: PNGs written byte by byte in temp
   folders, and generated SVG pictures in the fake backend.
 - **Browser preview only** (fake backend, headless Chromium): each route was rendered and compared
   with the mock. That found three cosmetic issues (a missing space, a wrapping export row, a
@@ -643,5 +660,8 @@ changes from #51:
 - a test-folder fix;
 - fingerprints;
 - the review draft.
+
+The third round added one commit per finding (the live setting under the lock, v1 exclusions,
+replaced-picture ownership, versioned URLs), one for the flaky lock test, and this note.
 
 No version bump: versions change in their own release PR.
