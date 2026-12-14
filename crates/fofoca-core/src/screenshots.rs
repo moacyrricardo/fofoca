@@ -856,6 +856,14 @@ pub fn refresh(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<F
 /// `meta.json` can't be read (ownership needs the complete set). No file is written when nothing
 /// ever matched.
 pub fn refresh_status(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<(Option<ShotList>, ScanStatus)> {
+    refresh_live(store, &|| cfg.clone(), id, now)
+}
+
+/// [`refresh_status`] with the setting read from `settings` twice: once up front, and again under
+/// the meeting's lock right before the folder is listed (D5). A scan that waited for the lock
+/// while matching was turned off reads nothing.
+pub fn refresh_live(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<(Option<ShotList>, ScanStatus)> {
+    let cfg = settings();
     let meta = store.meta(id)?;
     if !cfg.enabled || !matchable(&meta) {
         return Ok((store.screenshots(id), ScanStatus::Off));
@@ -864,11 +872,21 @@ pub fn refresh_status(store: &Store, cfg: &ScreenshotsConfig, id: &str, now: Dat
         return Ok((store.screenshots(id), ScanStatus::Incomplete("Folder not found".into())));
     }
     let now = now.to_rfc3339();
-    let folder = collapse_home(&cfg.dir);
     let mut status = ScanStatus::Complete;
     // The whole scan runs under the meeting's lock (D14): no other writer can slip a change in
     // between what this scan read and what it writes.
     let out = store.update_screenshots(id, |existing| {
+        // D5: the setting as it is now, after the wait for the lock, not as it was before it
+        let cfg = settings();
+        if !cfg.enabled {
+            status = ScanStatus::Off;
+            return existing;
+        }
+        if !cfg.dir.is_dir() {
+            status = ScanStatus::Incomplete("Folder not found".into());
+            return existing;
+        }
+        let folder = collapse_home(&cfg.dir);
         let Ok(others) = store.list_strict() else {
             status = ScanStatus::Incomplete("A meeting couldn't be read".into());
             return existing;
@@ -910,7 +928,7 @@ pub type SettingsSource = std::sync::Arc<dyn Fn() -> ScreenshotsConfig + Send + 
 /// The stop scan (D5): the setting is read now, so turning matching off during a call means no
 /// folder read at Stop.
 pub fn scan_at_stop(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<Option<ShotList>> {
-    refresh(store, &settings(), id, now)
+    Ok(refresh_live(store, settings, id, now)?.0)
 }
 
 /// What Settings shows about the folder (D10).
@@ -1828,6 +1846,14 @@ pub(crate) mod tests {
         on.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(scan_at_stop(&store, source.as_ref(), &m.id, now).unwrap().unwrap().items.len(), 1);
         assert_eq!(settings_status(&source()).map(|s| s.count), Some(1));
+        // on when the scan started, turned off while it waited for the list lock: no folder read
+        std::fs::write(shots.join(format!("Screenshot From {}.png", (start + Duration::seconds(90)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"))), b"y").unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, dir) = (reads.clone(), shots.clone());
+        let flips: SettingsSource = std::sync::Arc::new(move || ScreenshotsConfig { enabled: count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0, dir: dir.clone() });
+        let (list, status) = refresh_live(&store, flips.as_ref(), &m.id, now).unwrap();
+        assert_eq!((list.unwrap().items.len(), status), (1, ScanStatus::Off), "read again under the lock: the new picture isn't added");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

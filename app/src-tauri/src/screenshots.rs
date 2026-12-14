@@ -66,7 +66,7 @@ pub async fn meeting_screenshots(app: AppHandle, id: String) -> CmdResult<ShotVi
         let (list, scan) = if recording {
             (state.store.screenshots(&id), screenshots::ScanStatus::Off)
         } else {
-            screenshots::refresh_status(&state.store, &state.cfg().screenshots, &id, chrono::Local::now().fixed_offset()).map_err(err)?
+            screenshots::refresh_live(&state.store, &|| state.cfg().screenshots, &id, chrono::Local::now().fixed_offset()).map_err(err)?
         };
         Ok(view_of(&state, &id, list, scan))
     })
