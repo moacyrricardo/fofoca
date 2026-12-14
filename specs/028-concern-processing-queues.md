@@ -84,6 +84,50 @@ immediately. A new recording preempts the job (stop the model, requeue the step)
   the GPU with today's rules; diarization during a call stays uncontrolled. Probably a first
   step towards A, not an alternative.
 
+### Inside one meeting: a step graph, not a chain
+
+Today's after-call work is a fixed sequence (per-track transcript → speakers → notes →
+retention). Most of it doesn't depend on the step before it; it only waits because the chain is
+sequential. Written as a graph of steps with their real inputs, independent steps run **in
+parallel when their resources differ**:
+
+| Step | Needs | Resource (default setup) |
+|---|---|---|
+| transcribe `call` track | `system.wav` | audio→text: Whisper (GPU) |
+| transcribe `you` track | `mic.wav` | audio→text: Whisper (GPU) |
+| diarize `call` audio (find voices) | `system.wav` only | diarization: CPU |
+| diarize `mic` audio (025, when on) | `mic.wav` only | diarization: CPU |
+| assign voices to lines | both transcripts + the voice turns | CPU, milliseconds |
+| screenshots: scan (027) | the meeting's times | disk |
+| screenshots: triage (027 phase 2) | scan + transcript | text model + vision (GPU) |
+| notes (005) | assigned transcript (to name people) or the raw transcript (see Open Questions) | text model (GPU or CPU) |
+| retention (011) | every step that needs the audio has finished | disk |
+
+Examples of what the graph allows:
+
+- **Default setup (both models on the GPU, taking turns):** at Stop, diarization of the call audio
+  starts on the CPU **while** Whisper transcribes the tracks on the GPU. Today it waits for both
+  transcripts.
+- **Text model on the CPU, Whisper on the GPU** (a layout 015 allows): once the `call` transcript
+  is done, the `you` transcript (GPU) and the call diarization (CPU) run **together**; notes (CPU)
+  can start as soon as their input is ready, without unloading Whisper.
+- **On the finishing screen:** "separate speakers" (CPU) and "write checked notes" (text model)
+  can run side by side whenever the text model isn't on the CPU cores diarization needs.
+
+Rules the scheduler needs:
+
+- A step starts when **all its inputs exist** and **its resource is free**; nothing else orders
+  steps.
+- **Resources come from the user's setup, never hard-coded.** Spec 015's layout (and future
+  per-process choices) says where each process runs: Whisper on GPU or CPU, the text model on GPU
+  or CPU, diarization on CPU (or GPU later, if ONNX gets a GPU provider), the vision model where the
+  text model is. The scheduler reads that mapping, so the same graph parallelises differently on a
+  GPU-less PC, on this laptop and on a bigger GPU (`gpu_both`).
+- **Two steps on the same resource share it by its capacity:** one big model at a time on a small
+  GPU; CPU work limited to a number of threads so the UI and the audio capture keep a core.
+- Parallel steps of **one** meeting and steps of **different** meetings go through the same
+  scheduler, so back-to-back meetings interleave rather than queue behind each other.
+
 ### Cross-cutting choices (apply to A, B or C)
 
 - **Priorities.** Live transcript > live recap the user asked for > work on the meeting the user
@@ -120,6 +164,14 @@ immediately. A new recording preempts the job (stop the model, requeue the step)
    does that worker become the audio→text queue's live lane?
 9. **Imports and re-runs** (`jobs.rs`): fold into the new queues, keeping their current CLI
    behaviour?
+10. **Notes before or after speakers?** Notes are written with display names (`notes.rs` uses
+    `display_name`). Run in parallel with speakers, they'd say "Call" instead of "Person 2" or a
+    name. Either notes wait for the assignment, or they run early and are rewritten (or relabelled)
+    once voices are assigned.
+11. **How much CPU can background work take** while the user is in a meeting (threads, `nice`)? Ties
+    to 026's load test.
+12. **Per-process resource choice:** is spec 015's layout enough, or does each process (including
+    diarization and screenshot triage) get its own "run on" setting?
 
 Related: 005, 010, 011, 012, 015, 018/019, 020, 021, 022, 025, 026, 027; `jobs.rs`, `session.rs`,
 `pipeline.rs`.
