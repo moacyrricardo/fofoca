@@ -124,6 +124,7 @@ Mirrors [`specs/CATALOG.md`](specs/CATALOG.md) — `done` is checked, `todo` is 
 - [ ] Auto setup: hardware probe, layout planner, first-run benchmark ([002](specs/002-todo-auto-setup.md))
 - [ ] Packaging: AppImage and .deb test builds are out; engines are not bundled yet ([006](specs/006-todo-packaging-model-servers.md)). Then Windows and macOS
 - [ ] *Exploring:* a local MCP server so assistants can read your meetings ([008](specs/008-concern-mcp-server.md))
+- [ ] *Exploring:* record anytime, with processing queued in the background by GPU/CPU ([028](specs/028-concern-processing-queues.md))
 
 ## Install
 
