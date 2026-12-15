@@ -93,11 +93,17 @@ Findings that shape this spec:
    **GPU memory is unchanged:** live per-track uses the same single Whisper server and model as
    the mixed path, one request at a time, so no layout's VRAM budget (015) moves.
 
-   For each configuration, on the 10:38 call (read in place, counts only), **Whisper busy ≤ 1.0×** and a
-   **bounded backlog**: the backlog may rise but returns below 30 s at least once every 5 minutes,
-   and the text is done ≤ 30 s after the audio ends. The median delay must not be worse than mixed
-   by more than 10 s. Labels: at least as many You lines as mixed (19) and no Call line spanning a
-   You turn of ≥ 2 s. **If 019's design can't meet ≤ 1.0× in any one of the gated configurations, this spec isn't
+   For each configuration, on the 10:38 call (read in place, counts only), with the automatic summary running, the bench (§4) must
+   show, in **both** of two runs (the spread is reported; neither run may fail):
+   - **Whisper busy ≤ 1.0×**;
+   - a **bounded backlog**: it returns below 30 s at least once in every 5-minute window;
+   - **text done ≤ 30 s** after the audio ends;
+   - a **median delay** no more than 10 s worse than the mixed run of the same sitting;
+   - **labels:** at least as many You lines as that mixed run, and no Call line spanning a You
+     turn of ≥ 2 s.
+
+   The metrics are defined in §4; the baseline is always the same-sitting mixed run, never the
+   archive's counts. **If 019's design can't meet ≤ 1.0× in any one of the gated configurations, this spec isn't
    shipped.** It goes back
    to a decision instead of landing a live path that falls behind.
 7. **Out of scope:** echo removal (020's Known Gaps apply live too, and echo work gets its own spec),
@@ -134,7 +140,23 @@ Findings that shape this spec:
 - `fofoca-cli bench-latency <call.wav> --mic <mic.wav>` gains the per-track live mode (019 defines
   the queue options) and **a summary swap every 5 min** (Balanced), which the dropped builds didn't
   simulate. Report the Decision 6 numbers for mixed against per-track in the same sitting. Run each
-  configuration **twice**: run-to-run variation was about 0.1×.
+  configuration **twice**; both runs must pass, and the bench prints both and their spread.
+- **Metric definitions** (simulated real time; `T` = the longer track's audio length):
+  - **Whisper busy** = (sum of request durations, from send to response + time spent reloading
+    Whisper after each summary swap) ÷ `T`. Time Whisper is unloaded for the summary isn't busy
+    time; slices wait in the backlog instead.
+  - **Backlog** at time *t* = audio seconds of speech that has been captured but whose lines
+    haven't been emitted (not yet sliced, open, held, or queued), summed over both tracks, sampled
+    every second.
+  - **Delay** of a line = the moment its text is emitted − the end time of the slice it came
+    from; the median and the worst over all lines.
+  - **Text done** = the emission time of the last line − `T`.
+  - **You turn** (reference for the label rule), from the two WAVs: a maximal run of mic speech
+    (`speech_spans` on `mic.wav`, default `SpeechOpts`) ≥ 2 s long, during which call speech
+    (`speech_spans` on `system.wav`) covers < 10 % of the time. **A Call line spans it** when the
+    Call line's `[start, end]` covers ≥ 80 % of the turn.
+- `--mixed` keeps its own `audio::mix` and loudness labelling (moved out of `session.rs`, §1), so
+  the baseline has You/Call labels.
 
 ### 5. Tests and checks
 
