@@ -673,7 +673,11 @@ fn export(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         let verb = match p.step { ExportStep::Writing => "writing", ExportStep::Copying => "copying", ExportStep::Zipping => "zipping" };
         eprint!("\r{verb} {:<40} {:3.0}%   ", p.file, if p.total == 0 { 100.0 } else { p.done as f64 * 100.0 / p.total as f64 });
     };
-    let done = export::run(store, cfg, id, &opts, &progress, &std::sync::atomic::AtomicBool::new(false))?;
+    // Spec 027 D5: the export's re-scan reads the setting from the config file when it runs; a
+    // file that can't be read then can't say matching is on, so nothing is discovered.
+    let initial = cfg.screenshots.clone();
+    let settings = move || Config::load_or_create().map(|c| c.screenshots).unwrap_or_else(|_| fofoca_core::config::ScreenshotsConfig { enabled: false, ..initial.clone() });
+    let done = export::run(store, cfg, &settings, id, &opts, &progress, &std::sync::atomic::AtomicBool::new(false))?;
     eprintln!();
     println!("{}", done.folder.display());
     if let Some(z) = &done.zip {

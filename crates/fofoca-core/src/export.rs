@@ -633,10 +633,15 @@ fn copy(from: &mut impl Read, to: &mut impl Write, cancel: &AtomicBool, mut on_c
 /// Export a meeting: render from one snapshot, open the audio files before writing anything, write
 /// into a hidden temp folder in `dest`, zip from it when asked, then rename both into place. On
 /// error or cancel, the temp folder and the partial zip are removed.
-pub fn run(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions, progress: &dyn Fn(ExportProgress), cancel: &AtomicBool) -> Result<ExportDone> {
+///
+/// `settings` is where the screenshot setting is read **at the moment of the re-scan** (spec 027
+/// D5): the app's live config, or the config file for the CLI, never `cfg`'s copy. A re-scan that
+/// waits for the meeting's lock reads it again under the lock, so matching turned off meanwhile
+/// means no folder is read.
+pub fn run(store: &Store, cfg: &Config, settings: &dyn Fn() -> crate::config::ScreenshotsConfig, id: &str, opts: &ExportOptions, progress: &dyn Fn(ExportProgress), cancel: &AtomicBool) -> Result<ExportDone> {
     // Spec 027 D5: re-scan first, so the export sees the current list (a no-op with the setting off).
     if opts.screenshots {
-        crate::screenshots::refresh(store, &cfg.screenshots, id, chrono::Local::now().fixed_offset())?;
+        crate::screenshots::refresh_live(store, settings, id, chrono::Local::now().fixed_offset())?;
     }
     let m = store.load(id)?;
     let (entries, parts, skipped_screenshots) = entries(store, &m, &cfg.language, opts, true)?;
@@ -1029,7 +1034,7 @@ mod tests {
         assert!(!f.dest().exists(), "planning writes nothing");
 
         let events = std::cell::RefCell::new(Vec::new());
-        let done = run(&f.store, &f.cfg, &id, &f.opts(true), &|p| events.borrow_mut().push(p), &AtomicBool::new(false)).unwrap();
+        let done = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &id, &f.opts(true), &|p| events.borrow_mut().push(p), &AtomicBool::new(false)).unwrap();
         assert_eq!(done.folder, plan.folder);
         assert_eq!(files_in(&done.folder), ["audio/call.wav", "audio/mic.wav", "notes.md", "tasks.md", "transcript.md", "transcript.srt"]);
         assert_eq!(std::fs::read(done.folder.join("audio/mic.wav")).unwrap(), wav(3 * CHUNK + 17, 1), "copied as stored");
@@ -1071,7 +1076,7 @@ mod tests {
 
     fn plan_and_run(f: &Fixture, id: &str, zip: bool) -> ExportDone {
         let p = plan(&f.store, &f.cfg, id, &f.opts(zip)).unwrap();
-        let done = run(&f.store, &f.cfg, id, &f.opts(zip), &|_| {}, &AtomicBool::new(false)).unwrap();
+        let done = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), id, &f.opts(zip), &|_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(done.folder, p.folder);
         done
     }
@@ -1084,21 +1089,21 @@ mod tests {
         let p = plan(&f.store, &f.cfg, &id, &f.opts(false)).unwrap();
         assert_eq!((p.parts.audio_tracks, p.parts.audio_deleted_at.is_some()), (0, true));
         assert!(p.files.iter().all(|x| x.part != FilePart::Audio));
-        let err = run(&f.store, &f.cfg, &id, &f.opts(false), &|_| {}, &AtomicBool::new(false)).unwrap_err();
+        let err = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &id, &f.opts(false), &|_| {}, &AtomicBool::new(false)).unwrap_err();
         assert!(err.to_string().contains("audio"), "{err}");
         assert!(f.listing().is_empty(), "a refused export writes nothing");
 
         let text_only = ExportOptions { audio: false, ..f.opts(false) };
-        let done = run(&f.store, &f.cfg, &id, &text_only, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let done = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &id, &text_only, &|_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(files_in(&done.folder), ["notes.md", "tasks.md", "transcript.md", "transcript.srt"], "no empty audio/ folder");
 
         // no summary and no notes: notes.md can't be asked for
         let bare = f.store.create(&crate::model::StartInfo { title: "Rápida".into(), ..Default::default() }).unwrap().id;
         let p = plan(&f.store, &f.cfg, &bare, &f.opts(false)).unwrap();
         assert_eq!((p.parts.notes, p.parts.tasks, p.parts.audio_tracks, p.parts.audio_deleted_at.clone()), (None, 0, 0, None));
-        assert!(run(&f.store, &f.cfg, &bare, &ExportOptions { audio: false, tasks: false, ..f.opts(false) }, &|_| {}, &AtomicBool::new(false)).is_err());
+        assert!(run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &bare, &ExportOptions { audio: false, tasks: false, ..f.opts(false) }, &|_| {}, &AtomicBool::new(false)).is_err());
         let nothing = ExportOptions { transcript: None, notes: false, tasks: false, audio: false, ..f.opts(false) };
-        assert!(run(&f.store, &f.cfg, &bare, &nothing, &|_| {}, &AtomicBool::new(false)).is_err());
+        assert!(run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &bare, &nothing, &|_| {}, &AtomicBool::new(false)).is_err());
     }
 
     #[test]
@@ -1120,7 +1125,7 @@ mod tests {
         let dir = f.store.dir(&id);
         // the first progress event comes after the audio files were opened
         let deleted = std::cell::Cell::new(false);
-        let done = run(&f.store, &f.cfg, &id, &f.opts(false), &|_| if !deleted.replace(true) { crate::retention::delete_audio(&f.store, &id).unwrap(); }, &AtomicBool::new(false)).unwrap();
+        let done = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &id, &f.opts(false), &|_| if !deleted.replace(true) { crate::retention::delete_audio(&f.store, &id).unwrap(); }, &AtomicBool::new(false)).unwrap();
         assert!(!dir.join("mic.wav").exists());
         assert_eq!(std::fs::read(done.folder.join("audio/mic.wav")).unwrap(), wav(3 * CHUNK + 17, 1));
     }
@@ -1132,7 +1137,7 @@ mod tests {
         for at in [ExportStep::Copying, ExportStep::Zipping] {
             let cancel = AtomicBool::new(false);
             let partial = std::cell::Cell::new(false);
-            let err = run(&f.store, &f.cfg, &id, &f.opts(true), &|p| {
+            let err = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &id, &f.opts(true), &|p| {
                 if p.step == at {
                     // something was written before the cancel lands
                     partial.set(partial.get() || f.listing().iter().any(|n| n.contains("fofoca-export")));
@@ -1181,6 +1186,42 @@ mod tests {
         assert_eq!(transcript_md_with_shots(&m, "pt", &[]), transcript_md(&m, "pt"));
     }
 
+    /// #52 S2: the export's re-scan reads the screenshot setting when it runs (and again under the
+    /// meeting's lock), not the copy in `cfg`. Matching turned off while the export waited for the
+    /// lock, or off all along, means no new picture is discovered; the one already listed goes.
+    #[test]
+    fn export_reads_the_live_screenshot_setting() {
+        use crate::config::ScreenshotsConfig;
+        let f = Fixture::new("live-setting");
+        let id = f.meeting("Sync", false, None);
+        let pics = f.cfg.screenshots.dir.clone();
+        std::fs::create_dir_all(&pics).unwrap();
+        // dated by their headers (with an offset), 1 and 2 minutes into the call
+        let pic = |name: &str, at: &str| std::fs::write(pics.join(name), crate::screenshots::tests::png(&[("Creation Time", at)], &[])).unwrap();
+        pic("slide1.png", "2026-11-20T14:16:00-03:00");
+        let on = ScreenshotsConfig { enabled: true, dir: pics.clone() };
+        let off = ScreenshotsConfig { enabled: false, ..on.clone() };
+        assert_eq!(crate::screenshots::refresh(&f.store, &on, &id, chrono::Local::now().fixed_offset()).unwrap().unwrap().items.len(), 1);
+        pic("slide2.png", "2026-11-20T14:17:00-03:00");
+        let with = ExportOptions { audio: false, screenshots: true, ..f.opts(false) };
+        let exported = |settings: &dyn Fn() -> ScreenshotsConfig| {
+            let done = run(&f.store, &f.cfg, settings, &id, &with, &|_| {}, &AtomicBool::new(false)).unwrap();
+            files_in(&done.folder).iter().filter(|x| x.starts_with("screenshots/")).count()
+        };
+        // on when the export starts, off by the time it holds the lock: nothing new is read
+        let calls = std::cell::Cell::new(0);
+        let turned_off = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { on.clone() } else { off.clone() }
+        };
+        assert_eq!(exported(&turned_off), 1, "only the picture already listed");
+        assert!(calls.get() >= 2, "the setting was read again under the lock");
+        assert_eq!(exported(&|| off.clone()), 1, "off all along: no discovery");
+        assert_eq!(f.store.screenshots(&id).unwrap().items.len(), 1, "the list wasn't touched");
+        // the control: on all along, the second picture is found
+        assert_eq!(exported(&|| on.clone()), 2);
+    }
+
     #[test]
     fn exports_kept_screenshots_and_links_them() {
         use crate::screenshots::{Choice, Item, ShotList, Source, VERSION};
@@ -1206,7 +1247,7 @@ mod tests {
         let shots: Vec<(&str, u64)> = p.files.iter().filter(|x| x.part == FilePart::Screenshot).map(|x| (x.path.as_str(), x.bytes)).collect();
         assert_eq!(shots, [("screenshots/00-02.png", 2000), ("screenshots/00-02 (2).png", 2000), ("screenshots/after.jpg", 2000)]);
 
-        let done = run(&f.store, &f.cfg, &id, &with, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let done = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &id, &with, &|_| {}, &AtomicBool::new(false)).unwrap();
         let files = files_in(&done.folder);
         assert!(files.contains(&"screenshots/00-02 (2).png".to_string()) && !files.iter().any(|x| x.starts_with("audio")), "{files:?}");
         assert_eq!(std::fs::read(done.folder.join("screenshots/00-02 (2).png")).unwrap(), vec![2u8; 2000], "copied as is");
@@ -1230,14 +1271,14 @@ mod tests {
         // without the part: no pictures and no links to them
         let without = ExportOptions { screenshots: false, ..with.clone() };
         assert!(plan(&f.store, &f.cfg, &id, &without).unwrap().files.iter().all(|x| x.part != FilePart::Screenshot));
-        let done = run(&f.store, &f.cfg, &id, &without, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let done = run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &id, &without, &|_| {}, &AtomicBool::new(false)).unwrap();
         assert!(!std::fs::read_to_string(done.folder.join("transcript.md")).unwrap().contains("screenshots/"));
         assert!(!done.folder.join("screenshots").exists());
 
         // a meeting without kept screenshots can't export the part
         let bare = f.meeting("Bare", false, None);
         assert_eq!(plan(&f.store, &f.cfg, &bare, &with).unwrap().parts.screenshots_kept, 0);
-        assert!(run(&f.store, &f.cfg, &bare, &with, &|_| {}, &AtomicBool::new(false)).unwrap_err().to_string().contains("no screenshots"));
+        assert!(run(&f.store, &f.cfg, &|| f.cfg.screenshots.clone(), &bare, &with, &|_| {}, &AtomicBool::new(false)).unwrap_err().to_string().contains("no screenshots"));
     }
 
     #[test]

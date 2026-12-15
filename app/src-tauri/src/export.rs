@@ -86,7 +86,7 @@ pub fn export_meeting(app: AppHandle, id: String, options: ExportOptions) -> Cmd
             let progress = |p: export::ExportProgress| {
                 let _ = handle.emit("export", ev("running", Some(p.step), p.file, p.done, p.total));
             };
-            let result = export::run(&state.store, &state.cfg(), &id, &options, &progress, &cancel);
+            let result = export::run(&state.store, &state.cfg(), &|| state.cfg().screenshots, &id, &options, &progress, &cancel);
             state.export.running.lock().unwrap().take();
             let event = match result {
                 Ok(done) => {
