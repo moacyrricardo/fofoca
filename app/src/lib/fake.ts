@@ -548,7 +548,7 @@ function fakeExport(id: string, o: ExportOptions) {
   const sum = plan.files.reduce((t, f) => t + f.bytes, 0);
   const total = o.zip ? sum * 2 : sum;
   // one tick per text file, a few per audio file and for the zip (like the mock's pacing)
-  const ticks: Omit<ExportEvent, "meeting_id" | "state" | "total" | "folder" | "zip" | "error" | "skipped_screenshots">[] = [];
+  const ticks: Omit<ExportEvent, "meeting_id" | "state" | "total" | "folder" | "zip" | "error" | "skipped_screenshots" | "screenshots_unconfirmed">[] = [];
   let done = 0;
   for (const f of plan.files) {
     const n = f.part === "audio" ? 4 : 1;
@@ -556,7 +556,7 @@ function fakeExport(id: string, o: ExportOptions) {
   }
   if (o.zip) for (let i = 0; i < 4; i++) { ticks.push({ step: "zipping", file: `${plan.folder_name}.zip`, done }); done += sum / 4; }
   const emit = (e: Partial<ExportEvent> & Pick<ExportEvent, "state">) =>
-    exportListeners.forEach((l) => l({ meeting_id: id, step: null, file: "", done: 0, total, folder: null, zip: null, error: null, skipped_screenshots: 0, ...e }));
+    exportListeners.forEach((l) => l({ meeting_id: id, step: null, file: "", done: 0, total, folder: null, zip: null, error: null, skipped_screenshots: 0, screenshots_unconfirmed: null, ...e }));
   let i = 0;
   const tick = () => {
     if (job.cancelled) { exporting = null; emit({ state: "cancelled" }); return; }

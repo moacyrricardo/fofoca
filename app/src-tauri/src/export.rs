@@ -36,6 +36,8 @@ struct ExportEvent {
     error: Option<String>,
     /// Kept screenshots not exported because they changed since review (spec 027 D16).
     skipped_screenshots: usize,
+    /// Why no screenshot was exported: ownership couldn't be established (spec 027 D13).
+    screenshots_unconfirmed: Option<String>,
 }
 
 /// Refuse the meeting being recorded (its WAVs are still growing) and one being processed.
@@ -82,7 +84,7 @@ pub fn export_meeting(app: AppHandle, id: String, options: ExportOptions) -> Cmd
         .name("export".into())
         .spawn(move || {
             let state = handle.state::<AppState>();
-            let ev = |state, step, file: String, done, total| ExportEvent { meeting_id: id.clone(), state, step, file, done, total, folder: None, zip: None, error: None, skipped_screenshots: 0 };
+            let ev = |state, step, file: String, done, total| ExportEvent { meeting_id: id.clone(), state, step, file, done, total, folder: None, zip: None, error: None, skipped_screenshots: 0, screenshots_unconfirmed: None };
             let progress = |p: export::ExportProgress| {
                 let _ = handle.emit("export", ev("running", Some(p.step), p.file, p.done, p.total));
             };
@@ -99,6 +101,7 @@ pub fn export_meeting(app: AppHandle, id: String, options: ExportOptions) -> Cmd
                         folder: Some(done.folder.display().to_string()),
                         zip: done.zip.map(|z| z.display().to_string()),
                         skipped_screenshots: done.skipped_screenshots,
+                        screenshots_unconfirmed: done.screenshots_unconfirmed,
                         ..ev("done", None, String::new(), done.bytes, done.bytes)
                     }
                 }

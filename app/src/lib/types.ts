@@ -86,6 +86,8 @@ export interface ExportEvent {
   file: string; done: number; total: number; folder: string | null; zip: string | null; error: string | null;
   /** Kept screenshots left out because they changed since review (spec 027 D16). */
   skipped_screenshots: number;
+  /** Why no screenshot was exported: ownership couldn't be established (spec 027 D13). */
+  screenshots_unconfirmed: string | null;
 }
 
 /** Meeting screenshots (spec 027). */

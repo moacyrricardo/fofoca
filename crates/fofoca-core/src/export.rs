@@ -439,6 +439,9 @@ pub struct ExportDone {
     /// Kept screenshots not exported because their bytes changed since review, or they no longer
     /// resolve inside their folder (spec 027 D16).
     pub skipped_screenshots: usize,
+    /// Why no screenshot was exported at all: ownership couldn't be established (spec 027 D13).
+    /// The other parts were written.
+    pub screenshots_unconfirmed: Option<String>,
 }
 
 /// The export was cancelled (decision 15); everything it wrote is gone.
@@ -644,15 +647,23 @@ pub fn run(store: &Store, cfg: &Config, settings: &dyn Fn() -> crate::config::Sc
     // Spec 027 D13 "Export eligibility": decided under the meeting's lock before anything is
     // written. With matching on (read then) a complete re-scan runs first; either way only kept
     // pictures the arbiter gives to this meeting now are eligible, and when ownership can't be
-    // established the export stops here.
-    let eligible = if opts.screenshots { Some(screenshots::export_eligible(store, settings, id, chrono::Local::now().fixed_offset())?) } else { None };
+    // established only the screenshots part is skipped (no files, no links), with the reason.
+    let (eligible, unconfirmed) = match opts.screenshots.then(|| screenshots::export_eligible(store, settings, id, chrono::Local::now().fixed_offset())).transpose()? {
+        None => (None, None),
+        Some(screenshots::Eligible::Items(items)) => (Some(items), None),
+        Some(screenshots::Eligible::Unconfirmed(why)) => (Some(Vec::new()), Some(why)),
+    };
     let m = store.load(id)?;
     let (entries, parts, skipped_screenshots) = entries(store, &m, &cfg.language, opts, true, eligible)?;
-    anyhow::ensure!(!opts.screenshots || parts.screenshots_kept > 0 || skipped_screenshots == 0, "the kept screenshots changed since review — open the meeting to review them again");
+    if let Some(why) = &unconfirmed {
+        anyhow::ensure!(!entries.is_empty(), "screenshots not exported: {why}");
+    }
+    let shots_ok = unconfirmed.is_some();
+    anyhow::ensure!(!opts.screenshots || shots_ok || parts.screenshots_kept > 0 || skipped_screenshots == 0, "the kept screenshots changed since review — open the meeting to review them again");
     anyhow::ensure!(!opts.notes || parts.notes.is_some(), "this meeting has no summary or checked notes");
     anyhow::ensure!(!opts.tasks || parts.tasks > 0, "this meeting has no tasks");
     anyhow::ensure!(!opts.audio || parts.audio_tracks > 0, "this meeting's audio isn't kept");
-    anyhow::ensure!(!opts.screenshots || parts.screenshots_kept > 0, "this meeting has no screenshots kept");
+    anyhow::ensure!(!opts.screenshots || shots_ok || parts.screenshots_kept > 0, "this meeting has no screenshots kept");
     anyhow::ensure!(!entries.is_empty(), "nothing to export: pick at least one part");
     // Opened first: deleting the audio (spec 011) during the export can't break the copy.
     // (A screenshot deleted meanwhile fails the export here, before anything is written.)
@@ -754,7 +765,7 @@ pub fn run(store: &Store, cfg: &Config, settings: &dyn Fn() -> crate::config::Sc
         None
     };
     cleanup.0.clear();
-    Ok(ExportDone { folder, zip, files: entries.len(), bytes: files, skipped_screenshots })
+    Ok(ExportDone { folder, zip, files: entries.len(), bytes: files, skipped_screenshots, screenshots_unconfirmed: unconfirmed })
 }
 
 #[cfg(test)]
@@ -1263,15 +1274,27 @@ mod tests {
         // (c) B was paused over that moment: its core claim there gives the picture to nobody
         f.store.update_meta(&b, |m| m.pauses = vec![crate::model::Pause { at_s: 20.0, from: "2026-11-20T14:26:50-03:00".into(), to: Some("2026-11-20T14:28:00-03:00".into()) }]).unwrap();
         assert_eq!(exported(&|| off.clone()).unwrap(), vec!["screenshots/01-00.png".to_string()]);
-        // (a) a meeting's record can't be read: ownership can't be established, so the export
-        // stops before writing anything, with matching off or on
-        let before = f.listing();
+        // (a) a meeting's record can't be read: ownership can't be established, so only the
+        // screenshots part is skipped (no files, no links), the rest is written, and the result
+        // says why; with matching off or on
         std::fs::write(f.store.dir(&b).join("meta.json"), b"{ not json").unwrap();
         for settings in [&off, &on] {
-            let err = exported(&|| settings.clone()).unwrap_err().to_string();
-            assert!(err.contains("can't confirm which screenshots"), "{err}");
-            assert_eq!(f.listing(), before, "nothing written");
+            let done = run(&f.store, &f.cfg, &|| settings.clone(), &a, &with, &|_| {}, &AtomicBool::new(false)).unwrap();
+            let files = files_in(&done.folder);
+            assert!(files.iter().any(|x| x.starts_with("transcript")), "the rest is written: {files:?}");
+            assert!(!files.iter().any(|x| x.starts_with("screenshots")), "no screenshot copied: {files:?}");
+            let md = files.iter().find(|x| x.ends_with(".md") && x.starts_with("transcript")).map(|x| std::fs::read_to_string(done.folder.join(x)).unwrap()).unwrap_or_default();
+            assert!(!md.contains("screenshots/"), "no screenshot linked");
+            assert!(done.screenshots_unconfirmed.as_deref().is_some_and(|w| w.contains("can't confirm which screenshots")), "{:?}", done.screenshots_unconfirmed);
+            std::fs::remove_dir_all(&done.folder).unwrap();
         }
+        // only the Screenshots part ticked: nothing else to write, so the export fails with the
+        // reason and writes nothing
+        let before = f.listing();
+        let only_shots = ExportOptions { transcript: None, notes: false, tasks: false, ..with.clone() };
+        let err = run(&f.store, &f.cfg, &|| off.clone(), &a, &only_shots, &|_| {}, &AtomicBool::new(false)).unwrap_err().to_string();
+        assert!(err.contains("screenshots not exported") && err.contains("can't confirm"), "{err}");
+        assert_eq!(f.listing(), before, "nothing written");
         // without the Screenshots part the rest still exports
         let text = ExportOptions { screenshots: false, ..with.clone() };
         assert!(run(&f.store, &f.cfg, &|| off.clone(), &a, &text, &|_| {}, &AtomicBool::new(false)).is_ok());

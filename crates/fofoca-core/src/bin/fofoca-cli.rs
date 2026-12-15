@@ -684,6 +684,9 @@ fn export(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         println!("{}", z.display());
     }
     eprintln!("{} file(s), {:.1} MB", done.files, done.bytes as f64 / 1e6);
+    if let Some(why) = &done.screenshots_unconfirmed {
+        eprintln!("screenshots not exported: {why}");
+    }
     Ok(())
 }
 
