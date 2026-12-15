@@ -322,5 +322,13 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
 - **The app and the CLI can process the same meeting at once** (no cross-process step lock). The
   CLI runs graphs only when asked; a lock can follow the `meta.json` cross-process lock already
   noted after spec 025.
+- **Stop still waits for the live tail, against "recording never waits".** The session
+  transcribes the buffered audio left at Stop before it frees the slot (D9), so Record is refused
+  for that moment ("a recording is already running"). The wait is as long as the live lane's
+  backlog, as before this spec. Accepted for now (review of #53, S7). It goes away when the tail
+  moves to a background step with 018/019's per-track live worker.
+- **No test of a slow last chunk at Stop.** Neither a delayed last live chunk nor a Record
+  pressed during the drain (with a ready disk step) is tested. That needs a fake Whisper server
+  in the session test harness (review of #53, S7).
 - **Heavy CPU work is simply off during recordings** (D6) until 026 is explained, so on an all-CPU
   setup nothing after-call runs during a long day of back-to-back calls.
