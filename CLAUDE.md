@@ -20,17 +20,9 @@ Version-bump policy: AGENTS.md "Versions and releases" — only a release PR bum
 
 ## Build & test
 
-Toolchain: Rust (workspace `crates/fofoca-core`, `app/src-tauri`), Node + npm, `cargo tauri`.
-Run all of these before every commit:
-
-```bash
-cargo test -p fofoca-core
-cargo clippy --workspace --all-targets        # must be warning-free
-cd app && npm run check && npm test && npm run build
-```
-
-One module: `cargo test -p fofoca-core <filter>`, or `cd app && npm test` for the UI logic.
-Tests needing real models or audio are `#[ignore]` and read their inputs from env vars.
+The checks, toolchain and run commands are AGENTS.md "Checks" and "Running it" (imported above);
+they aren't repeated here. One module: `cargo test -p fofoca-core <filter>`, or `cd app && npm test`
+for the UI logic.
 
 ## Dev server
 
