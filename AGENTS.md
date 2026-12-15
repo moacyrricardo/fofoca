@@ -100,8 +100,12 @@ Tests that need real models or real audio are `#[ignore]` and take their inputs 
     appimage/fo-foca_X.Y.Z_amd64.AppImage deb/fo-foca_X.Y.Z_amd64.deb fofoca-setup.sh SHA256SUMS
   ```
   The notes say what's new per spec and repeat the Install steps with the release's file names.
-- **Test builds from a PR** (before it merges) are pre-releases: tag `vX.Y.Z-prN` on the PR's head
-  commit, `gh release create … --prerelease`, version files unchanged, same four assets.
+- **Test builds from a PR** (before it merges) are pre-releases of the **next** version: X.Y.Z is
+  the version the next release will carry (by the rule above), so `vX.Y.Z-prN` sorts after the
+  current release. For the build only, set the three version files to `X.Y.Z-prN` without
+  committing, so the assets are named `fo-foca_X.Y.Z-prN_amd64.*` and never collide with a stable
+  release's. Publish with `gh release create vX.Y.Z-prN --target <PR head sha> --prerelease …`
+  (without `--target`, a missing tag is created at `main`'s tip), with the same four assets.
 - Publishing a release changes nothing in the repo: the README links the Releases page and the
   `docs/` release card reads the API.
 
