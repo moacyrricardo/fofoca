@@ -54,12 +54,23 @@ What this showed:
 ## Decision
 
 1. **One slicer per track.** A slice opens when its track starts speaking and closes at that track's
-   own pause (≥ 350 ms), between `min_s` and `max_s`, never mid-word (cut at the quietest point in
+   own pause: a **raw gap of ≥ `pause_ms` = 400 ms** (4 frames of 100 ms) of non-speech frames,
+   counted on the frame classification **before** `speech_spans`' padding and merging (rule in
+   Decision 2), between `min_s` and `max_s`, never mid-word (cut at the quietest point in
    the last 3 s at `max_s`). Silence is never sliced. Short speech under `min_s` is held for up to
    `hold_s` and joins the track's next slice.
-2. **Speech detection reuses 020's.** The slicer uses the same span rules as
-   `audio::speech::speech_spans`, as a streaming variant with a rolling ~30 s noise floor. It lives in
-   `audio/speech.rs`, not as a second detector.
+2. **Speech detection reuses 020's, with one rule stated in `SpeechOpts` terms.** A frame
+   (`FRAME`, 100 ms) is speech when its RMS is above `max(min_rms, floor × floor_multiplier)`, as in
+   `speech_spans`; the streaming variant keeps a rolling ~30 s floor instead of the whole buffer's.
+   - **Slice boundaries** use the raw frames: a gap of ≥ `pause_ms` non-speech frames closes a
+     slice. `pause_ms` is a new `SpeechOpts` field (default 400 ms, a whole number of frames).
+   - **The speech sent inside a slice** uses `speech_spans`' own rules (`pad` 300 ms, `merge_gap`
+     600 ms, `min_span`), so a slice's spans are exactly what `speech_spans` would return on it.
+   - `pause_cut` (50 ms windows, 350 ms) is the old mixed loop's and isn't used by the slicer.
+   - **The measured rows above used #25's detector** (`has_speech`-style 50 ms windows), which
+     isn't in the base. This rule is therefore **unmeasured**; the bench re-runs it before the
+     gate.
+   It lives in `audio/speech.rs`, not as a second detector.
 3. **Per-track `min_s`.** The call track's turns are longer, and cutting them at every pause was the
    main source of extra requests. The call track gets a higher `min_s` than the mic (starting point:
    call = 2 × mic). That keeps short "You" replies separate, which is what labels need, while sending
@@ -115,7 +126,10 @@ impl Slicer {
 
   `Custom` maps its chunk length to `max_s`, with Balanced's `min_s` / `hold_s` capped at half and
   three quarters of it.
-- Test that the streaming detector and `speech_spans` agree on the same complete buffer.
+- **Agreement test:** on a complete synthetic buffer with **stationary** noise (so the rolling and
+  whole-buffer floors are equal) plus speech bursts, the streaming detector's spans equal
+  `speech_spans`' spans, with each edge within one frame (100 ms). A gap of 3 frames doesn't close
+  a slice; a gap of 4 does.
 - Unit tests (synthetic): one 10 s turn → 1 slice; 3 turns with 1 s pauses → 3; a 40 s monologue at
   `max_s` 20 → 2–3 slices cut at quiet points; a 0.5 s "uhum" before a turn 5 s later → merged; a
   lone "uhum" → queued after `hold_s`; silence → none; `finish()` flushes; a pause closes everything.
