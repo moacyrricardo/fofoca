@@ -296,8 +296,7 @@ fn retranscribe(state: State<AppState>, id: String) -> CmdResult<()> {
     if state.scheduler.is_pending(&id) {
         return Err("processing already queued for this meeting".into());
     }
-    let imported = state.store.load(&id).map_err(err)?.meta.imported_from.is_some();
-    pipeline::queue_graph(&state.store, &id, &pipeline::rerun_graph(&state.cfg(), imported, false), |_| {}).map_err(err)?;
+    pipeline::queue_rerun(&state.store, &state.cfg(), &id).map_err(err)?;
     state.scheduler.enqueue(&id, Class::User).map_err(err)
 }
 

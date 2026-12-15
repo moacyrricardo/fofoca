@@ -339,6 +339,12 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   by it. If that write fails, the meeting is saved `finished` with nothing queued, and "quit
   after save" stays open with an error instead of quitting (`saved_for_quit`). Tests:
   `a_failed_save_never_authorizes_deleting_the_audio`, `quit_after_save_waits_for_a_stored_graph`.
+- **S4, a restart ignored Retranscribe on an unfinished meeting.** Retranscribe accepts audio a
+  crash left behind (`finished = false`), but neither the app nor the CLI set `finished`, so
+  the next start never resumed the graph, and success never set it as the base did. Both now
+  queue through `pipeline::queue_rerun`, which sets `finished = true` in the graph's write. A
+  live recording is still refused, and an unfinished meeting nobody asked for is still left
+  alone (`a_requested_recovery_resumes_after_a_restart`).
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:

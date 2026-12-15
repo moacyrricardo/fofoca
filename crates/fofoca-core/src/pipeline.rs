@@ -471,11 +471,17 @@ impl Report {
     }
 }
 
+/// Queue Retranscribe's graph (the app and the CLI). An explicit request, so the meeting is
+/// `finished` in the same write: a recording cut short by a crash (left unfinished) is resumed
+/// after a restart like any other (028 review S4). The caller refuses a live recording.
+pub fn queue_rerun(store: &Store, cfg: &Config, id: &str) -> Result<MeetingMeta> {
+    let imported = store.load(id)?.meta.imported_from.is_some();
+    queue_graph(store, id, &rerun_graph(cfg, imported, false), |m| m.finished = true)
+}
+
 /// Retranscribe a stored meeting on this thread (the CLI): the re-run graph, inline.
 pub fn retranscribe(store: &Store, cfg: &Config, id: &str, progress: &dyn Fn(Step, f64)) -> Result<ChainReport> {
-    let meta = store.load(id)?.meta;
-    let steps = rerun_graph(cfg, meta.imported_from.is_some(), false);
-    queue_graph(store, id, &steps, |_| {})?;
+    queue_rerun(store, cfg, id)?;
     run_report(store, cfg, id, progress)
 }
 

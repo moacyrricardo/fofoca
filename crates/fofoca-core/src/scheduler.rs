@@ -1023,6 +1023,24 @@ mod runner_tests {
         assert!(!s.is_pending(&live));
     }
 
+    /// 028 review S4: Retranscribe on a recording a crash left unfinished is resumed after a
+    /// restart, and ends finished and processed; an unfinished meeting nobody asked for is not.
+    #[test]
+    fn a_requested_recovery_resumes_after_a_restart() {
+        let env = Env::new("recover");
+        let id = env.store.create(&StartInfo::default()).unwrap().id; // cut short: never finished
+        let other = env.store.create(&StartInfo::default()).unwrap().id;
+        env.store.update_meta(&other, |m| m.queued = vec!["notes".into()]).unwrap();
+        pipeline::queue_rerun(&env.store, &Config::default(), &id).unwrap();
+        assert!(env.meta(&id).finished, "in the graph's write");
+        let s = env.start(); // the app quit before anything ran; this is the next start
+        until("processed", || env.meta(&id).queued.is_empty());
+        let m = env.meta(&id);
+        assert!(m.finished && m.processed);
+        assert!(env.starts(&id).contains(&TrackCall));
+        assert!(env.starts(&other).is_empty() && !s.is_pending(&other));
+    }
+
     #[test]
     fn a_failed_step_holds_the_rest_and_retry_runs_it_first() {
         let env = Env::new("retry");
