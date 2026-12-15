@@ -345,6 +345,12 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   queue through `pipeline::queue_rerun`, which sets `finished = true` in the graph's write. A
   live recording is still refused, and an unfinished meeting nobody asked for is still left
   alone (`a_requested_recovery_resumes_after_a_restart`).
+- **S5, a noisy conversion could stall the heavy CPU slot.** `convert` piped ffmpeg's stderr but
+  read it only after ffmpeg exited. A decoder writing more than a pipe holds blocked on the
+  write, never exited, and held the slot until a recording cancelled it. stderr is now read on
+  its own thread while ffmpeg runs, keeping the last 4 KiB for the error message. Test:
+  `a_noisy_converter_neither_stalls_nor_floods_the_error` (1 MiB of stderr: success, failure,
+  and cancelled in under 3 s).
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
