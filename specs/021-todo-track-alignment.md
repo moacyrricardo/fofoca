@@ -142,11 +142,23 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
 - **Speaker separation (`pipeline::separate_speakers`, and 025's mic run):** map the diarization
   turns from file time to meeting time through the matching track's map, before
   `speakers::assign`.
-- **Live (mixed, until 018):** the session counts the samples taken from each buffer
-  (`mic_taken`, `sys_taken`). A live segment's time is the call map applied to
-  `sys_taken_at_chunk_start / 16000 + r.start`, because the mixed chunk's audio is positioned by
-  the call track. `offset_s` is kept only to schedule partial summaries. The live You/Call guess
-  inside a chunk is unchanged. Its misplacement of mic audio within a chunk is 018's to remove.
+- **Live (mixed, until 018): chunks are paired by meeting time, not sample index.** Today the loop
+  takes the same number of samples from each buffer (`session.rs`, `take(n)` on both). After a mic
+  drop, the mic buffer is behind, so every later chunk mixes call audio with mic audio from a
+  different moment, and the You/Call guess (`audio::attribute`) compares the wrong seconds.
+  - The call track sets the chunk: `n` call samples covering meeting time `[a, b)` (call map).
+  - The mic contributes the samples its map places in `[a, b)`, via `to_file`. Where the mic has
+    a gap, the mix gets zeros there, in memory only; the WAV is untouched.
+  - Mic samples that fall before `a` (late arrivals) go to the previous chunk's position if it's
+    still open, otherwise they're dropped from the mix (they're still in `mic.wav` for 020).
+  - A live line's time is `a + r.start`.
+  - `offset_s` stays only to schedule partial summaries.
+  - With the pairing fixed, the remaining live error is the loudness guess itself, which 018
+    removes.
+- **Test (unit, live loop with synthetic buffers):** the mic loses 5 s at minute 1. With pairing by
+  meeting time, a chunk's mic and call samples come from the same meeting interval (within one
+  anchor's accuracy), and `attribute` labels a mic-only burst You. Paired by sample index (today),
+  the same input labels it from the wrong seconds.
 - **018/019 (later):** each slice carries its file range, and its lines are mapped through their
   own track's map. They should state this when they're reworked.
 
