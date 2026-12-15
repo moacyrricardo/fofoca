@@ -240,6 +240,30 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
 - **Checks:** `cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets` (no warnings),
   and in `app/`: `npm run check`, `npm test`, `npm run build`.
 
+## Acceptance
+
+The structure is built whatever the cause, so the timing report decides nothing; acceptance is
+about the map working. There is no WAV padding to put behind a flag or roll back. The 85 ms start
+lag is absorbed by the first anchor.
+
+- **Synthetic (unit tests, §6):** all `TimeMap` cases and the combined case pass; the combined case
+  keeps every mapped time within **0.1 s**, and replay targets within **0.08 s** outside gaps.
+- **Probe:** `fofoca-cli timing-probe --minutes 10`, run 3 times on the reference laptop. For each
+  run and track, the report's samples ÷ 16 000 + the sum of its gaps equals the track's wall span
+  within **0.3 s**.
+- **Real meeting:** one call of **≥ 20 minutes** recorded with this build (the user records it;
+  numbers only). The report:
+  - **identity check:** `timing.json` exists, and each track's `samples` equals the WAV's sample
+    count;
+  - **gap check:** each gap the report lists is ≥ 0.25 s, and their total plus the mic WAV's length
+    equals the mic's wall span within 0.3 s;
+  - **sync check (by ear):** at the start, middle and end, You and Call lines are in turn order,
+    and replay's highlight follows each track's audio within about 0.3 s.
+
+  The numbers go into Implementation Notes; the by-ear check says so.
+- **No split into two PRs:** no step waits on recorded meetings to choose a design, so §1–§6 ship
+  together.
+
 ## Known Gaps
 
 - **Past meetings** have no anchors, so they keep the identity map and today's drift. A map
