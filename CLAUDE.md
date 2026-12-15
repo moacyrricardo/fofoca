@@ -26,10 +26,10 @@ for the UI logic.
 
 ## Dev server
 
-Start: `cd app && npm run build && npx vite preview`  (fake backend, no Tauri)
-Port:  4173  (vite preview default)
+Start: `cd app && npm ci && npm run build && npx vite preview --strictPort`  (fake backend, no Tauri)
+Port:  4173  (vite preview default; `--strictPort` fails instead of moving to another port)
 Ready: `curl -sf http://localhost:4173/` succeeds
-Stop:  `kill $(lsof -ti :4173)`
+Stop:  `lsof -t -iTCP:4173 -sTCP:LISTEN | xargs -r kill` (only the listener; a no-op when nothing runs)
 Auth:  none — no dev-login.
 
 ## UI evidence
