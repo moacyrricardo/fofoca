@@ -185,8 +185,15 @@ comes from the user's setup**, never from code.
     D5) and resume on the next start (D8). The existing "quit after save" waits only for the stop
     write, not for processing. The quit dialog says how many meetings are still being processed
     and that they continue next time.
-  - **Retention (011)** is a step (`retention`), so audio is never deleted while a step that reads
-    it is still queued.
+  - **Retention (011)** is the graph's last step (`retention`). It needs every other step done or
+    skipped, so a failed step holds it, and the audio, until a Retry succeeds. The policy is then
+    applied once, after the final outcome. `processed` follows spec 011: it is true when every
+    step is done. A skipped step (models missing, audio gone, a fallback summary, a recording
+    that failed to save) leaves it false, so `after_processing` keeps the audio for a re-run.
+    "Too little was said for a summary" is not a skip: `notes` is done without a summary, as 011's
+    Implementation Notes say. Sweeps outside the graph (app start, a Settings change, the `days`
+    policy) never delete the audio of a meeting that still has a step other than `retention`
+    queued. Once its graph is done, `days` applies by age as before.
 
 ### What the user sees
 
