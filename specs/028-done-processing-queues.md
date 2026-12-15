@@ -82,25 +82,39 @@ comes from the user's setup**, never from code.
   |---|---|---|
   | `track_call` | `system.wav` | asr |
   | `track_you` | `mic.wav` (none for imports) | asr |
+  | `merge` | `track_call`, `track_you` done (or skipped) | light CPU |
   | `diarize` | `system.wav` only | diarize → cpu (heavy) |
-  | `speakers` | `track_call`, `track_you`, `diarize` done | light CPU |
-  | `notes` | `speakers` done (or skipped) | llm |
-  | `retention` | every step that reads the audio done | disk |
+  | `speakers` | `merge` (when in the graph) and `diarize` done | light CPU |
+  | `notes` | `speakers` done (or skipped); `merge` when speakers are off | llm |
+  | `retention` | every other step of the graph done or skipped | disk |
 
   Imports add `convert` (ffmpeg, cpu heavy) before everything else; it reads `imported_from`.
   Steps that are off in Settings (`transcript_after`, `speakers_after`, `notes_after`), or that the
   user skipped (Stop without a summary skips `notes`), are not added. A step that is skipped
   (models missing, audio gone, too few words) counts as done for the steps after it and leaves the
   meeting `processed = false`, as today.
+  - **When the per-track transcript runs** (spec 020): after the call when `transcript_after` is
+    on, and always when the live transcript is off (record-only: it is that mode's only
+    transcription, 020 §6); always for Retranscribe and imports, whatever the toggle (020 §9,
+    §10). Otherwise the live transcript is the saved one and `merge` isn't in the graph.
   - `track_call` and `track_you` each write their own result atomically
-    (`transcript.track-call.jsonl`, `transcript.track-you.jsonl`); `speakers` merges them with
-    `merge_tracks` and writes `transcript.tracks.jsonl` as today. So one track can be done while
+    (`transcript.track-call.jsonl`, `transcript.track-you.jsonl`), so one track can be done while
     the other waits, and a crash between them redoes only the missing one.
+  - **`merge` publishes the transcript, whatever speakers and notes do.** It merges the track
+    files with `merge_tracks` and writes `transcript.tracks.jsonl` and the saved transcript (the
+    live one is kept as `transcript.live.jsonl`), and drops the old notes, which cite the
+    transcript it replaced. An import has one track (Call) and merges it alone. `merge` is
+    skipped and the live transcript stays the saved one (020 §8) when the audio is gone, when a
+    recording has only one track stored, or when the tracks found no speech. A track step
+    recorded as done whose file is missing fails `merge` instead of publishing the other track
+    alone. The track files are removed only after `merge`'s outcome is recorded, so a `merge`
+    cut short and run again gives the same transcript.
   - `diarize` writes the voice turns atomically to `turns.json`; `speakers` reads them. This splits
     today's `separate_speakers` into its two halves. The Speakers tab's re-run (`separate_speakers`
     as one call) keeps working.
-  - With speaker separation off, `notes` needs `track_call` and `track_you`; with the per-track
-    transcript off, `diarize` still runs and `speakers` uses the live transcript, as today.
+  - With speaker separation off, `notes` needs `merge`; with the per-track transcript off,
+    `diarize` still runs and `speakers` uses the live transcript, as today. `speakers` without
+    `turns.json` (diarization skipped) is skipped.
 
   What this allows, by layout:
   - **swap (default):** at Stop, `diarize` starts on the CPU **while** Whisper transcribes the
@@ -274,7 +288,8 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
 ## Implementation Notes
 
 ### How the build differed from the spec
-- **A `merge` step (light CPU) was added** between the track steps and `speakers`. It turns
+- **A `merge` step (light CPU) was added** between the track steps and `speakers` (written into
+  D3 after the spec review, #53 S2). It turns
   `transcript.track-call.jsonl` and `transcript.track-you.jsonl` into `transcript.tracks.jsonl`
   and the saved transcript, then removes the per-track files. The spec had `speakers` merge the
   tracks, but then "speaker separation off" would have no merged transcript. `speakers` now needs
