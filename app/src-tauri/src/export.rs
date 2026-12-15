@@ -80,7 +80,7 @@ pub fn export_meeting(app: AppHandle, id: String, options: ExportOptions) -> Cmd
     let state = app.state::<AppState>();
     {
         let session = state.session.lock().unwrap();
-        check_export(&id, session.as_ref().map(|s| s.meeting.id.as_str()), state.jobs.is_pending(&id))?;
+        check_export(&id, session.as_ref().map(|s| s.meeting.id.as_str()), state.scheduler.is_pending(&id))?;
     }
     let cancel = Arc::new(AtomicBool::new(false));
     {

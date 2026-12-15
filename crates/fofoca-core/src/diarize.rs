@@ -16,11 +16,12 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::{Tensor, TensorRef};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::audio::SAMPLE_RATE;
 
 /// A stretch of one speaker's voice, in seconds from the start of the audio.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Turn {
     pub start: f64,
     pub end: f64,
@@ -48,13 +49,23 @@ const MIN_EMBED_S: f64 = 0.8;
 const MIN_TURN_S: f64 = 0.4;
 
 pub fn separate(samples: &[i16], segmentation_model: &Path, embedding_model: &Path, opts: &Options) -> Result<Vec<Turn>> {
-    let regions = speech_regions(samples, segmentation_model)?;
+    separate_cancellable(samples, segmentation_model, embedding_model, opts, &AtomicBool::new(false))
+}
+
+/// [`separate`], giving up with an error as soon as `cancel` is set: it is checked between
+/// segmentation windows and between embeddings, so it stops within a fraction of a second
+/// (spec 028, D5).
+pub fn separate_cancellable(samples: &[i16], segmentation_model: &Path, embedding_model: &Path, opts: &Options, cancel: &AtomicBool) -> Result<Vec<Turn>> {
+    let regions = speech_regions_cancellable(samples, segmentation_model, cancel)?;
     if regions.is_empty() {
         return Ok(Vec::new());
     }
     let mut embedder = embedding_session(embedding_model)?;
     let mut embeddings: Vec<Option<Vec<f32>>> = Vec::with_capacity(regions.len());
     for &(start, end) in &regions {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
         let e = if end - start >= MIN_EMBED_S {
             let a = (start * SAMPLE_RATE as f64) as usize;
             let b = ((end * SAMPLE_RATE as f64) as usize).min(samples.len());
@@ -103,6 +114,10 @@ fn frame_time(window: usize, frame: usize) -> f64 {
 
 /// Speech regions `(start_s, end_s)` from segmentation-3.0, split at speaker-class changes.
 pub fn speech_regions(samples: &[i16], model: &Path) -> Result<Vec<(f64, f64)>> {
+    speech_regions_cancellable(samples, model, &AtomicBool::new(false))
+}
+
+fn speech_regions_cancellable(samples: &[i16], model: &Path, cancel: &AtomicBool) -> Result<Vec<(f64, f64)>> {
     // segmentation-3.0 is unaffected by the optimizer (identical regions either way).
     let mut sess = session(model, GraphOptimizationLevel::Level3)?;
     let mut padded = samples.to_vec();
@@ -111,6 +126,9 @@ pub fn speech_regions(samples: &[i16], model: &Path) -> Result<Vec<(f64, f64)>> 
     let mut classes: Vec<usize> = Vec::new();
     let mut positions: Vec<(usize, usize)> = Vec::new(); // (window, frame in window) per class
     for (w, chunk) in padded.chunks(SEG_WINDOW).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
         let input = Array1::from_iter(chunk.iter().map(|&x| x as f32)).insert_axis(Axis(0)).insert_axis(Axis(0));
         let out = sess.run(ort::inputs![TensorRef::from_array_view(input.view().into_dyn())?])?;
         let (shape, data) = out.get("output").context("segmentation output")?.try_extract_tensor::<f32>()?;

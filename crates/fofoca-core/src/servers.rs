@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{data_dir, Config, Device};
@@ -28,6 +29,12 @@ impl ModelServer {
     /// (typically: out of GPU memory).
     /// `device` picks GPU (the configured one) or CPU (spec 015).
     pub fn start(kind: Kind, cfg: &Config, device: Device) -> Result<ModelServer> {
+        Self::start_cancellable(kind, cfg, device, &AtomicBool::new(false))
+    }
+
+    /// [`ModelServer::start`] that stops loading, and the process, as soon as `cancel` is set
+    /// (spec 028: a recording that starts takes the GPU back within a moment).
+    pub fn start_cancellable(kind: Kind, cfg: &Config, device: Device, cancel: &AtomicBool) -> Result<ModelServer> {
         let port = free_port()?;
         let log_dir = data_dir().join("logs");
         std::fs::create_dir_all(&log_dir)?;
@@ -81,12 +88,12 @@ impl ModelServer {
 
         let mut server = ModelServer { kind, base_url: format!("http://127.0.0.1:{port}"), child };
         server
-            .wait_ready(Duration::from_secs(180))
+            .wait_ready(Duration::from_secs(180), cancel)
             .with_context(|| format!("{kind:?} server did not start — see {}", log_path.display()))?;
         Ok(server)
     }
 
-    fn wait_ready(&mut self, timeout: Duration) -> Result<()> {
+    fn wait_ready(&mut self, timeout: Duration, cancel: &AtomicBool) -> Result<()> {
         let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build()?;
         let deadline = Instant::now() + timeout;
         let probe = match self.kind {
@@ -102,6 +109,9 @@ impl ModelServer {
                 if r.status().is_success() {
                     return Ok(());
                 }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
             }
             if Instant::now() > deadline {
                 bail!("timed out after {timeout:?}");

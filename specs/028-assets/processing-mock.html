@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fo-foca — spec 028 processing mock</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Spec 028, D10: a facsimile of today's Processing screen (app/src/screens/Processing.svelte) and
+  meeting list row (app/src/screens/Meetings.svelte), in the app's tokens (app/src/app.css), with
+  only D10's change applied. Hash routes pick a state:
+    #processing    after Stop: this meeting's steps, several running at once (swap layout)
+    #back-to-back  a second recording started while the first is processing (live lane first)
+    #list          the meeting list: Queued, running steps, done
+    #failed        a failed step: Retry on the processing screen and on the list row
+  Every meeting, title and line here is invented.
+-->
+<style>
+  :root {
+    --navy: #172c41; --navy-2: #1c3550; --navy-3: #24425f; --side: #132639; --line: #2d4d6b;
+    --ink: #eaf3f6; --ink-2: #a9c4d0; --ink-3: #7e9cab;
+    --teal: #64bfc4; --coral: #fd8f6e; --peach: #f6a27f;
+    --ok: #7fd69a; --warn: #f3c56b; --bad: #ff7d7d;
+    --font: "Nunito", "Quicksand", ui-rounded, "SF Pro Rounded", "Varela Round", "Segoe UI", system-ui, sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--navy); color: var(--ink); font-family: var(--font); font-size: 14.5px; }
+  h1 { font-size: 25px; margin: 0 0 4px; letter-spacing: .2px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  button { font-family: inherit; }
+  .muted { color: var(--ink-2); } .faint { color: var(--ink-3); }
+  .btn { font-weight: 800; font-size: 14px; border-radius: 12px; border: 0; padding: 10px 16px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+  .btn.rec { background: var(--coral); color: #3b1205; }
+  .btn.teal { background: var(--teal); color: #08262a; }
+  .btn.ghost { background: transparent; color: var(--ink); border: 1.5px solid var(--line); }
+  .btn.ghost:hover { border-color: var(--teal); }
+  .btn.sm { padding: 6px 11px; font-size: 12.5px; border-radius: 9px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; border-radius: 20px; padding: 3px 10px; background: var(--navy-3); color: var(--ink-2); border: 1px solid var(--line); white-space: nowrap; }
+  .chip.gpu { color: #bfeff2; border-color: #3f8d93; background: #1d4652; }
+  .chip.cpu { color: #ffd9cb; border-color: #9b5d49; background: #4a2f2a; }
+  .chip.ok { color: #c9f3d6; border-color: #3f8a58; background: #1f4430; }
+  .chip.bad { color: #ffd2d2; border-color: #a04848; background: #4a2626; }
+  .chip.label { color: #d8eef0; border-color: #35647a; background: #1a3a4f; font-weight: 600; }
+  .chip.label::before { content: "#"; opacity: .55; margin-right: -3px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .dot.ok { background: var(--ok); } .dot.live { background: var(--coral); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .spin { width: 11px; height: 11px; border: 2px solid var(--line); border-top-color: var(--teal); border-radius: 50%; animation: sp .8s linear infinite; flex: none; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+
+  /* mock-only: state switcher */
+  .mockbar { position: fixed; top: 0; left: 0; right: 0; z-index: 20; display: flex; gap: 6px; align-items: center; padding: 6px 12px; background: #0d1c2b; border-bottom: 1px dashed var(--line); font-size: 12px; color: var(--ink-3); }
+  .mockbar a { color: var(--ink-2); text-decoration: none; border: 1px solid var(--line); border-radius: 8px; padding: 2px 9px; font-weight: 700; }
+  .mockbar a.on { border-color: var(--teal); color: var(--ink); background: #1d4652; }
+
+  .app { display: flex; height: 100%; padding-top: 34px; }
+  .side { width: 212px; background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 16px 12px; gap: 4px; flex: none; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 2px 6px 16px; }
+  .brand .logo { width: 38px; height: 38px; border-radius: 10px; background: linear-gradient(135deg, var(--teal), #3f8d93); display: grid; place-items: center; font-size: 20px; }
+  .brand b { font-size: 20px; } .brand small { display: block; font-size: 11px; color: var(--ink-3); font-weight: 600; margin-top: -2px; }
+  .nav { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px; color: var(--ink-2); font-weight: 700; font-size: 14px; border: 0; background: none; text-align: left; cursor: pointer; }
+  .nav.on { background: var(--navy-3); color: var(--ink); }
+  .nav .dot { margin-left: auto; }
+  .grow { flex: 1; }
+  .hwchip { border: 1px solid var(--line); border-radius: 12px; padding: 10px; font-size: 12px; color: var(--ink-2); background: var(--navy-2); }
+  .hwchip b { color: var(--ink); font-size: 12.5px; }
+  .main { flex: 1; min-width: 0; overflow: auto; }
+
+  /* Processing screen (facsimile + D10) */
+  .proc { max-width: 640px; margin: 30px auto; text-align: center; padding: 0 20px; }
+  .mascot { width: 150px; height: 112px; border-radius: 16px; margin: 0 auto; background: radial-gradient(circle at 50% 40%, #2c5470, #1a3349); display: grid; place-items: center; font-size: 54px; }
+  .proc h1 { margin-top: 12px; }
+  .steps { text-align: left; margin: 22px 0 18px; display: flex; flex-direction: column; gap: 10px; }
+  .step { display: flex; align-items: center; gap: 12px; background: var(--navy-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .step .chip { margin-left: auto; }
+  .st { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--line); flex: none; display: grid; place-items: center; font-size: 12px; font-weight: 900; }
+  .step.done .st { background: var(--ok); border-color: var(--ok); color: #0d2a17; }
+  .step.running .st { border-top-color: var(--teal); animation: sp .8s linear infinite; }
+  .step.waiting { opacity: .6; }
+  .step.skipped { opacity: .6; } .step.skipped .st { border-style: dashed; }
+  .step.failed { border-color: #a04848; } .step.failed .st { background: var(--bad); border-color: var(--bad); color: #3a0c0c; }
+  .d { font-size: 12.5px; color: var(--ink-3); }
+  .d .why { color: var(--warn); }
+  .bar { height: 4px; border-radius: 4px; background: var(--navy-3); margin-top: 6px; overflow: hidden; width: 220px; }
+  .bar i { display: block; height: 100%; background: var(--teal); }
+  .stepright { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .actions { display: flex; gap: 10px; justify-content: center; }
+  .note { font-size: 12.5px; color: var(--ink-3); margin-top: 10px; }
+  .livebanner { display: flex; align-items: center; gap: 10px; background: #3a2a2a; border: 1px solid #9b5d49; border-radius: 12px; padding: 10px 14px; text-align: left; margin-top: 16px; }
+
+  /* Meeting list (facsimile + D10) */
+  .screen { padding: 26px 30px 30px; }
+  .hero { display: flex; gap: 22px; align-items: center; background: linear-gradient(120deg, #1d3a55, #1a3349); border: 1px solid var(--line); border-radius: 18px; padding: 18px 22px; margin: 18px 0 22px; }
+  .hero .mascot { width: 120px; height: 90px; font-size: 44px; margin: 0; }
+  .hero .t { flex: 1; } .hero h2 { font-size: 20px; margin: 0 0 4px; }
+  .start { display: flex; gap: 10px; margin-top: 14px; }
+  .start input { flex: 1; max-width: 380px; font-family: inherit; background: var(--navy); color: var(--ink); border: 1.5px solid var(--line); border-radius: 9px; padding: 7px 10px; font-size: 13.5px; }
+  .list { display: flex; flex-direction: column; }
+  .rowwrap { display: flex; align-items: center; gap: 8px; }
+  .item { flex: 1; display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: 12px; border: 1px solid transparent; background: none; color: inherit; text-align: left; font-size: inherit; cursor: pointer; }
+  .item:hover { background: var(--navy-2); border-color: var(--line); }
+  .ic { width: 42px; height: 42px; border-radius: 11px; flex: none; background: var(--navy-3); display: grid; place-items: center; font-size: 20px; }
+  .ttl { font-weight: 800; } .meta { font-size: 12.5px; color: var(--ink-3); }
+  .tail { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .rowlabels { display: flex; gap: 4px; margin-top: 4px; } .rowlabels .chip { font-size: 11px; padding: 1px 8px; }
+  .recenthead { display: flex; align-items: center; justify-content: space-between; }
+</style>
+</head>
+<body>
+<div class="mockbar">mock · spec 028 ·
+  <a href="#processing">#processing</a><a href="#back-to-back">#back-to-back</a><a href="#list">#list</a><a href="#failed">#failed</a>
+  <span style="margin-left:auto">steps tick by themselves; reload to restart</span>
+</div>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><div class="logo">🦭</div><div><b>fo-foca</b><small>local ai transcribe &amp; task</small></div></div>
+    <button class="nav" id="nav-meetings" onclick="go('list')">☰ Meetings</button>
+    <button class="nav">✓ Tasks</button>
+    <button class="nav" id="nav-live">🎙 Record <span class="dot live" id="navdot" hidden></span></button>
+    <button class="nav">⚙ Settings</button>
+    <div class="grow"></div>
+    <div class="hwchip" id="hw"></div>
+  </aside>
+  <main class="main" id="main"></main>
+</div>
+<script>
+// Each meeting's step graph (D3) with the resource chip it gets in the swap layout (D2).
+const STEP = {
+  track_call: { title: "Transcribe the call track", detail: "everyone on the call · Whisper", res: "GPU" },
+  track_you:  { title: "Transcribe your mic track", detail: "you · Whisper", res: "GPU" },
+  merge:      { title: "Merge the two tracks", detail: "one transcript, in time order", res: "CPU" },
+  diarize:    { title: "Separate speakers", detail: "voices on the call · runs on the processor", res: "CPU" },
+  speakers:   { title: "Name the lines", detail: "who said each line", res: "CPU" },
+  notes:      { title: "Write checked notes", detail: "summary, decisions and tasks — each checked against what was said", res: "GPU" },
+  retention:  { title: "Keep or delete the audio", detail: "as set in Settings → Storage", res: "disk" },
+};
+const ORDER = ["track_call", "track_you", "merge", "diarize", "speakers", "notes", "retention"];
+const LABEL = { waiting: "Waiting", running: "Running", done: "Done", skipped: "Skipped", failed: "Failed" };
+
+const STATES = {
+  // At Stop in swap: the call track (GPU) and speaker separation (CPU) run at the same time.
+  processing: {
+    recording: false,
+    focus: "m1",
+    meetings: {
+      m1: { title: "Weekly sync — product", when: "today 10:02 · 31 min", labels: ["work"],
+        steps: { track_call: ["running", .42], track_you: ["waiting"], merge: ["waiting"], diarize: ["running", .18], speakers: ["waiting"], notes: ["waiting"], retention: ["waiting"] } },
+    },
+  },
+  // A second recording started: the GPU and heavy-CPU steps of the first were put back in the queue.
+  "back-to-back": {
+    recording: true,
+    focus: "m1",
+    meetings: {
+      m1: { title: "Weekly sync — product", when: "today 10:02 · 31 min", labels: ["work"],
+        steps: { track_call: ["done"], track_you: ["waiting"], merge: ["waiting"], diarize: ["waiting"], speakers: ["waiting"], notes: ["waiting"], retention: ["waiting"] } },
+    },
+  },
+  list: {
+    recording: false,
+    focus: null,
+    meetings: {
+      m2: { title: "Client kickoff", when: "today 11:00 · 47 min", labels: ["client"],
+        steps: { track_call: ["waiting"], track_you: ["waiting"], merge: ["waiting"], diarize: ["waiting"], speakers: ["waiting"], notes: ["waiting"], retention: ["waiting"] } },
+      m1: { title: "Weekly sync — product", when: "today 10:02 · 31 min", labels: ["work"],
+        steps: { track_call: ["done"], track_you: ["done"], merge: ["done"], diarize: ["running", .7], speakers: ["waiting"], notes: ["waiting"], retention: ["waiting"] } },
+      m0: { title: "1:1 with the design lead", when: "yesterday 16:30 · 22 min", labels: ["1:1"], saved: true, steps: null },
+    },
+  },
+  failed: {
+    recording: false,
+    focus: "m1",
+    meetings: {
+      m1: { title: "Weekly sync — product", when: "today 10:02 · 31 min", labels: ["work"],
+        steps: { track_call: ["done"], track_you: ["done"], merge: ["done"], diarize: ["done"], speakers: ["done"], notes: ["failed", 0, "llama-server did not start — see the log"], retention: ["waiting"] } },
+      m0: { title: "1:1 with the design lead", when: "yesterday 16:30 · 22 min", labels: ["1:1"], saved: true, steps: null },
+    },
+  },
+};
+
+let route = "processing", st, screen;
+
+function load() {
+  route = (location.hash.slice(1) || "processing");
+  if (!STATES[route]) route = "processing";
+  st = structuredClone(STATES[route]);
+  screen = route === "list" ? "list" : "processing";
+  document.querySelectorAll(".mockbar a").forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "#" + route));
+  render();
+}
+function go(s) { screen = s; render(); }
+
+const running = (m) => ORDER.filter((id) => m.steps?.[id]?.[0] === "running");
+const failed = (m) => ORDER.find((id) => m.steps?.[id]?.[0] === "failed");
+const finished = (m) => !m.steps || ORDER.every((id) => !m.steps[id] || ["done", "skipped"].includes(m.steps[id][0]));
+
+function rowStatus(m) {
+  if (finished(m)) return `<span class="chip ok">✓ Saved</span>`;
+  const f = failed(m);
+  if (f) return `<span class="chip bad">✕ ${STEP[f].title} failed</span>`;
+  const r = running(m);
+  if (!r.length) return `<span class="chip"><span class="spin"></span>Queued</span>`;
+  return r.map((id) => `<span class="chip ${STEP[id].res === "GPU" ? "gpu" : "cpu"}"><span class="spin"></span>${STEP[id].title}${m.steps[id][1] ? " " + Math.round(m.steps[id][1] * 100) + "%" : ""}</span>`).join("");
+}
+
+function stepRow(m, id) {
+  const [state, progress, why] = m.steps[id];
+  const s = STEP[id];
+  const mark = state === "done" ? "✓" : state === "failed" ? "!" : state === "skipped" ? "–" : "";
+  const bar = state === "running" && progress ? `<div class="bar"><i style="width:${Math.round(progress * 100)}%"></i></div>` : "";
+  const reason = why ? `<div class="d why">${why}</div>` : "";
+  const retry = state === "failed" ? `<button class="btn teal sm" onclick="retry('${id}')">Retry</button>` : "";
+  return `<div class="step ${state}"><span class="st">${mark}</span>
+    <div><b>${s.title}</b><div class="d">${s.detail} · ${LABEL[state].toLowerCase()}</div>${reason}${bar}</div>
+    <span class="stepright">${retry}<span class="chip ${s.res === "GPU" ? "gpu" : s.res === "CPU" ? "cpu" : ""}">${s.res}</span></span></div>`;
+}
+
+function render() {
+  document.getElementById("navdot").hidden = !st.recording;
+  document.getElementById("nav-meetings").classList.toggle("on", screen === "list");
+  document.getElementById("nav-live").classList.toggle("on", screen === "processing");
+  document.getElementById("hw").innerHTML = st.recording
+    ? `<div><span class="dot live"></span><b>Recording</b></div><div class="faint">large-v3-turbo · Qwen3.5-2B</div>`
+    : `<div><span class="dot ok"></span><b>Ready</b></div><div class="faint">large-v3-turbo · Qwen3.5-2B</div><div class="faint">both on the gpu, taking turns</div>`;
+  const main = document.getElementById("main");
+  if (screen === "list") { main.innerHTML = listScreen(); return; }
+  const m = st.meetings[st.focus];
+  const done = finished(m);
+  main.innerHTML = `<section class="proc">
+    <div class="mascot">🦭</div>
+    <h1>${done ? "Your meeting is ready" : "Processing your meeting"}</h1>
+    <div class="muted">${m.title} · the recording is saved. Steps that use different parts of the computer run at the same time.</div>
+    ${st.recording ? `<div class="livebanner"><span class="dot live"></span><div><b>Recording “Client kickoff”.</b><div class="d">The live transcript comes first: steps that need the GPU or the processor wait and go on when you stop.</div></div></div>` : ""}
+    <div class="steps">${ORDER.filter((id) => m.steps[id]).map((id) => stepRow(m, id)).join("")}</div>
+    <div class="actions">
+      <button class="btn rec" onclick="newRecording()" ${st.recording ? "disabled title='a recording is already running'" : ""}>● New recording</button>
+      <button class="btn ghost" onclick="go('list')">Back to meetings</button>
+      ${done ? `<button class="btn teal">Open the notes →</button>` : ""}
+    </div>
+    <div class="note">Processing goes on either way. If you quit, it continues the next time fo-foca opens.</div>
+  </section>`;
+}
+
+function listScreen() {
+  const rows = Object.entries(st.meetings).map(([id, m]) => {
+    const f = failed(m);
+    return `<div class="rowwrap"><button class="item" onclick="openMeeting('${id}')">
+      <span class="ic">${finished(m) ? "📝" : "🎧"}</span>
+      <div class="txt"><div class="ttl">${m.title}</div><div class="meta">${m.when}</div>
+      <div class="rowlabels">${m.labels.map((l) => `<span class="chip label">${l}</span>`).join("")}</div></div>
+      <div class="tail">${rowStatus(m)}</div></button>
+      ${f ? `<button class="btn teal sm" onclick="retry('${f}', '${id}')">Retry</button>` : ""}</div>`;
+  }).join("");
+  return `<section class="screen"><h1>Meetings</h1><div class="muted">Everything stays on this computer.</div>
+    <div class="hero"><div class="mascot">🦭</div><div class="t">
+      ${st.recording ? `<h2>Recording in progress</h2><div class="muted">fo-foca is listening.</div>` :
+      `<h2>Ready when you are</h2><div class="muted">Recording never waits: earlier meetings keep processing in the background.</div>
+      <div class="start"><input placeholder="Meeting title (optional)"><button class="btn rec" onclick="newRecording()">● Start recording</button></div>`}
+    </div></div>
+    <div class="recenthead"><h2>Recent</h2><button class="btn ghost sm">⤓ Import recording…</button></div>
+    <div class="list">${rows}</div></section>`;
+}
+
+function openMeeting(id) { if (st.meetings[id].steps) { st.focus = id; screen = "processing"; render(); } }
+function retry(step, id) {
+  const m = st.meetings[id ?? st.focus];
+  m.steps[step] = ["running", .05];
+  render();
+}
+// D9: a new recording starts at once; the first meeting's GPU / heavy-CPU steps go back to waiting.
+function newRecording() {
+  st.recording = true;
+  for (const m of Object.values(st.meetings)) for (const id of ORDER) {
+    if (m.steps?.[id]?.[0] === "running" && STEP[id].res !== "disk") m.steps[id] = ["waiting"];
+  }
+  if (!st.meetings.m2) st.meetings = { m2: { title: "Client kickoff", when: "recording…", labels: ["client"], steps: null, saved: false }, ...st.meetings };
+  render();
+}
+
+// A light simulation so the states move: one GPU model at a time, one heavy CPU step, nothing heavy while recording.
+setInterval(() => {
+  const gpuBusy = () => Object.values(st.meetings).some((m) => ORDER.some((id) => m.steps?.[id]?.[0] === "running" && STEP[id].res === "GPU"));
+  const cpuBusy = () => Object.values(st.meetings).some((m) => ORDER.some((id) => m.steps?.[id]?.[0] === "running" && id === "diarize"));
+  const deps = { track_call: [], track_you: [], diarize: [], merge: ["track_call", "track_you"], speakers: ["merge", "diarize"], notes: ["speakers"], retention: ["track_call", "track_you", "merge", "diarize", "speakers", "notes"] };
+  for (const m of Object.values(st.meetings)) {
+    if (!m.steps) continue;
+    for (const id of ORDER) {
+      const s = m.steps[id];
+      if (s?.[0] !== "running") continue;
+      s[1] = Math.min(1, (s[1] ?? 0) + (id === "merge" || id === "speakers" || id === "retention" ? .5 : .07));
+      if (s[1] >= 1) m.steps[id] = ["done"];
+    }
+    for (const id of ORDER) {
+      const s = m.steps[id];
+      if (s?.[0] !== "waiting" || !deps[id].every((d) => !m.steps[d] || ["done", "skipped"].includes(m.steps[d][0]))) continue;
+      const res = STEP[id].res;
+      if (res === "GPU" && (st.recording || gpuBusy())) continue;
+      if (id === "diarize" && (st.recording || cpuBusy())) continue;
+      m.steps[id] = ["running", .02];
+    }
+  }
+  render();
+}, 900);
+
+addEventListener("hashchange", load);
+load();
+</script>
+</body>
+</html>

@@ -114,6 +114,21 @@ pub struct MeetingMeta {
     /// File name it was imported from (spec 012); `None` for meetings recorded in fo-foca.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Full path of the imported file, read by the `convert` step (spec 028) so an import
+    /// interrupted by a quit can still be converted on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<String>,
+    /// Processing steps still to run (spec 028), set when the step graph is built (at Stop, on an
+    /// import or a re-run). A step leaves this list in the same write that records its outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<String>,
+    /// RFC 3339 time the steps were queued: oldest meeting first (spec 028, D7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
+    /// Steps of the current graph that were skipped (models missing, audio gone, too few words…).
+    /// They count as done for the steps after them, but the meeting is not `processed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

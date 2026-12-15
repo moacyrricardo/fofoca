@@ -1,7 +1,7 @@
 // Scripted stand-in for the Rust backend, used only outside Tauri (browser preview).
 
 import { normalizeLabels } from "./format";
-import type { DownloadEvent, ExportEvent, ExportOptions, ExportPlan, JobEvent, ModelsView, PlannedFile, Workflow, WorkflowView } from "./types";
+import type { DownloadEvent, ExportEvent, ExportOptions, ExportPlan, ModelsView, PlannedFile, ProcessingEvent, QuitRequest, StepId, StepView, Workflow, WorkflowView } from "./types";
 import type { CalendarEvent, CalendarSettings, ConfigView, Meeting, MeetingMeta, Segment, SessionEvent } from "./types";
 
 const LINES: [string, "you" | "call"][] = [
@@ -84,11 +84,111 @@ let timers: number[] = [];
 let live: MeetingMeta | null = null;
 const emit = (e: SessionEvent) => listener?.(e);
 
-let jobListener: ((e: JobEvent) => void) | null = null;
-export function onJob(cb: (e: JobEvent) => void): () => void {
-  jobListener = cb;
-  return () => (jobListener = null);
+// ---- Spec 028: a small stand-in for the scheduler. Each meeting's step graph; one model on the
+// GPU at a time, one heavy CPU step at a time, nothing GPU or heavy-CPU while a recording runs.
+type FakeStep = StepView & { left: number };
+const work = new Map<string, FakeStep[]>();
+const procListeners: ((e: ProcessingEvent) => void)[] = [];
+export function onProcessing(cb: (e: ProcessingEvent) => void): () => void {
+  procListeners.push(cb);
+  return () => procListeners.splice(procListeners.indexOf(cb), 1);
 }
+const NEEDS: Record<StepId, StepId[]> = {
+  convert: [], track_call: ["convert"], track_you: ["convert"], diarize: ["convert"], merge: ["convert", "track_call", "track_you"],
+  speakers: ["convert", "track_call", "track_you", "merge", "diarize"], notes: ["convert", "track_call", "track_you", "merge", "diarize", "speakers"],
+  retention: ["convert", "track_call", "track_you", "merge", "diarize", "speakers", "notes"],
+};
+/** Ticks (400 ms) each step takes in the preview. */
+const TICKS: Record<StepId, number> = { convert: 4, track_call: 12, track_you: 8, merge: 1, diarize: 10, speakers: 1, notes: 10, retention: 1 };
+let failNotes = false;
+const ORDER: StepId[] = ["convert", "track_call", "track_you", "merge", "diarize", "speakers", "notes", "retention"];
+function resourceOf(id: StepId): StepView["resource"] {
+  const w = config.config.workflow!;
+  if (id === "track_call" || id === "track_you") return w.layout === "cpu" || w.layout === "gpu_summary" ? "cpu" : "gpu";
+  if (id === "notes") return w.notes_device;
+  if (id === "retention") return "disk";
+  return "cpu";
+}
+const heavy = (s: FakeStep) => s.resource === "cpu" && !["merge", "speakers"].includes(s.id);
+function graph(kind: "after" | "import" | "rerun", summarize = true): StepId[] {
+  const w = config.config.workflow!;
+  const ids: StepId[] = [];
+  if (kind === "import") ids.push("convert");
+  if (kind !== "after" || !w.live_transcript || w.transcript_after) ids.push("track_call", ...(kind === "import" ? [] : ["track_you" as const]), "merge");
+  if (w.speakers_after) ids.push("diarize", "speakers");
+  if (w.notes_after && summarize) ids.push("notes");
+  ids.push("retention");
+  return ids;
+}
+function view(id: string): ProcessingEvent {
+  const steps = work.get(id)!.map(({ left: _, ...s }) => ({ ...s }));
+  return { meeting_id: id, steps, error: steps.find((s) => s.state === "failed")?.message ?? null };
+}
+const emitProc = (id: string) => { const e = view(id); procListeners.forEach((l) => l(e)); };
+function queueFake(id: string, ids: StepId[]) {
+  if (work.has(id)) throw new Error("processing already queued for this meeting");
+  work.set(id, ids.map((sid) => ({ id: sid, state: "waiting", progress: 0, resource: resourceOf(sid), left: TICKS[sid] })));
+  emitProc(id);
+  ensureTicker();
+}
+let ticker: number | undefined;
+function ensureTicker() {
+  if (ticker === undefined) ticker = window.setInterval(tickFake, 400);
+}
+function tickFake() {
+  const all = [...work.values()].flat();
+  for (const [id, steps] of work) {
+    let changed = false;
+    for (const s of steps) {
+      if (s.state !== "running") continue;
+      s.left -= 1;
+      s.progress = Math.min(1, 1 - s.left / TICKS[s.id]);
+      changed = true;
+      if (s.left > 0) continue;
+      if (s.id === "notes" && failNotes) {
+        failNotes = false;
+        s.state = "failed"; s.message = "llama-server did not start — see the log";
+      } else s.state = "done";
+    }
+    for (const s of steps) {
+      if (s.state !== "waiting") continue;
+      if (!NEEDS[s.id].every((n) => !steps.some((x) => x.id === n && x.state !== "done" && x.state !== "skipped"))) continue;
+      if (s.resource === "gpu" && (live || all.some((x) => x.state === "running" && x.resource === "gpu"))) continue;
+      if (heavy(s) && (live || all.some((x) => x.state === "running" && heavy(x)))) continue;
+      s.state = "running"; s.progress = 0; s.left = TICKS[s.id];
+      changed = true;
+    }
+    if (changed) emitProc(id);
+    if (steps.every((s) => s.state === "done" || s.state === "skipped")) {
+      work.delete(id);
+      const m = meetings.find((x) => x.meta.id === id);
+      if (m) {
+        m.meta = { ...m.meta, finished: true, processed: true, queued: [], steps_done: steps.map((s) => s.id), duration_s: m.meta.duration_s || 1920 };
+        if (!m.segments.length || steps.some((s) => s.id === "speakers")) m.segments = m.meta.imported_from ? separated.filter((s) => s.track === "call") : separated;
+        m.speakers = { s1: {}, s2: {} };
+        if (steps.some((s) => s.id === "notes")) m.summaries = [{ kind: "final", at_s: 72, text: FINAL, model: "Qwen3.5-2B-Q4_K_M", gen_tokens_per_s: 17.2 }];
+      }
+    }
+  }
+}
+/** D5 in the preview: a recording start puts the GPU and heavy-CPU steps back in their queue. */
+function preempt() {
+  for (const [id, steps] of work) {
+    let changed = false;
+    for (const s of steps) if (s.state === "running" && (s.resource === "gpu" || heavy(s))) { s.state = "waiting"; s.progress = 0; changed = true; }
+    if (changed) emitProc(id);
+  }
+}
+let quitListener: ((q: QuitRequest) => void) | null = null;
+export function onQuitRequested(cb: (q: QuitRequest) => void): () => void {
+  quitListener = cb;
+  return () => (quitListener = null);
+}
+/** Browser preview only: make the next notes step fail (#failed), ask to quit (#quit). */
+export const previewHooks = {
+  failNextNotes: () => { failNotes = true; },
+  quit: () => quitListener?.({ meeting_id: live?.id ?? null, processing: work.size }),
+};
 
 export function onSession(cb: (e: SessionEvent) => void): () => void {
   listener = cb;
@@ -140,33 +240,23 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       const m = meetings.find((x) => x.meta.id === args?.id);
       if (!m || m.meta.audio_deleted_at) throw new Error("The audio was deleted");
       if (live?.id === m.meta.id) throw new Error("This meeting is still recording");
-      const w = config.config.workflow!;
-      const steps: [JobEvent["step"], number][] = [["tracks", 0], ["tracks", 0.5], ["tracks", 1]];
-      if (w.speakers_after) steps.push(["speakers", 0]);
-      if (w.notes_after) steps.push(["notes", 0]);
-      steps.push(["done", 1]);
-      jobListener?.({ meeting_id: m.meta.id, step: "queued", progress: 0 });
-      steps.forEach(([step, progress], i) => window.setTimeout(() => {
-        if (step === "done") m.meta.steps_done = ["tracks", ...(w.speakers_after ? ["speakers"] : []), ...(w.notes_after ? ["notes"] : [])];
-        jobListener?.({ meeting_id: m.meta.id, step, progress });
-      }, 600 + i * 750));
+      queueFake(m.meta.id, graph(m.meta.imported_from ? "import" : "rerun").filter((x) => x !== "convert"));
       return undefined as T;
     }
+    case "retry_step": {
+      const step = work.get(String(args?.id))?.find((s) => s.id === args?.step && s.state === "failed");
+      if (!step) throw new Error("that step hasn't failed");
+      step.state = "waiting"; step.message = null;
+      emitProc(String(args?.id));
+      return undefined as T;
+    }
+    case "processing_state": return [...work.keys()].map(view) as T;
+    case "quit_now": console.log("quit"); return undefined as T;
     case "import_recording": {
       const id = `2026-11-20-0900${meetings.length}`;
-      const meta: MeetingMeta = { id, title: String(args?.title ?? "") || "reuniao-cliente-bh", started_at: "2026-11-20T09:00:00-03:00", duration_s: 0, finished: false, imported_from: "reuniao-cliente-bh.m4a", labels: normalizeLabels((args?.labels as string[]) ?? []) };
+      const meta: MeetingMeta = { id, title: String(args?.title ?? "") || "reuniao-cliente-bh", started_at: "2026-11-20T09:00:00-03:00", duration_s: 0, finished: true, imported_from: "reuniao-cliente-bh.m4a", labels: normalizeLabels((args?.labels as string[]) ?? []) };
       meetings.unshift({ meta, segments: [], summaries: [] });
-      jobListener?.({ meeting_id: id, step: "queued", progress: 0 });
-      const steps: [JobEvent["step"], number][] = [["converting", 0], ["transcribing", 0.1], ["transcribing", 0.4], ["transcribing", 0.8], ["speakers", 0], ["notes", 0], ["done", 1]];
-      steps.forEach(([step, progress], i) => window.setTimeout(() => {
-        if (step === "done") {
-          const m = meetings.find((x) => x.meta.id === id)!;
-          m.meta = { ...m.meta, finished: true, duration_s: 1920, steps_done: ["tracks", "speakers", "notes"] };
-          m.segments = separated.filter((s) => s.track === "call");
-          m.speakers = { s1: {}, s2: {} };
-        }
-        jobListener?.({ meeting_id: id, step, progress });
-      }, 600 + i * 1100));
+      queueFake(id, graph("import"));
       return meta as T;
     }
     case "pick_export_folder": return "/home/you/Desktop" as T;
@@ -239,20 +329,22 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       return undefined as T;
     case "discard_session":
       timers.forEach(clearTimeout); timers = [];
+      queueMicrotask(() => emit({ type: "discarded", meeting_id: live?.id ?? "" }));
       live = null;
-      queueMicrotask(() => emit({ type: "discarded", meeting_id: "fake-live" }));
       return undefined as T;
     case "stop_and_quit":
     case "stop_session":
       emit({ type: "stopping" });
       timers.forEach(clearTimeout); timers = [];
       emit({ type: "step", step: "transcribing" });
-      if (!config.config.workflow!.live_transcript || config.config.workflow!.transcript_after)
-        timers.push(window.setTimeout(() => emit({ type: "step", step: "tracks" }), 750));
-      timers.push(window.setTimeout(() => emit({ type: "step", step: "summarizing" }), 1500));
-      timers.push(window.setTimeout(() => emit({ type: "summary", summary: meetings[0].summaries[0] }), 4500));
-      timers.push(window.setTimeout(() => emit({ type: "step", step: "saving" }), 4700));
-      timers.push(window.setTimeout(() => { const m = { ...live!, finished: true, duration_s: 72 }; live = null; emit({ type: "finished", meeting: m }); }, 5200));
+      // Spec 028: the live transcript is finished and the meeting saved; the rest is the scheduler's.
+      timers.push(window.setTimeout(() => {
+        const m: MeetingMeta = { ...live!, finished: true, duration_s: 72, queued: graph("after", args?.summarize !== false) };
+        live = null;
+        meetings.unshift({ meta: m, segments: segs, summaries: [] });
+        emit({ type: "finished", meeting: m });
+        queueFake(m.id, m.queued as StepId[]);
+      }, 900));
       return undefined as T;
   }
   throw new Error(`fake backend: unknown command ${cmd}`);
@@ -267,12 +359,15 @@ function status(backlog: number, asr: "off" | "ready" | "busy" | "loading", llm:
   return { type: "status", elapsed_s: elapsed, backlog_s: backlog, mic_level: Math.random() * 0.05, call_level: Math.random() * 0.04, asr, llm, paused: pausedAt !== null };
 }
 
+let recordings = 0;
 function startFake(title: string, labels: string[]): MeetingMeta {
+  if (live) throw new Error("a recording is already running");
   t0 = Date.now();
   pausedAt = null;
   pausedTotal = 0;
-  live = { id: "fake-live", title: title || "Sync semanal — produto", started_at: new Date().toISOString(), duration_s: 0, finished: false, labels };
+  live = { id: `fake-live-${++recordings}`, title: title || "Sync semanal — produto", started_at: new Date().toISOString(), duration_s: 0, finished: false, labels };
   const meta = live;
+  preempt();
   queueMicrotask(() => emit({ type: "started", meeting: meta }));
   timers.push(window.setInterval(() => emit(status(0, "ready", "off")), 250));
   if (config.config.workflow?.live_transcript !== false) segs.forEach((s, i) => timers.push(window.setTimeout(() => emit({ type: "segment", segment: s }), 1500 + i * 1700)));

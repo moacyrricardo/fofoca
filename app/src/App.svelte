@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, onExport, onJob, onQuitRequested, onSession, preview } from "./lib/api";
+  import { api, onExport, onProcessing, onQuitRequested, onSession, preview, previewHooks } from "./lib/api";
   import { exportNotice } from "./lib/export";
   import { live, resetLive } from "./lib/live.svelte";
-  import type { CalendarEvent, ConfigView, JobEvent, MeetingMeta, SessionEvent } from "./lib/types";
+  import type { CalendarEvent, ConfigView, MeetingMeta, ProcessingEvent, QuitRequest, SessionEvent } from "./lib/types";
+  import { applyEvent, quitText, stepTitle } from "./lib/processing";
   import { shortModel } from "./lib/format";
   import Meetings from "./screens/Meetings.svelte";
   import Live from "./screens/Live.svelte";
@@ -21,11 +22,12 @@
   let config = $state<ConfigView | null>(null);
   let toast = $state<{ text: string; error: boolean } | null>(null);
   let quitDialog: HTMLDialogElement;
-  let quitMeeting: string | null = null;
+  let quit = $state<QuitRequest>({ meeting_id: null, processing: 0 });
+  const quitWords = $derived(quitText(quit));
   async function saveAndQuit() {
-    if (!quitMeeting) return;
     try {
-      await api.stopAndQuit(quitMeeting);
+      if (quit.meeting_id) await api.stopAndQuit(quit.meeting_id);
+      else await api.quitNow();
       quitDialog.close();
     } catch (e) {
       quitDialog.close();
@@ -49,15 +51,26 @@
     }
   }
 
-  // Imports in progress, by meeting id (spec 012).
-  let jobs = $state<Record<string, JobEvent>>({});
-  function onJobEvent(e: JobEvent) {
-    jobs[e.meeting_id] = e;
-    if (e.step === "done" || e.step === "failed") {
-      const title = meetings.find((m) => m.id === e.meeting_id)?.title ?? "recording";
-      if (e.step === "done") notify(`“${title}” is ready.`);
-      else notify(`Processing “${title}” failed: ${e.error ?? "unknown error"}`, true);
-      refresh();
+  // Spec 028: every meeting's processing steps, by meeting id (the newest event of each).
+  let processing = $state<Record<string, ProcessingEvent>>({});
+  /** The meeting the processing screen follows: the one stopped last. */
+  let processingId = $state<string | null>(null);
+  function onProcessingEvent(e: ProcessingEvent) {
+    const what = applyEvent(processing, e);
+    if (what === "none") return;
+    const title = meetings.find((m) => m.id === e.meeting_id)?.title ?? "recording";
+    if (what === "finished") notify(`“${title}” is ready.`);
+    else {
+      const failed = e.steps.find((s) => s.state === "failed");
+      notify(`${failed ? stepTitle(failed.id) : "A step"} failed for “${title}”: ${e.error ?? "unknown error"}`, true);
+    }
+    refresh();
+  }
+  async function retry(id: string, step: string) {
+    try {
+      await api.retryStep(id, step);
+    } catch (e) {
+      notify(String(e), true);
     }
   }
 
@@ -122,6 +135,7 @@
         break;
       case "stopping":
         live.stopping = true;
+        processingId = live.meeting?.id ?? null;
         screen = "processing";
         break;
       case "step":
@@ -144,9 +158,11 @@
         notify("Recording discarded — nothing was kept.");
         break;
       case "finished":
+        // Spec 028: the meeting is saved and its steps queued; the processing screen follows them.
         quitDialog.close();
         resetLive(null);
-        refresh().then(() => open(e.meeting.id));
+        processingId = e.meeting.id;
+        refresh();
         break;
     }
   }
@@ -190,13 +206,14 @@
     calendarTick();
     const calTimer = setInterval(calendarTick, 20_000);
     let unlisten: (() => void) | undefined;
-    const quitListener = onQuitRequested((id) => {
-      quitMeeting = id;
+    const quitListener = onQuitRequested((q) => {
+      quit = q;
       if (!quitDialog.open) quitDialog.showModal();
     });
     onSession(handle).then((u) => (unlisten = u));
-    let unlistenJobs: (() => void) | undefined;
-    onJob(onJobEvent).then((u) => (unlistenJobs = u));
+    let unlistenProcessing: (() => void) | undefined;
+    onProcessing(onProcessingEvent).then((u) => (unlistenProcessing = u));
+    api.processingState().then((all) => all.forEach((e) => (processing[e.meeting_id] = e))).catch(() => {});
     // spec 023: an export keeps running when its dialog is closed or the meeting page is left
     const exportListener = onExport((e) => {
       const n = exportNotice(e, !!document.querySelector("dialog[data-export][open]"));
@@ -214,10 +231,14 @@
     if (preview && location.hash) {
       const h = location.hash.slice(1);
       setTimeout(async () => {
-        if (h === "live" || h === "processing") {
+        if (h === "live" || h === "processing" || h === "failed" || h === "back-to-back" || h === "list") {
+          // spec 028: #failed fails the notes step; #back-to-back starts a second recording mid-processing
+          if (h === "failed") previewHooks.failNextNotes();
           await start("Sync semanal — produto");
-          if (h === "processing") setTimeout(() => api.stop(true).then(() => (screen = "processing")), 3000);
-        } else if (["meeting", "speakers", "transcript", "tasks", "export"].includes(h)) open("2026-11-19-140200");
+          if (h !== "live") setTimeout(() => api.stop(true).then(() => (screen = h === "list" ? "meetings" : "processing")), 3000);
+          if (h === "back-to-back") setTimeout(() => start("Kickoff cliente BH"), 6500);
+        } else if (h === "quit") setTimeout(() => previewHooks.quit(), 300);
+        else if (["meeting", "speakers", "transcript", "tasks", "export"].includes(h)) open("2026-11-19-140200");
         else if (h === "export-bare") open("2026-11-17-163000"); // spec 023: no summary, audio deleted
         else if (h === "settings") screen = "settings";
         else if (h === "alltasks") screen = "tasks";
@@ -228,7 +249,7 @@
       quitListener.then((unlisten) => unlisten());
       exportListener.then((unlisten) => unlisten());
       unlisten?.();
-      unlistenJobs?.();
+      unlistenProcessing?.();
       clearInterval(calTimer);
     };
   });
@@ -283,13 +304,13 @@
       </div>
     {/if}
     {#if screen === "meetings"}
-      <Meetings {meetings} {recording} {jobs} onimport={importRecording} onopen={open} onstart={start} onresume={() => (screen = "live")} onsetup={() => (screen = "settings")} />
+      <Meetings {meetings} {recording} {processing} onretry={retry} onimport={importRecording} onopen={open} onstart={start} onresume={() => (screen = "live")} onsetup={() => (screen = "settings")} />
     {:else if screen === "live"}
       <Live {config} onstart={start} onstop={() => (screen = "processing")} {notify} />
     {:else if screen === "processing"}
-      <Processing workflow={config?.config.workflow} onopen={(id) => open(id)} />
+      <Processing event={processingId ? processing[processingId] : undefined} {recording} stopping={live.stopping} onopen={() => processingId && open(processingId)} onnew={() => go("live")} onback={() => go("meetings")} onretry={(step) => processingId && retry(processingId, step)} />
     {:else if screen === "meeting" && openId}
-      <MeetingView id={openId} recording={live.meeting?.id === openId} job={jobs[openId]} initialTab={openTab} backLabel={backTo === "tasks" ? "Tasks" : "Meetings"} onback={() => go(backTo)} {notify} />
+      <MeetingView id={openId} recording={live.meeting?.id === openId} processing={processing[openId]} initialTab={openTab} backLabel={backTo === "tasks" ? "Tasks" : "Meetings"} onback={() => go(backTo)} {notify} />
     {:else if screen === "tasks"}
       <Tasks onopen={(id) => open(id, "tasks")} {notify} />
     {:else if screen === "settings"}
@@ -299,10 +320,11 @@
 </div>
 
 <dialog bind:this={quitDialog} class="card quit" aria-labelledby="quit-question">
-  <h2 id="quit-question">A recording is running. Stop and save it, or keep recording?</h2>
+  <h2 id="quit-question">{quitWords.question}</h2>
+  {#if quitWords.later}<p class="muted">{quitWords.later}</p>{/if}
   <div class="row">
-    <button class="btn ghost" onclick={() => quitDialog.close()}>Keep recording</button>
-    <button class="btn rec" onclick={saveAndQuit}>Stop and save</button>
+    <button class="btn ghost" onclick={() => quitDialog.close()}>{quit.meeting_id ? "Keep recording" : "Keep fo-foca open"}</button>
+    <button class="btn rec" onclick={saveAndQuit}>{quit.meeting_id ? "Stop and save" : "Quit"}</button>
   </div>
 </dialog>
 
