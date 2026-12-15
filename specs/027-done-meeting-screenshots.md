@@ -259,9 +259,19 @@ read, plus the PNG header's text keys; no picture was opened.
     error, and every candidate meeting was read (D13). Anything else is **incomplete**: the list is
     left exactly as it is (no additions, removals or ownership changes), and the status says why
     ("Folder can't be read", "Folder not found").
-  - **Confirmed gone:** `stat` on the item's own path says *not found* **and** its parent directory
-    can be listed. Only then is the item (and its choice) removed. Unmounted, permission-denied or
-    erroring paths keep the item.
+  - **Confirmed gone:** an item (and its choice) is removed only when all three hold:
+    1. `stat` on the item's own path says *not found*;
+    2. its parent directory can be listed;
+    3. that directory is **the same directory the item was matched in**. The item records its
+       folder's identity, `folder_id = {dev, ino}` (device and inode), when it's added, and the
+       parent's current `{dev, ino}` must equal it.
+
+    Anything else keeps the item. That covers unmounted, permission-denied or erroring paths. It
+    also covers **a mount point whose volume is unavailable**: the empty directory underneath can be
+    listed, but it's another inode on another device, so absence there isn't deletion.
+  - **Items without `folder_id`** (lists from before this rule) get it recorded the first time
+    their file is found present, which proves the directory is the real one. Until then their
+    absence is never taken as deletion.
   - **Items from a previous folder** are re-checked one by one by their own path, with the same
     rules and D16. A folder change never removes anything by itself.
 - **D16 · A Keep authorizes the reviewed file only.**
@@ -498,6 +508,9 @@ read, plus the PNG header's text keys; no picture was opened.
 - **Deleted or moved screenshots vanish from the meeting** at the next re-scan once the deletion is
   confirmed (D15), since files are referenced, not copied. A per-meeting "keep copies" option is
   open.
+- **A folder deleted and recreated** under the same path is another directory (D15). Its old items
+  are never confirmed gone. They stay listed, unserved because their bytes can't be read, until
+  the user leaves them out by hand.
 - **A meeting that never stopped cleanly** (crash) matches no screenshots: its end is unknown, and
   it holds no recording lock (D17).
 - **A review draft** lives only while the meeting page is open (D7). Leaving the page discards it.
