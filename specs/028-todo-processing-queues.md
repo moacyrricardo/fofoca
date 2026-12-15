@@ -133,9 +133,13 @@ comes from the user's setup**, never from code.
 
 - **D5 · Preemption: cancel and requeue.** When a recording starts, every running background step
   that holds a resource the live lane takes is **cancelled** and goes back to the front of its
-  queue. Cancelling stops its model server (`ModelServer` drop) or sets a cancel flag that
-  diarization checks between windows; the step's partial output is discarded (every step writes
-  its result atomically at the end, so there's none on disk). Cancelling must finish within
+  queue. Cancelling stops its model server (`ModelServer` drop), sets a cancel flag that
+  diarization checks between windows, or kills and reaps an import's ffmpeg (`convert` holds the
+  heavy CPU slot too). The step's partial output is discarded: every step writes its result
+  atomically at the end, so there's none on disk. ffmpeg writes `system.wav.tmp`, which
+  `convert` renames to `system.wav` only on success and removes when cancelled or failed.
+  ffmpeg's diagnostics are read while it runs, keeping only the last few KiB, so a noisy decoder
+  can't stall on a full pipe and hold the CPU slot. Cancelling must finish within
   **3 s**; the recording doesn't wait for it: capture starts at once, and the live lane's
   model load waits for the freed resource. Live models load lazily today, so this is the same
   wait as a cold start.
@@ -284,6 +288,8 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
 - **Runner:**
   - a recording start cancels a running GPU step and a running diarization within 3 s, nothing
     partial is left, and both rerun after the recording;
+  - a cancelled `convert` leaves neither `system.wav` nor its `.tmp`, and runs again; a
+    converter that writes a lot to stderr still finishes, fails or is cancelled in time;
   - two meetings back to back: the second recording starts while the first is processing, and both
     end processed;
   - restart: a scheduler dropped mid-graph and started again on the same store runs only the
