@@ -1238,7 +1238,7 @@ mod tests {
         std::fs::create_dir_all(&pics).unwrap();
         std::fs::write(pics.join("during.png"), vec![1u8; 500]).unwrap();
         std::fs::write(pics.join("margin.png"), vec![2u8; 500]).unwrap();
-        let item = |name: &str, taken: &str, at_s: f64, place| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: taken.into(), source: Source::Png, at_s, place, added_at: "a".into(), choice: Some(Choice::Keep), suggestion: None, replaced_at: None };
+        let item = |name: &str, taken: &str, at_s: f64, place| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: taken.into(), source: Source::Png, at_s, place, added_at: "a".into(), choice: Some(Choice::Keep), suggestion: None, replaced_at: None, folder_id: None };
         let mut list = ShotList { version: VERSION, revision: 0, next_id: 1, folder: "x".into(), reviewed_at: None, items: vec![
             item("during.png", "2026-11-20T14:16:00-03:00", 60.0, Place::During),
             item("margin.png", "2026-11-20T14:27:00-03:00", 664.0, Place::After), // 56 s after A's end
@@ -1289,7 +1289,7 @@ mod tests {
         }
         // taken at their meeting time: the export asks the arbiter who owns them now (D13)
         let taken = |at_s: f64| (chrono::DateTime::parse_from_rfc3339("2026-11-20T14:15:00-03:00").unwrap() + chrono::Duration::milliseconds((at_s * 1000.0) as i64)).to_rfc3339();
-        let item = |name: &str, at_s: f64, place, choice| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: taken(at_s), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None, replaced_at: None };
+        let item = |name: &str, at_s: f64, place, choice| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: taken(at_s), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None, replaced_at: None, folder_id: None };
         let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![
             item("a.png", 2.0, Place::During, Some(Choice::Keep)),
             item("b.png", 2.5, Place::During, None), // not reviewed yet: kept

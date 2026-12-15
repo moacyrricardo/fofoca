@@ -233,7 +233,7 @@ mod tests {
         for name in ["listed.png", "listed.JPG", "unlisted.png", "notes.txt"] {
             std::fs::write(shots.join(name), &picture).unwrap();
         }
-        let item = |name: &str, place| Item { id: 0, path: shots.join(name).display().to_string(), folder: shots.display().to_string(), fingerprint: crate::screenshots::fingerprint(&shots.join(name)).ok(), taken_at: "t".into(), source: Source::Name, at_s: 0.0, place, added_at: "a".into(), choice: None, suggestion: None, replaced_at: None };
+        let item = |name: &str, place| Item { id: 0, path: shots.join(name).display().to_string(), folder: shots.display().to_string(), fingerprint: crate::screenshots::fingerprint(&shots.join(name)).ok(), taken_at: "t".into(), source: Source::Name, at_s: 0.0, place, added_at: "a".into(), choice: None, suggestion: None, replaced_at: None, folder_id: None };
         let mut left_out = item("listed.JPG", Place::After);
         left_out.choice = Some(crate::screenshots::Choice::LeaveOut);
         let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![item("listed.png", Place::During), left_out, item("gone.png", Place::During), item("notes.txt", Place::During)] }.upgraded(); // ids 1..=4

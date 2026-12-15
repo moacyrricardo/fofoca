@@ -107,6 +107,24 @@ pub struct Item {
     /// the picture is shown only in the review grid: never inline, in replay or in an export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_at: Option<String>,
+    /// The identity of the directory it was matched in (D15): its absence counts as a deletion
+    /// only in that same directory, not in, say, the empty mount point of an unmounted volume.
+    /// `None` for older lists until the file is first seen again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<FolderId>,
+}
+
+/// A directory's identity (D15): device and inode, as `stat` gives them.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// The identity of the directory at `dir` now (following links), or `None` when it can't be read.
+pub fn folder_id(dir: &Path) -> Option<FolderId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().filter(|m| m.is_dir()).map(|m| FolderId { dev: m.dev(), ino: m.ino() })
 }
 
 /// A file's identity for D16: a Keep covers these exact bytes.
@@ -692,13 +710,21 @@ pub enum FileState {
     Unknown,
 }
 
-pub fn file_state(path: &Path) -> FileState {
-    match std::fs::metadata(path) {
+/// The state of an item's file (D15). It's confirmed gone only when its path is *not found*, its
+/// directory can be listed, **and** that directory is the one it was matched in (`folder_id`):
+/// an unmounted volume leaves an empty, listable mount point, which is another directory, so
+/// absence there isn't deletion. Without a recorded `folder_id` (an older list) absence is never
+/// taken as deletion.
+pub fn file_state(item: &Item) -> FileState {
+    let path = file_of(item);
+    match std::fs::metadata(&path) {
         Ok(_) => FileState::Present,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match path.parent().map(std::fs::read_dir) {
-            Some(Ok(_)) => FileState::Gone,
-            _ => FileState::Unknown,
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(parent) = path.parent() else { return FileState::Unknown };
+            let listable = std::fs::read_dir(parent).is_ok();
+            let same = item.folder_id.is_some() && folder_id(parent) == item.folder_id;
+            if listable && same { FileState::Gone } else { FileState::Unknown }
+        }
         Err(_) => FileState::Unknown,
     }
 }
@@ -732,7 +758,9 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
 /// keeps its row and choice as they are (D15). The folder itself failing makes the scan incomplete.
 pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz, known: &std::collections::HashMap<String, Fingerprint>) -> Option<Vec<Item>> {
     let cands = candidates_of(meta, others, recording);
-    let folder = collapse_home(&std::fs::canonicalize(dir).ok()?);
+    let canon = std::fs::canonicalize(dir).ok()?;
+    let folder = collapse_home(&canon);
+    let fid = folder_id(&canon);
     let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
     for path in candidates(dir)? {
         let Ok(Some((t, source))) = taken_at_checked(&path, tz) else { continue };
@@ -750,7 +778,7 @@ pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[Meet
                 Err(_) => continue,
             },
         };
-        let item = Item { id: 0, path: tilde, folder: folder.clone(), fingerprint: Some(fp), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None, replaced_at: None };
+        let item = Item { id: 0, path: tilde, folder: folder.clone(), fingerprint: Some(fp), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None, replaced_at: None, folder_id: fid };
         found.push((t, item));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
@@ -958,7 +986,7 @@ fn rescan_locked(store: &Store, cfg: &ScreenshotsConfig, meta: &MeetingMeta, exi
             let now_t = if rewritten { taken_at_checked(&path, &Local).ok().flatten().map(|(t, _)| t) } else { None };
             now_t.or_else(|| parse(&i.taken_at)).is_none_or(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id))
         };
-        let check = |i: &Item| match file_state(&file_of(i)) {
+        let check = |i: &Item| match file_state(i) {
             FileState::Gone => Check::Gone,
             FileState::Unknown => Check::Unknown,
             FileState::Present => {
@@ -969,6 +997,13 @@ fn rescan_locked(store: &Store, cfg: &ScreenshotsConfig, meta: &MeetingMeta, exi
         };
         let (items, _added) = merge(std::mem::take(&mut list.items), scanned, check, owned, &now);
         list.items = items;
+        // D15: an older item learns its directory's identity once its file is seen there
+        for i in list.items.iter_mut().filter(|i| i.folder_id.is_none()) {
+            let path = file_of(i);
+            if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                i.folder_id = path.parent().and_then(folder_id);
+            }
+        }
         list.assign_ids();
         list.folder = folder;
         Some(list)
@@ -1455,7 +1490,7 @@ pub(crate) mod tests {
     }
 
     fn item(path: &str, taken: &str, added: &str, choice: Option<Choice>) -> Item {
-        Item { id: 0, path: path.into(), folder: String::new(), fingerprint: None, taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None, replaced_at: None }
+        Item { id: 0, path: path.into(), folder: String::new(), fingerprint: None, taken_at: taken.into(), source: Source::Name, at_s: 1.0, place: Place::During, added_at: added.into(), choice, suggestion: None, replaced_at: None, folder_id: None }
     }
 
     #[test]
@@ -1823,6 +1858,66 @@ pub(crate) mod tests {
         }
     }
 
+    /// #51 S5: absence counts as deletion only in the directory the picture was matched in. An
+    /// unmounted volume leaves an empty mount point that can be listed: another directory, so the
+    /// row and its choice stay. A deletion in the same directory still removes it.
+    #[test]
+    fn absence_is_deletion_only_in_the_same_directory() {
+        let root = temp_dir("folder-id");
+        let shots = root.join("Screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let store = Store::new(root.join("meetings")).unwrap();
+        let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+        let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+        m.finished = true;
+        m.duration_s = 600.0;
+        m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+        store.save_meta(&m).unwrap();
+        let name = |s: i64| format!("Screenshot From {}.png", (start + Duration::seconds(s)).with_timezone(&Local).format("%Y-%m-%d %H-%M-%S"));
+        for s in [60, 120] {
+            std::fs::write(shots.join(name(s)), format!("picture {s}")).unwrap();
+        }
+        let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+        let now = Local::now().fixed_offset();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items.len(), 2);
+        assert!(l.items.iter().all(|i| i.folder_id.is_some() && i.folder_id == folder_id(&shots)), "recorded at add");
+        let (rev, first) = (l.revision, l.items[0].id);
+        store.update_screenshots(&m.id, |x| x.map(|mut x| { set_choice(&mut x, rev, first, Some(Choice::LeaveOut)).unwrap(); x })).unwrap();
+
+        // the volume goes away: an empty directory stands at the same path (the old one is moved
+        // aside first, so the new one can't reuse its inode)
+        let aside = root.join("unmounted");
+        std::fs::rename(&shots, &aside).unwrap();
+        std::fs::create_dir_all(&shots).unwrap();
+        assert_ne!(folder_id(&shots), folder_id(&aside));
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items.len(), 2, "an empty mount point isn't a deletion");
+        assert_eq!(l.items[0].choice, Some(Choice::LeaveOut), "the choice stays");
+        // the volume comes back: the same rows
+        std::fs::remove_dir(&shots).unwrap();
+        std::fs::rename(&aside, &shots).unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!((l.items.len(), l.items[0].choice), (2, Some(Choice::LeaveOut)));
+
+        // a real deletion in that same directory removes the row
+        std::fs::remove_file(shots.join(name(120))).unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!(l.items.len(), 1);
+
+        // an older row without a recorded directory: its absence is never taken as deletion...
+        store.update_screenshots(&m.id, |x| x.map(|mut x| { x.items[0].folder_id = None; x })).unwrap();
+        let bytes = std::fs::read(shots.join(name(60))).unwrap();
+        std::fs::remove_file(shots.join(name(60))).unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!((l.items.len(), l.items[0].folder_id, l.items[0].choice), (1, None, Some(Choice::LeaveOut)));
+        // ...and it learns the directory once its file is seen there again
+        std::fs::write(shots.join(name(60)), bytes).unwrap();
+        let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+        assert_eq!((l.items[0].folder_id, l.items[0].choice), (folder_id(&shots), Some(Choice::LeaveOut)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn png_header_errors_are_not_missing_times() {
         let dir = temp_dir("png-checked");
@@ -1982,13 +2077,14 @@ pub(crate) mod tests {
         assert_eq!(refresh(&store, &moved, &m.id, now).unwrap().unwrap().items.len(), 2);
         if !running_as_root {
             // the old folder becomes unreadable and a file in it is gone: can't tell, so kept
+            let it = store.screenshots(&m.id).unwrap().items.into_iter().find(|i| file_of(i).file_name() == name(&shots, 60).file_name()).unwrap();
             std::fs::remove_file(name(&shots, 60)).unwrap();
             std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o000)).unwrap();
-            assert_eq!(file_state(&name(&shots, 60)), FileState::Unknown);
+            assert_eq!(file_state(&it), FileState::Unknown);
             assert_eq!(refresh(&store, &moved, &m.id, now).unwrap().unwrap().items.len(), 2);
             std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o755)).unwrap();
             // readable again: now confirmed gone
-            assert_eq!(file_state(&name(&shots, 60)), FileState::Gone);
+            assert_eq!(file_state(&it), FileState::Gone);
             assert_eq!(refresh(&store, &moved, &m.id, now).unwrap().unwrap().items.len(), 1);
         }
         std::fs::remove_dir_all(root).unwrap();
