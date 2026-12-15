@@ -909,7 +909,20 @@ pub fn refresh_live(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id:
     // between what this scan read and what it writes.
     let out = store.update_screenshots(id, |existing| {
         // D5: the setting as it is now, after the wait for the lock, not as it was before it
-        let cfg = settings();
+        let (list, st) = rescan_locked(store, &settings(), &meta, existing, &now);
+        status = st;
+        list
+    })?;
+    Ok((out, status))
+}
+
+/// The body of a re-scan, run **inside** the meeting's lock by its caller: the setting `cfg` read
+/// there, the folder listed, ownership decided on the candidate set read there, and the merge.
+/// Anything short of a complete scan returns `existing` unchanged with the reason (D15).
+fn rescan_locked(store: &Store, cfg: &ScreenshotsConfig, meta: &MeetingMeta, existing: Option<ShotList>, now: &str) -> (Option<ShotList>, ScanStatus) {
+    let (meta, now) = (meta.clone(), now.to_string());
+    let mut status = ScanStatus::Complete;
+    let out = (|| {
         if !cfg.enabled {
             status = ScanStatus::Off;
             return existing;
@@ -959,8 +972,49 @@ pub fn refresh_live(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id:
         list.assign_ids();
         list.folder = folder;
         Some(list)
+    })();
+    (out, status)
+}
+
+/// The saved pictures an export may copy (D13 "Export eligibility"), decided under the meeting's
+/// lock right before the export writes anything:
+/// - with matching on (`settings`, read under the lock), a re-scan runs first and must be
+///   **complete**; with it off, no folder is read;
+/// - either way the arbiter runs again on each kept picture's saved time, against every meeting's
+///   record and the recording probe: only pictures it gives to **this** meeting now are eligible.
+///
+/// An `Err` (the export must stop before writing) when ownership can't be established: an
+/// incomplete scan, or a meeting record that can't be read. The bytes are verified later, at the
+/// copy (D16).
+pub fn export_eligible(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<Vec<Item>> {
+    let meta = store.meta(id)?;
+    let now = now.to_rfc3339();
+    // read twice, like refresh_live: up front, and again under the lock, which decides (D5)
+    let early = settings();
+    let mut verdict: std::result::Result<Vec<Item>, String> = Ok(Vec::new());
+    store.update_screenshots(id, |existing| {
+        let cfg = if early.enabled { settings() } else { early.clone() };
+        let list = if cfg.enabled && matchable(&meta) {
+            let (list, status) = rescan_locked(store, &cfg, &meta, existing, &now);
+            if let ScanStatus::Incomplete(why) = status {
+                verdict = Err(format!("can't confirm which screenshots belong to this meeting: {why}"));
+                return list;
+            }
+            list
+        } else {
+            existing
+        };
+        let Some(l) = list.as_ref() else { return list };
+        let Ok(others) = store.list_strict() else {
+            verdict = Err("can't confirm which screenshots belong to this meeting: a meeting couldn't be read".into());
+            return list;
+        };
+        let recording: Vec<String> = others.iter().filter(|o| store.recording_now(o)).map(|o| o.id.clone()).collect();
+        let cands = candidates_of(&meta, &others, &recording);
+        verdict = Ok(kept(l).filter(|i| parse(&i.taken_at).is_some_and(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id))).cloned().collect());
+        list
     })?;
-    Ok((out, status))
+    verdict.map_err(anyhow::Error::msg)
 }
 
 /// Where the screenshot setting is read from at the moment of each automatic folder read (D5):
