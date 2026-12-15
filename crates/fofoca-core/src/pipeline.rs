@@ -373,8 +373,9 @@ fn notes_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<Ou
     use crate::model::{Summary, SummaryKind};
     let m = store.load(id)?;
     let words: usize = m.segments.iter().map(|s| s.text.split_whitespace().count()).sum();
+    // Not a skip (spec 011): a meeting too short for a summary is fully processed without one.
     if words < crate::session::MIN_WORDS_TO_SUMMARIZE {
-        return Ok(Outcome::Skipped("Too little was said for a summary — the transcript is saved.".into()));
+        return Ok(Outcome::Done(Some("Too little was said for a summary — the transcript is saved.".into())));
     }
     let url = ctx.models.url(Kind::Llm, cfg, cfg.workflow.notes_device, ctx.cancel)?;
     let client = crate::llm::LlmClient::new(&url)?;
@@ -460,6 +461,7 @@ impl Report {
     fn note(&mut self, store: &Store, id: &str, step: Step, outcome: &Outcome) {
         let text = match outcome {
             Outcome::Skipped(why) => why.clone(),
+            Outcome::Done(Some(why)) if step == Step::Notes => why.clone(),
             Outcome::Done(_) if step == Step::Speakers => format!("{} voices", store.speakers(id).len()),
             Outcome::Done(_) => "written".into(),
         };
@@ -641,20 +643,23 @@ mod tests {
     }
 
     #[test]
-    fn notes_skip_on_too_few_words_and_retention_follows_processed() {
+    fn notes_with_too_few_words_are_done_and_retention_follows_processed() {
         let (store, root) = temp_store("notes");
         let id = store.create(&StartInfo::default()).unwrap().id;
         let cancel = AtomicBool::new(false);
         let models = Models::new();
         let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
         let cfg = Config::default();
-        assert!(matches!(run_step(&store, &cfg, &id, Step::Notes, &ctx).unwrap(), Outcome::Skipped(_)));
+        let few = run_step(&store, &cfg, &id, Step::Notes, &ctx).unwrap();
+        assert!(matches!(few, Outcome::Done(Some(_))), "too few words is done, not skipped (spec 011)");
         assert!(models.loaded().is_none(), "no model was loaded for nothing");
         std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[0; 160])).unwrap();
         let mut policy = cfg.clone();
         policy.audio.keep = crate::config::KeepAudio::AfterProcessing;
         queue_graph(&store, &id, &[Step::Notes, Step::Retention], |m| m.finished = true).unwrap();
-        record_outcome(&store, &id, Step::Notes, &Outcome::Skipped("few words".into())).unwrap();
+        assert!(record_outcome(&store, &id, Step::Notes, &few).unwrap().processed, "#53 review S4");
+        queue_graph(&store, &id, &[Step::Notes, Step::Retention], |_| {}).unwrap();
+        record_outcome(&store, &id, Step::Notes, &Outcome::Skipped("models missing".into())).unwrap();
         assert_eq!(run_step(&store, &policy, &id, Step::Retention, &ctx).unwrap(), Outcome::Done(None));
         assert!(store.dir(&id).join("system.wav").exists(), "kept: a step was skipped");
         queue_graph(&store, &id, &[Step::Retention], |_| {}).unwrap();
