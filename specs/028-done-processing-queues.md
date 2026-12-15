@@ -246,14 +246,9 @@ comes from the user's setup**, never from code.
     and that they continue next time.
   - **Retention (011)** is the graph's last step (`retention`). It needs every other step done or
     skipped, so a failed step holds it, and the audio, until a Retry succeeds. The policy is then
-    applied once, after the final outcome. `processed` follows spec 011. It is settled in the
-    write that leaves only `retention` queued, so the policy check sees it: true when every
-    other step is done. When `retention` is the whole graph (live transcript on; per-track
-    transcript, speakers and notes off), that write is the Stop write itself, so a restart
-    before `retention` runs still finds the meeting `processed` and applies the policy. A
-    skipped step (models missing, audio gone, a fallback summary, a recording that failed to
-    save, a live transcript that lost speech with no per-track transcript to replace it) leaves
-    it false, so `after_processing` keeps the audio for a re-run.
+    applied once, after the final outcome. `processed` follows spec 011: it is true when every
+    step is done. A skipped step (models missing, audio gone, a fallback summary, a recording
+    that failed to save) leaves it false, so `after_processing` keeps the audio for a re-run.
     "Too little was said for a summary" is not a skip: `notes` is done without a summary, as 011's
     Implementation Notes say. Sweeps outside the graph (app start, a Settings change, the `days`
     policy) never delete the audio of a meeting that still has a step other than `retention`
@@ -485,6 +480,10 @@ All three landed on `main` before this spec was built, so it takes in their afte
   its own thread while ffmpeg runs, keeping the last 4 KiB for the error message. Test:
   `a_noisy_converter_neither_stalls_nor_floods_the_error` (1 MiB of stderr: success, failure,
   and cancelled in under 3 s).
+- **#53 S4, "too little was said" kept the audio.** The build had `notes` skip a meeting too short
+  for a summary, so `after_processing` never deleted its audio. Spec 011 and the base counted it
+  as processed. `notes` is now done in that case, with the same notice
+  (`notes_with_too_few_words_are_done_and_retention_follows_processed`).
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
