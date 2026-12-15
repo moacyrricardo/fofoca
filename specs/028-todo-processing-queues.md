@@ -1,6 +1,16 @@
 # 028 — Processing queues tied to resources: record anytime, process in the background
 
-## Problem
+> **Decided: option A** of the concern this spec grew from (one queue per process, a scheduler over
+> resources), with each meeting's after-call work written as a **step graph**. Options B (one
+> prioritized queue) and C (only free the recording slot at Stop, then grow into A) were dropped.
+> The open questions were settled as D1–D12 below.
+>
+> **UI reference:** the build's first feature commit is a clickable mock,
+> `028-assets/processing-mock.html`, a facsimile of today's processing screen
+> (`app/src/screens/Processing.svelte`) and meeting list with only D10's change applied. It is the
+> source of truth for the UI from then on.
+
+## Context
 
 fo-foca does four kinds of processing, and today they run as one chain owned by the recording. The
 next meeting has to wait for that chain to finish.
@@ -10,168 +20,244 @@ next meeting has to wait for that chain to finish.
 - **One recording slot.** `start_recording` (`app/src-tauri/src/lib.rs`) refuses with "a recording
   is already running" while `state.session` is set.
 - **The slot is held through the whole after-call chain.** After Stop, the session's thread runs
-  the per-track transcript (020), speaker separation (003/022/025), notes (005) and retention (011),
-  and frees the slot only when it emits `Finished` (`session.rs`). So when meetings are back to
-  back, pressing Record is **refused** while the previous meeting is still being processed. The
-  only way out is to wait, or to quit and lose the in-flight processing.
+  the per-track transcript (020), speaker separation (003/022), the final notes (005) and
+  retention (011), and frees the slot only when it emits `Finished` (`session.rs`). Back-to-back
+  meetings: pressing Record is **refused** while the previous meeting is still being processed.
+  The only way out is to wait, or to quit and lose the in-flight processing.
 - **The other queue is narrow.** `jobs.rs` runs `Import` and `Retranscribe` jobs first in, first
-  out, and waits for a recording to end. Nothing else is queued.
+  out, in memory, and waits for a recording to end. Nothing else is queued, and a quit loses the
+  queue.
 - **Within a recording**, live Whisper and the summary model already take turns on the GPU (spec
-  015's *swap* layout: Whisper is stopped while a summary runs, ~3 s to swap).
+  015's *swap* layout).
 
 **The four processes and what each competes for:**
 
-| Process | Engine | Main resource | Today's triggers |
+| Process | Engine | Main resource | Triggers |
 |---|---|---|---|
 | **Audio → text** | Whisper (`whisper-server`) | GPU (~824 MiB, large-v3-turbo) or CPU | live during recording; the after-call per-track transcript (020); re-runs; imports |
-| **Text model** | Qwen3.5-2B (`llama-server`) | GPU (~1.4 GiB at 8K) or CPU | live recap and summaries; notes (005); later, screenshot triage (027 phase 2, with the vision projector, +~640 MB) |
-| **Diarization** | ONNX segmentation + CAM++ embeddings | CPU (several cores, ~0.03× real time) | after the call; re-runs (Speakers tab, 025's mic option) |
-| **Screenshots** (027) | file scan + PNG reads; later the vision model | disk I/O (light); GPU for triage | at Stop, when a meeting is opened |
+| **Text model** | Qwen3.5-2B (`llama-server`) | GPU (~1.4 GiB at 8K) or CPU | live recap and summaries; notes (005); later screenshot triage (027 phase 2) |
+| **Diarization** | ONNX segmentation + CAM++ embeddings | CPU (several cores) | after the call; re-runs |
+| **Screenshots** (027) | file scan; later the vision model | disk (light); GPU for triage | at Stop, when a meeting is opened |
 
-**Hard constraints of the reference laptop** (AGENTS.md: 4 cores, 2 GB MX230):
+**Hard constraints of the reference laptop** (4 cores, 2 GB MX230): the GPU holds one big model at
+a time (spec 015); CPU work during a recording may cost mic samples (concern 026, not explained
+yet); swapping models costs seconds.
 
-- **The GPU holds one big model at a time.** Whisper and the text model fit together only in
-  `gpu_both`, which this GPU can't do with large-v3-turbo (spec 015).
-- **CPU work during a recording may cost audio.** Concern 026's leading hypothesis is that the
-  mic capture (`pw-record`) loses samples when it's starved of CPU. Running diarization of the
-  previous meeting during the next call could make that worse.
-- **Swapping models costs seconds:** ~3 s per swap on the GPU (015), plus server start.
+**What the user asked for:** recording never waits; the live transcript comes first; everything
+else accumulates and drains; nothing is lost across a quit or a crash; the app stays usable and
+shows what's queued, running and done. Inside one meeting, steps that don't depend on each other
+run at the same time when they use different resources, and **which resource a process uses
+comes from the user's setup**, never from code.
 
-**What the user wants:**
+## Decision
 
-1. **Recording never waits.** Capturing audio to disk doesn't depend on any processing being
-   done or any model being free. Record always works.
-2. **Live first.** While recording, the live transcript (and a recap when asked) take precedence.
-   If Whisper can't keep up, the live transcript lags and catches up; it never blocks recording.
-3. **Background work accumulates and drains.** Everything else (after-call transcript, speakers,
-   notes, screenshots, imports, re-runs) waits in a queue and runs when its resources are free.
-4. **Nothing is lost.** Queued and interrupted work survives quitting, a crash or a forced close,
-   and resumes on the next start.
-5. **The app stays usable,** and shows what's queued, running and done.
+### The scheduler
 
-## Hypotheses / Options
+- **D1 · One scheduler, one queue per process.** A new core module `scheduler.rs` replaces the
+  worker in `jobs.rs`. It holds four queues, one per process: `asr` (Whisper), `llm` (the text
+  model), `diarize`, `disk` (light file work: retention, and 027's scan when it lands). Each queued
+  item is a **step** of one meeting. The scheduler starts a step when **all its inputs exist** and
+  **its resource is free**; nothing else orders steps. It runs in the app for the app's lifetime,
+  on its own thread; each running step runs on a worker thread of its own.
 
-### A. One queue per process, a scheduler over resources (the user's model)
+- **D2 · Resources and their capacity.** Three resources, read from the config **when a step
+  starts** (Settings changes apply to the next step):
+  - **`gpu`**: one model at a time, except layout `gpu_both`, where one Whisper and one text model
+    may be loaded together. A step's GPU need is its model (`whisper` or `llm`).
+  - **`cpu`**: **one heavy step at a time.** Heavy = diarization, Whisper on the CPU, the text
+    model on the CPU. Light CPU work (assigning voices to lines, a merge) isn't counted.
+  - **`disk`**: unlimited; disk steps never wait for another resource.
 
-Four queues (audio→text, text model, diarization, screenshots). Each job declares the
-**resources** it needs: `gpu` (with its VRAM need), `cpu` (cores, and whether it's heavy),
-`io`. A scheduler keeps a ledger of what's in use (which model is loaded on the GPU, how many cores
-are busy, whether a recording is live) and starts a job when its resources are free, by priority.
+  A process's resource is the device spec 015 gives it: after-call Whisper on the device the
+  per-track transcript uses today, the text model on `workflow.notes_device`, diarization on the
+  CPU. No new "run on" setting in this spec (D12).
 
-- **Pros:** matches how the work really competes. The GPU swap becomes the scheduler's decision
-  instead of ad-hoc code in `session.rs`. Diarization (CPU) can run while the GPU does notes. Easy
-  to add the vision model (027) as one more GPU user. Each queue can show its own backlog.
-- **Cons:** the biggest change: `session.rs`'s after-call chain, `pipeline.rs` and `jobs.rs` all
-  move onto it. Dependencies between jobs (speakers need the per-track transcript; notes need
-  speakers) must be explicit.
+- **D3 · The step graph of one meeting.** After Stop, a meeting gets these steps (ids are what's
+  stored and shown):
 
-### B. One prioritized queue, jobs tagged with resources
+  | Step id | Needs | Process → resource |
+  |---|---|---|
+  | `track_call` | `system.wav` | asr |
+  | `track_you` | `mic.wav` (none for imports) | asr |
+  | `diarize` | `system.wav` only | diarize → cpu (heavy) |
+  | `speakers` | `track_call`, `track_you`, `diarize` done | light CPU |
+  | `notes` | `speakers` done (or skipped) | llm |
+  | `retention` | every step that reads the audio done | disk |
 
-A single queue ordered by priority; each job carries its resource tags; the worker takes the
-highest-priority job whose resources are free.
+  Imports add `convert` (ffmpeg, cpu heavy) before everything else; it reads `imported_from`.
+  Steps that are off in Settings (`transcript_after`, `speakers_after`, `notes_after`), or that the
+  user skipped (Stop without a summary skips `notes`), are not added. A step that is skipped
+  (models missing, audio gone, too few words) counts as done for the steps after it and leaves the
+  meeting `processed = false`, as today.
+  - `track_call` and `track_you` each write their own result atomically
+    (`transcript.track-call.jsonl`, `transcript.track-you.jsonl`); `speakers` merges them with
+    `merge_tracks` and writes `transcript.tracks.jsonl` as today. So one track can be done while
+    the other waits, and a crash between them redoes only the missing one.
+  - `diarize` writes the voice turns atomically to `turns.json`; `speakers` reads them. This splits
+    today's `separate_speakers` into its two halves. The Speakers tab's re-run (`separate_speakers`
+    as one call) keeps working.
+  - With speaker separation off, `notes` needs `track_call` and `track_you`; with the per-track
+    transcript off, `diarize` still runs and `speakers` uses the live transcript, as today.
 
-- **Pros:** simpler to persist and to show ("12 jobs waiting"); dependencies are just order.
-- **Cons:** one worker can't run CPU and GPU work at once unless it's several workers over the same
-  queue, which ends up as A. Starvation rules get tricky in one list.
+  What this allows, by layout:
+  - **swap (default):** at Stop, `diarize` starts on the CPU **while** Whisper transcribes the
+    tracks on the GPU.
+  - **Whisper on the GPU, text model on the CPU:** after `track_call`, `track_you` (GPU) and
+    `diarize` (CPU) run together; `notes` (CPU) waits only for `speakers` and for the CPU.
+  - **all CPU:** everything runs one heavy step at a time, in graph order.
 
-### C. Minimal fix first: free the recording slot at Stop
+- **D4 · The live lane comes first.** The recording session keeps its live Whisper and live
+  summary model as today (018/019 later change how; this spec doesn't). While a recording is live,
+  the scheduler treats as **taken**:
+  - the devices of `cfg.live_devices()` (Whisper's, and the text model's when the live summary is
+    on); on the GPU that's the whole GPU, whatever the layout, except `gpu_both`;
+  - the **heavy CPU slot**, whatever the layout (D6).
 
-Keep today's chain, but hand it to `jobs.rs` as a job when Stop is pressed, so the slot is free
-immediately. A new recording preempts the job (stop the model, requeue the step).
+  Background steps that need a taken resource wait. Steps that don't (disk work, a GPU step when
+  the live lane is all on the CPU and `gpu_both`'s free model slot) may run.
 
-- **Pros:** small; fixes back-to-back meetings now.
-- **Cons:** doesn't separate resources: a queued notes job and a live recording still fight over
-  the GPU with today's rules; diarization during a call stays uncontrolled. Probably a first
-  step towards A, not an alternative.
+- **D5 · Preemption: cancel and requeue.** When a recording starts, every running background step
+  that holds a resource the live lane takes is **cancelled** and goes back to the front of its
+  queue. Cancelling stops its model server (`ModelServer` drop) or sets a cancel flag that
+  diarization checks between windows; the step's partial output is discarded (every step writes
+  its result atomically at the end, so there's none on disk). Cancelling must finish within
+  **3 s**; the recording doesn't wait for it: capture starts at once, and the live lane's
+  model load waits for the freed resource. Live models load lazily today, so this is the same
+  wait as a cold start.
 
-### Inside one meeting: a step graph, not a chain
+- **D6 · No heavy CPU work while recording.** Until concern 026 shows how much CPU the capture
+  can lose without dropping samples, the heavy CPU slot is taken by every live recording (D4). A
+  later spec can relax this with 026's numbers; the slot is one constant.
 
-Today's after-call work is a fixed sequence (per-track transcript → speakers → notes →
-retention). Most of it doesn't depend on the step before it; it only waits because the chain is
-sequential. Written as a graph of steps with their real inputs, independent steps run **in
-parallel when their resources differ**:
+- **D7 · Order.** Inside a queue, steps run by **class**, then **age**:
+  1. steps the user asked for now (a Retry, a re-run from the Speakers tab, Retranscribe, an
+     import);
+  2. after-call steps, oldest meeting first (by `queued_at`, D8).
 
-| Step | Needs | Resource (default setup) |
-|---|---|---|
-| transcribe `call` track | `system.wav` | audio→text: Whisper (GPU) |
-| transcribe `you` track | `mic.wav` | audio→text: Whisper (GPU) |
-| diarize `call` audio (find voices) | `system.wav` only | diarization: CPU |
-| diarize `mic` audio (025, when on) | `mic.wav` only | diarization: CPU |
-| assign voices to lines | both transcripts + the voice turns | CPU, milliseconds |
-| screenshots: scan (027) | the meeting's times | disk |
-| screenshots: triage (027 phase 2) | scan + transcript | text model + vision (GPU) |
-| notes (005) | assigned transcript (to name people) or the raw transcript (see Open Questions) | text model (GPU or CPU) |
-| retention (011) | every step that needs the audio has finished | disk |
+  Ties within a meeting follow graph order. When the GPU holds a model, ready steps that use that
+  model in the same class go first, so a queue of meetings doesn't swap models between every
+  step. No ageing beyond that: class 1 only exists while the user waits for it.
 
-Examples of what the graph allows:
+### Persistence, recording and quitting
 
-- **Default setup (both models on the GPU, taking turns):** at Stop, diarization of the call audio
-  starts on the CPU **while** Whisper transcribes the tracks on the GPU. Today it waits for both
-  transcripts.
-- **Text model on the CPU, Whisper on the GPU** (a layout 015 allows): once the `call` transcript
-  is done, the `you` transcript (GPU) and the call diarization (CPU) run **together**; notes (CPU)
-  can start as soon as their input is ready, without unloading Whisper.
-- **On the finishing screen:** "separate speakers" (CPU) and "write checked notes" (text model)
-  can run side by side whenever the text model isn't on the CPU cores diarization needs.
+- **D8 · State lives in `meta.json`.** New fields, written with `update_meta` (atomic, as today):
+  - `queued: Vec<String>`: the step ids still to run, set when the graph is built (at Stop, on an
+    import or a re-run);
+  - `queued_at: Option<String>`: RFC 3339 time it was queued (D7's age);
+  - `steps_done` gains the new ids (`track_call`, `track_you`, `diarize`, `convert`,
+    `retention`). `speakers` and `notes` keep their ids.
 
-Rules the scheduler needs:
+  A step moves from `queued` to `steps_done` in one `update_meta` after its output is written. At
+  app start the scheduler lists meetings with `finished = true` and a non-empty `queued` and
+  queues them again; steps already in `steps_done` are not re-run. No separate job journal.
+  Meetings from before this spec (no `queued`) are never re-queued on their own.
 
-- A step starts when **all its inputs exist** and **its resource is free**; nothing else orders
-  steps.
-- **Resources come from the user's setup, never hard-coded.** Spec 015's layout (and future
-  per-process choices) says where each process runs: Whisper on GPU or CPU, the text model on GPU
-  or CPU, diarization on CPU (or GPU later, if ONNX gets a GPU provider), the vision model where the
-  text model is. The scheduler reads that mapping, so the same graph parallelises differently on a
-  GPU-less PC, on this laptop and on a bigger GPU (`gpu_both`).
-- **Two steps on the same resource share it by its capacity:** one big model at a time on a small
-  GPU; CPU work limited to a number of threads so the UI and the audio capture keep a core.
-- Parallel steps of **one** meeting and steps of **different** meetings go through the same
-  scheduler, so back-to-back meetings interleave rather than queue behind each other.
+- **D9 · Recording never waits for processing.** `start_recording` refuses only while **another
+  recording is live**. At Stop, the session writes the WAVs, `finished = true`, `queued` and
+  `queued_at`, hands the meeting to the scheduler, emits `Finished`, and frees the slot. The
+  after-call chain in `session.rs` (per-track transcript, speakers, final summary, retention)
+  moves out of the session into the steps of D3. Two recordings at once stay out of scope.
+  - **Quitting** doesn't wait for background work: running steps are abandoned (no partial output,
+    D5) and resume on the next start (D8). The existing "quit after save" waits only for the stop
+    write, not for processing. The quit dialog says how many meetings are still being processed
+    and that they continue next time.
+  - **Retention (011)** is a step (`retention`), so audio is never deleted while a step that reads
+    it is still queued.
 
-### Cross-cutting choices (apply to A, B or C)
+### What the user sees
 
-- **Priorities.** Live transcript > live recap the user asked for > work on the meeting the user
-  has open > other after-call work > imports and re-runs. Ageing so background work isn't starved
-  forever.
-- **Preemption.** When a recording starts and the GPU holds the text model: (a) let the current
-  job finish if it's short, (b) cancel it and requeue it from its start, or (c) checkpoint it.
-  Steps are mostly idempotent today (`steps_done`), so cancel-and-requeue is likely enough.
-- **Persistence.** Derive pending work from each meeting's `meta.json` (`steps_done`, `finished`,
-  `processed`) at startup, or keep an explicit `jobs.json` journal. Deriving avoids a second source
-  of truth; a journal also keeps order and user-requested jobs.
-- **CPU during a recording.** Pause heavy CPU jobs (diarization) while recording, run them at low
-  priority (`nice`, fewer threads), or allow them only when 026 shows they don't cost audio.
-- **Live transcript under pressure.** If Whisper must be on the CPU (the GPU holds something that
-  can't be preempted), live goes to CPU at reduced quality, or lags and catches up from the audio.
-- **Retention (011).** Audio must not be deleted while a job that needs it is still queued.
-- **UI.** An activity view (per queue: running, waiting, failed with retry), a small indicator in
-  the header, per-meeting status in the meeting list. Needs a clickable mock (AGENTS.md).
+- **D10 · Processing screen and meeting list** (from the mock):
+  - **Processing screen:** after Stop it shows this meeting's steps with their state
+    (waiting / running / done / skipped / failed), progress when known, and the resource chip
+    (`GPU`, `CPU`, `disk`). Several steps can be running at once. Two buttons, both enabled at
+    once: **New recording** and **Back to meetings**. Processing goes on either way.
+  - **Meeting list:** a meeting being processed shows "Queued" or the running steps, as imports do
+    today. A failed step shows **Retry** (D7 class 1).
+  - **Events:** the `job` event becomes `ProcessingEvent { meeting_id, steps: [{ id, state,
+    progress, resource }], error? }`, emitted on every state change. The fake backend mirrors it
+    and plays a back-to-back meeting: a second recording started while the first is processing.
 
-## Open Questions
+### Settled from the concern's open questions
 
-1. **A, B, or C first then A?** (My lean: C as a first, shippable step; A as the target.)
-2. **Preemption policy** when a recording starts while the GPU is busy: finish, cancel and requeue,
-   or checkpoint?
-3. **Persistence:** derive from `meta.json` only, or an explicit job journal?
-4. **CPU-heavy work while recording:** paused, throttled, or allowed? Depends on concern 026's load
-   test.
-5. **Priority between meetings:** strictly first in, first out, or the meeting the user has open
-   first?
-6. **Two recordings at once** (e.g. one call ends late while the next starts): out of scope, or
-   should the slot model allow it?
-7. **What the user sees** when the live transcript lags: a "catching up" state, a delay figure?
-8. **Where 018/019 fit:** live per-track transcription needs one Whisper worker fed by slices (019);
-   does that worker become the audio→text queue's live lane?
-9. **Imports and re-runs** (`jobs.rs`): fold into the new queues, keeping their current CLI
-   behaviour?
-10. **Notes before or after speakers?** Notes are written with display names (`notes.rs` uses
-    `display_name`). Run in parallel with speakers, they'd say "Call" instead of "Person 2" or a
-    name. Either notes wait for the assignment, or they run early and are rewritten (or relabelled)
-    once voices are assigned.
-11. **How much CPU can background work take** while the user is in a meeting (threads, `nice`)? Ties
-    to 026's load test.
-12. **Per-process resource choice:** is spec 015's layout enough, or does each process (including
-    diarization and screenshot triage) get its own "run on" setting?
+- **D11 · Out of scope here:** the live lane's own lag UI and 018/019's per-track live worker
+  (the live lane stays inside the session); two recordings at once; a header activity view
+  across all meetings (the list and the processing screen cover it); "the open meeting first"
+  ordering.
+- **D12 · Resources come from 015's settings as they are.** No per-process "run on" setting yet;
+  diarization is CPU-only (no ONNX GPU provider). A later spec can add per-process choices; the
+  scheduler reads the mapping from one function (`resources_for(step, cfg)`), so that spec changes
+  one place.
 
-Related: 005, 010, 011, 012, 015, 018/019, 020, 021, 022, 025, 026, 027; `jobs.rs`, `session.rs`,
-`pipeline.rs`.
+### When 025 and 027 land
+
+They aren't on `main` yet. Whichever of the three merges second adds the steps: 025's mic
+diarization (`diarize_mic`, needs `mic.wav`, cpu heavy; `speakers` then also needs it) and 027's
+stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `resources_for` arm.
+
+## Implementation
+
+### Core (`fofoca-core`)
+
+- `scheduler.rs`:
+  - pure planning: `fn next(steps: &[StepState], busy: &Busy, live: Option<LiveLane>, cfg) ->
+    Vec<StepRef>` decides which ready steps start now. All of D2–D7 lives here, tested without
+    threads;
+  - the runner: a thread that owns the queues, calls `next` on every change, spawns a worker per
+    started step, cancels on recording start (D5), and emits events;
+  - `resources_for(step, cfg)` (D12);
+  - `Scheduler::recording(on, cfg)` replaces `Jobs::set_recording`.
+- `pipeline.rs` / `pipeline/tracks.rs`: one function per step id (`run_step(store, cfg, id, step,
+  cancel)`), each writing its output atomically and then moving the step from `queued` to
+  `steps_done`. `separate_speakers`, `retranscribe` and `run_import` stay as entry points that
+  build a graph; the CLI runs a graph **inline**, in dependency order, without the scheduler, so
+  `fofoca-cli retranscribe`, `import` and `record` behave as today.
+- `session.rs`: the after-call chain leaves; Stop writes `queued` and hands the meeting over.
+- `jobs.rs`: removed, its import and retranscribe entry points move onto the scheduler.
+- `model.rs`: `queued`, `queued_at` on `MeetingMeta` (`#[serde(default)]`).
+
+### Tauri (`app/src-tauri`)
+
+- `start_recording` checks only for a live recording (D9).
+- The scheduler starts with the app, re-queues persisted work (D8), and is told when a recording
+  starts and stops.
+- A `retry_step(id, step)` command (D10); the quit dialog's count of meetings in processing.
+
+### UI (`app/src`)
+
+- The mock first (`specs/028-assets/processing-mock.html`), then `Processing.svelte`, the meeting
+  list row, the `ProcessingEvent` type, its fake. Logic (step states → labels, what's enabled) in
+  `app/src/lib/*.ts` with tests.
+
+### Tests
+
+- **Planning (pure):**
+  - at Stop in `swap`: `track_call` and `diarize` start together; `notes` waits for `speakers`;
+  - GPU Whisper + CPU text model: after `track_call`, `track_you` and `diarize` together; `notes`
+    waits for the CPU;
+  - all CPU: one heavy step at a time;
+  - recording live: no heavy CPU step starts; GPU steps wait except where D4 allows;
+    `gpu_both`'s free slot;
+  - order: class 1 before class 2; oldest meeting first; the loaded model's steps first.
+- **Runner:**
+  - a recording start cancels a running GPU step and a running diarization within 3 s, nothing
+    partial is left, and both rerun after the recording;
+  - two meetings back to back: the second recording starts while the first is processing, and both
+    end processed;
+  - restart: a scheduler dropped mid-graph and started again on the same store runs only the
+    steps still `queued`;
+  - a failed step leaves the rest of the graph waiting on it; Retry runs it first.
+- **Steps:** each step's output is atomic (a failing write leaves none of it, the test pattern of a
+  directory at `<file>.tmp`), and a step re-run gives the same result.
+- **Session:** Stop frees the slot before any processing step runs.
+- **UI logic and fake:** step states, buttons enabled while processing, the back-to-back flow.
+- Real-model checks stay `#[ignore]` with env-var inputs. The **live check** on the reference
+  laptop: two meetings back to back with the default layout, then a quit during processing and a
+  restart. Record the timings in the implementation notes.
+
+## Known Gaps
+
+- **The app and the CLI can process the same meeting at once** (no cross-process step lock). The
+  CLI runs graphs only when asked; a lock can follow the `meta.json` cross-process lock already
+  noted after spec 025.
+- **Heavy CPU work is simply off during recordings** (D6) until 026 is explained, so on an all-CPU
+  setup nothing after-call runs during a long day of back-to-back calls.

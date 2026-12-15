@@ -132,9 +132,9 @@ Follows [`specs/CATALOG.md`](https://github.com/moacyrricardo/fofoca/blob/main/s
 - ☐ Live transcript per track during the call (018)
 - ☐ Suggest which screenshots to keep, with a local vision model, after a bake-off (027, phase 2)
 - ☐ Auto setup: hardware probe, layout planner, first-run benchmark (002)
+- ☐ Record anytime, with processing queued in the background (028)
 - ☐ Engines bundled in the package; then Windows and macOS (006)
 - ? Local MCP server so assistants can read your meetings (008)
-- ? Record anytime, with processing queued in the background (028)
 
 ## Footer
 
