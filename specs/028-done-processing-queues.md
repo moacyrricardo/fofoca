@@ -200,6 +200,19 @@ comes from the user's setup**, never from code.
   `queued_at`, hands the meeting to the scheduler, emits `Finished`, and frees the slot. The
   after-call chain in `session.rs` (per-track transcript, speakers, final summary, retention)
   moves out of the session into the steps of D3. Two recordings at once stay out of scope.
+  - **What Stop still waits for: the live tail.** The session drains the live lane itself. Capture
+    stops, and the buffered audio is appended to the WAVs and transcribed live, chunk by chunk.
+    Then the WAVs are finalized. Only then does it write `finished` and `queued`, emit
+    `Finished` and free the slot, in that order. Record is refused while the tail drains ("a
+    recording is already running"). The drain lasts as long as the live lane's backlog, as it
+    did before this spec. Handing the tail to a background step is 018/019's per-track live
+    worker (D11).
+  - The scheduler receives the meeting only after `Finished`. No step of it starts earlier, so
+    its steps read finalized WAVs and a complete live transcript. Other meetings' steps keep
+    running during the drain. The live lane's resources stay taken until the slot is freed.
+  - A recording that failed to save (a WAV write or its finalization) still gets its graph, with
+    the failure recorded as skipped, so it is never `processed` and its audio is kept. If the
+    Stop write itself fails, nothing is queued and "quit after save" doesn't quit.
   - **Quitting** doesn't wait for background work: running steps are abandoned (no partial output,
     D5) and resume on the next start (D8). The existing "quit after save" waits only for the stop
     write, not for processing. The quit dialog says how many meetings are still being processed
@@ -300,7 +313,8 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   - a failed step leaves the rest of the graph waiting on it; Retry runs it first.
 - **Steps:** each step's output is atomic (a failing write leaves none of it, the test pattern of a
   directory at `<file>.tmp`), and a step re-run gives the same result.
-- **Session:** Stop frees the slot before any processing step runs.
+- **Session:** Stop frees the slot before any processing step runs; a failed save is never
+  `processed`.
 - **UI logic and fake:** step states, buttons enabled while processing, the back-to-back flow.
 - Real-model checks stay `#[ignore]` with env-var inputs. The **live check** on the reference
   laptop: two meetings back to back with the default layout, then a quit during processing and a
