@@ -284,3 +284,18 @@ lag is absorbed by the first anchor.
 - **Contract:** segment times keep their field names and meaning ("seconds of meeting time");
   `timing.json` is a new optional file, readable by older builds as an unknown file. This is a
   **Y** release under AGENTS.md "Versions and releases".
+
+## Review notes
+
+Review of #27 at `f6e8587` (2026-12-01), against the reshape that followed it:
+- **S1 (one timeline):** answered by the reshape. Meeting time is monotonic wall clock, both
+  paddings are dropped, line times are meeting time, and replay pauses a track inside its gap.
+  Added afterwards: pauses count in meeting time while `duration_s` stays recorded time, and a
+  combined test (start lag + two drops + two pauses). §1, §6.
+- **S2 (live paths):** the reshape delivers the map to the app (`audio_tracks` + `fake.ts`) and
+  names the 018/019 hook. Added afterwards: the live mixed loop pairs mic and call by meeting time
+  instead of sample index, with a test. §2.
+- **S3 (measurement can't pick a fix):** moot after the reshape (no verdict chooses a design, no
+  WAV padding, the 85 ms is absorbed, nothing waits on recorded meetings). Added afterwards: an
+  Acceptance section with checkable numbers and a ≥ 20-minute real meeting.
+
