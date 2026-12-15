@@ -951,7 +951,9 @@ mod runner_tests {
         // nothing heavy starts again while recording
         env.release();
         std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(env.starts(&id), [TrackCall, Diarize]);
+        let mut starts = env.starts(&id);
+        starts.sort(); // the two started on different threads
+        assert_eq!(starts, [TrackCall, Diarize]);
 
         s.recording(false, &Config::default());
         until("processed", || env.meta(&id).queued.is_empty());

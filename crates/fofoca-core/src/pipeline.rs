@@ -635,6 +635,40 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn cli_retranscribe_without_audio_fails_as_before_and_drops_its_graph() {
+        let (store, root) = temp_store("rerun");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        store.update_meta(&id, |m| m.finished = true).unwrap();
+        let err = retranscribe(&store, &Config::default(), &id, &|_, _| {}).err().unwrap();
+        assert!(format!("{err:#}").contains("audio is no longer stored"), "{err:#}");
+        let m = store.load(&id).unwrap().meta;
+        assert!(m.queued.is_empty(), "the app won't pick up a graph the CLI gave up on");
+        assert!(!m.processed);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_ffmpeg_leaves_no_file() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            return; // ffmpeg not installed here
+        }
+        let (store, root) = temp_store("convert");
+        let id = store.create(&StartInfo { imported_from: Some("memo.ogg".into()), ..Default::default() }).unwrap().id;
+        let src = root.join("memo.wav");
+        std::fs::write(&src, audio::wav_bytes(&vec![0; 16000])).unwrap();
+        store.update_meta(&id, |m| m.import_source = Some(src.display().to_string())).unwrap();
+        let cancel = AtomicBool::new(true);
+        let models = Models::new();
+        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+        assert!(run_step(&store, &Config::default(), &id, Step::Convert, &ctx).is_err());
+        assert!(!store.dir(&id).join("system.wav").exists() && !store.dir(&id).join("system.wav.tmp").exists());
+        cancel.store(false, Ordering::SeqCst);
+        assert_eq!(run_step(&store, &Config::default(), &id, Step::Convert, &ctx).unwrap(), Outcome::Done(None));
+        assert!((store.load(&id).unwrap().meta.duration_s - 1.0).abs() < 0.05);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Runs the real models. `FOFOCA_DIAR_WAV=<16 kHz mono wav> cargo test -- --ignored speakers_step`
     /// (pyannote-rs' public `6_speakers.wav` works); models from the default config paths.
     #[test]

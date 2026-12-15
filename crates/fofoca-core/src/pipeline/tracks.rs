@@ -328,6 +328,38 @@ mod tests {
         }
     }
     #[test]
+    fn merge_step_is_atomic_repeatable_and_tidies_the_track_files() {
+        let f = Fixture::new(true, false, &["mic.wav", "system.wav"]);
+        let you = vec![line(0.5, 1., Track::You)];
+        let call = vec![line(0.2, 0.8, Track::Call)];
+        // a failed write of a track leaves no file behind: merge has nothing from that track
+        std::fs::create_dir_all(f.store.dir(&f.id).join(format!("{TRACK_CALL_FILE}.tmp"))).unwrap();
+        assert!(f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).is_err());
+        assert!(!f.store.dir(&f.id).join(TRACK_CALL_FILE).exists());
+        std::fs::remove_dir_all(f.store.dir(&f.id).join(format!("{TRACK_CALL_FILE}.tmp"))).unwrap();
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            f.store.save_segments_file(&f.id, TRACK_YOU_FILE, &you).unwrap();
+            f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).unwrap();
+            assert_eq!(run_merge(&f.store, &f.id).unwrap(), Outcome::Done(None));
+            assert!(!f.store.dir(&f.id).join(TRACK_YOU_FILE).exists() && !f.store.dir(&f.id).join(TRACK_CALL_FILE).exists());
+            results.push(f.store.load(&f.id).unwrap().segments);
+        }
+        assert_eq!(results[0], merge_tracks(you, call));
+        assert_eq!(results[0], results[1], "a re-run gives the same transcript");
+    }
+
+    #[test]
+    fn a_cancelled_track_stops_between_windows() {
+        let mut audio = vec![0i16; 16000 * 4];
+        audio[4800..40000].fill(2000);
+        let cancel = AtomicBool::new(true);
+        let client = server(vec![]); // never asked
+        let err = transcribe_track(&client, Track::Call, &audio, &Config::default(), &|_| {}, &cancel).unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
+    }
+
+    #[test]
     fn splits_words_at_joints_and_maps_wordless_cues() {
         let w = Window {
             audio: vec![],
