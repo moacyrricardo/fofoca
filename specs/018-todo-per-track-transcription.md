@@ -69,8 +69,14 @@ Findings that shape this spec:
 3. **Cutting and scheduling are spec 019.** Each track is cut at its own pauses, and one Whisper
    worker takes the earliest ready slice. 018 and 019 are built together. 018 without 019 is the
    shared-cut variant, which measured 1.2× with an unbounded backlog, and is **not to be built**.
-4. **Live summary and live view** read lines in start order. Lines can arrive out of order, so the
-   view inserts by start rather than appending.
+4. **Lines are read in start order.** Live lines are appended to **`transcript.jsonl`** in arrival
+   order, as today (`Store::append_segment`), so the file survives a crash. Lines can arrive out of
+   order, so **every reader sorts by start (stable) on read**: `Store::load`,
+   `Store::live_transcript`, `Store::source_transcript` and `Store::base_transcript`. The session's
+   own `segments` (summary input) insert by start, and so does the live view. The file isn't
+   rewritten sorted at Stop, so the same rule covers a crash, 020's step being off, skipped or
+   failed, and `transcript use live`. `transcript.live.jsonl` stays 020's write-once snapshot
+   (`keep_live`), unchanged.
 5. **After the call nothing changes.** 020's step still rebuilds the saved transcript from the whole
    tracks. Live per-track only improves what's shown during the call and in `transcript.live.jsonl`.
    With live already per-track, whether 020's rebuild stays on by default is revisited when this
@@ -91,9 +97,12 @@ Findings that shape this spec:
 
 - Replace the mixed `transcribe_chunk` with 019's per-track slices and queue. Each returned segment
   keeps the slice's track; times are mapped back with the same `Window` logic 020 uses.
-- `transcript.live.jsonl` is appended in arrival order (crash-safe). Every reader sorts by start
-  (020's readers already do for the saved transcript; extend to the live file).
-- Remove `audio::attribute` and its test, and `audio::mix` if nothing else uses it.
+- Live lines go to `transcript.jsonl` through `append_segment`, in arrival order (crash-safe), per
+  Decision 4. In `store.rs`, a `read_segments(path)` helper wraps `read_jsonl` with a stable sort
+  by `start`; the four readers in Decision 4 use it. `transcript.live.jsonl` and `keep_live` don't
+  change.
+- Remove `audio::attribute` and `audio::mix` from the live path. They move into the bench's
+  `--mixed` mode (§4), which keeps its own mix and loudness labelling as the baseline.
 
 ### 2. Shared code with 020 (`audio/speech.rs`, `pipeline/tracks.rs`)
 
@@ -120,6 +129,8 @@ Findings that shape this spec:
 - A model-free regression for the original bug: a turn-taking chunk, which the loudness rule
   labelled Call, gives a Call line and a You line.
 - An ordering test for out-of-order arrival, plus the UI helper test.
+- A store test: `transcript.jsonl` written out of order loads sorted through each of the four
+  readers, and lines with equal starts keep file order.
 - Checks: `cargo test -p fofoca-core`, `cargo test -p fofoca`,
   `cargo clippy --workspace --all-targets` (no warnings), and in `app/`:
   `npx svelte-check && npm test && npm run build`.
