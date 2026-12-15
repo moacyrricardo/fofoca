@@ -120,7 +120,9 @@ mod tests {
             x.processed = true;
         })
         .unwrap();
-        let policy = AudioConfig::default();
+        // An explicit policy: the default keeps audio for days counted from the real creation time,
+        // which would make this test depend on the date it runs.
+        let policy = AudioConfig { keep: KeepAudio::AfterProcessing, keep_days: 30 };
         let dry = apply(&store, &policy, now(), None, true).unwrap();
         assert_eq!(dry, vec![(m.id.clone(), 20)]);
         assert!(store.dir(&m.id).join("mic.wav").exists(), "dry run deletes nothing");
