@@ -82,8 +82,11 @@ What this showed:
 5. **Packing like 020.** A merged request carries only the slices' speech, joined the way 020's
    `pack` joins spans (short joints, not the real gaps), mapped back with 020's `Window`/`Piece`
    logic. Long silent gaps don't count toward the 28 s.
-6. **Lines are placed by start time**: in the live file readers, the live view (insert, don't append)
-   and the live summary's input.
+6. **Lines are placed by start time**, as 018 Decision 4 specifies. Live lines are appended to
+   **`transcript.jsonl`** in arrival order, and these readers stable-sort by start on read:
+   `Store::load`, `Store::live_transcript`, `Store::source_transcript`, `Store::base_transcript`.
+   The session's `segments` (the live summary's input) and the live view insert by start.
+   `transcript.live.jsonl` stays 020's write-once snapshot.
 7. **Context**: each request's prompt is the last 200 characters of the live transcript before that
    slice's start, from both tracks.
 8. **The live summary runs on schedule.** A due summary (automatic or "Summarize now") runs before
@@ -152,8 +155,9 @@ impl SliceQueue {
 
 ### 3. Order (`store.rs`, UI)
 
-- Every reader of the live transcript sorts by start (stable). Live lines are still appended
-  (crash-safe).
+- `transcript.jsonl` keeps arrival order (crash-safe); `store.rs`'s `read_segments` helper (018 §1)
+  sorts for the four readers in Decision 6. **Store test:** an out-of-order `transcript.jsonl`
+  loads sorted through each reader, equal starts keeping file order.
 - UI: a pure `insertByStart` helper in `app/src/lib/` with a test, used by the live view.
   `fake.ts` emits one out-of-order pair.
 
