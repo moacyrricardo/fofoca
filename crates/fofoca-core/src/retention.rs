@@ -133,4 +133,18 @@ mod tests {
         assert!(apply(&store, &policy, now(), None, false).unwrap().is_empty(), "idempotent");
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    /// Spec 011 review (#50, S1): upgrading must not delete the only audio a failed meeting can be
+    /// retried with. An existing config without an `[audio]` table ran under after-processing,
+    /// which keeps an unprocessed meeting's audio; the new 7-day default would delete it at startup.
+    #[test]
+    fn an_upgrade_keeps_the_audio_of_old_unprocessed_meetings() {
+        let mut doc: toml_edit::DocumentMut = toml::to_string_pretty(&crate::config::Config::default()).unwrap().parse().unwrap();
+        doc.remove("audio");
+        let policy = toml::from_str::<crate::config::Config>(&doc.to_string()).unwrap().audio;
+        let failed = meta("2026-12-11T12:00:00-03:00", true, false, None); // 9 days old, a step failed
+        assert!(!should_delete(&failed, &policy, now()), "the retry audio is kept");
+        let done = meta("2026-12-11T12:00:00-03:00", true, true, None);
+        assert!(should_delete(&done, &policy, now()), "processed meetings still go, as before");
+    }
 }

@@ -24,7 +24,9 @@ pub struct Config {
     pub llm: LlmConfig,
     #[serde(default)]
     pub diarization: DiarizationConfig,
-    #[serde(default)]
+    /// A file without an `[audio]` table keeps the policy it ran with ([`AudioConfig::before_days`]);
+    /// only a new install, with no file yet, gets [`AudioConfig::default`].
+    #[serde(default = "AudioConfig::before_days")]
     pub audio: AudioConfig,
     #[serde(default)]
     pub workflow: Workflow,
@@ -200,6 +202,16 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         AudioConfig { keep: KeepAudio::Days, keep_days: DEFAULT_KEEP_DAYS }
+    }
+}
+
+impl AudioConfig {
+    /// The default before the 7-day one. An existing config file without an `[audio]` table was
+    /// written before spec 011 and has run under this policy, so its failed meetings still hold
+    /// the only audio to retry them with: switching it to days would delete those at the next
+    /// startup. It changes when the user picks a policy in Settings → Storage.
+    pub fn before_days() -> Self {
+        AudioConfig { keep: KeepAudio::AfterProcessing, keep_days: 30 }
     }
 }
 
@@ -588,18 +600,25 @@ mod tests {
     }
 
     #[test]
-    fn new_installs_keep_audio_a_week_and_a_saved_choice_is_kept() {
+    fn new_installs_keep_audio_a_week_and_existing_files_keep_their_policy() {
         assert_eq!(Config::default().audio, AudioConfig { keep: KeepAudio::Days, keep_days: 7 });
+        // a new install: no file yet, so it's written with the 7-day default and reads back the same
+        let dir = std::env::temp_dir().join(format!("fofoca-cfg-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        assert_eq!(Config::load_or_create_at(&path).unwrap().audio, AudioConfig::default());
+        assert_eq!(Config::load_or_create_at(&path).unwrap().audio, AudioConfig::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // a file from before spec 011 has no [audio] table: it keeps the policy it ran with
         let mut doc: toml_edit::DocumentMut = toml::to_string_pretty(&Config::default()).unwrap().parse().unwrap();
-        // a file without an [audio] table gets the new default
         doc.remove("audio");
-        assert_eq!(toml::from_str::<Config>(&doc.to_string()).unwrap().audio.keep, KeepAudio::Days);
-        // a file that has one (every install since 011 wrote it) keeps what it says
+        assert_eq!(toml::from_str::<Config>(&doc.to_string()).unwrap().audio, AudioConfig::before_days());
+        // a file that has one keeps what it says
         doc["audio"] = toml_edit::table();
-        doc["audio"]["keep"] = toml_edit::value("after_processing");
-        doc["audio"]["keep_days"] = toml_edit::value(30);
+        doc["audio"]["keep"] = toml_edit::value("days");
+        doc["audio"]["keep_days"] = toml_edit::value(14);
         let audio = toml::from_str::<Config>(&doc.to_string()).unwrap().audio;
-        assert_eq!(audio, AudioConfig { keep: KeepAudio::AfterProcessing, keep_days: 30 });
+        assert_eq!(audio, AudioConfig { keep: KeepAudio::Days, keep_days: 14 });
     }
 
     #[test]

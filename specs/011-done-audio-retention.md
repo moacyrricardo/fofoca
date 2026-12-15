@@ -13,7 +13,11 @@ a choice, not the default by accident.
 ## Decision
 
 > **Update (2026-12-10):** new installs default to `days` with N = 7, so the audio is still there to
-> replay or re-run. `after_processing` stays available.
+> replay or re-run. `after_processing` stays available. A config file that already exists but has
+> no `[audio]` table (written before this spec) keeps `after_processing` / 30, the policy it ran
+> with, until the user picks one in Settings → Storage: switching it to 7 days would delete, at
+> the next startup, the audio of older meetings whose steps failed, which is all there is to retry
+> them with.
 
 - Setting **Keep meeting audio**: `always` | `after_processing` (**default**) | `days` (N, default
   30).
@@ -67,3 +71,15 @@ a choice, not the default by accident.
   deletes nothing, idempotent; saving the policy keeps a hand-written comment in config.toml.
 - UI checked in the browser preview (Settings → Storage, meeting audio line). Not yet tried with
   real recordings.
+
+### Review fixes (#50, 2026-12-15)
+
+- **S1, an upgrade deleted retry audio:** a config without an `[audio]` table picked up the new
+  7-day default, so a finished, unprocessed meeting older than a week lost both tracks at startup
+  (after-processing had kept them for a retry). Such a file now reads as `after_processing` / 30
+  (`AudioConfig::before_days`); a new install, with no file, is written with `days` / 7. Tests:
+  `config::new_installs_keep_audio_a_week_and_existing_files_keep_their_policy`,
+  `retention::an_upgrade_keeps_the_audio_of_old_unprocessed_meetings` (fails without the fix).
+- **S2, a test that expired:** `apply_deletes_only_audio` used the default policy, counted from
+  the meeting's real creation time, against a fixed date, so it failed from 2026-12-13 15:00 UTC.
+  It now names an after-processing policy.
