@@ -38,9 +38,10 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 3. **Keys per track:** call voices keep the existing keys `s1`, `s2`, … (no migration). Mic voices
    are `m1`, `m2`, …. Names are kept by key on re-runs, as today. Turning the option on or off
    never touches call voices' names.
-4. **One numbering for display:** unnamed voices show *Person N* (*Pessoa N*), numbered across both
-   tracks: call voices first, then mic voices, each by key number. A meeting with 2 call voices and
-   3 mic voices shows *Person 1–5*. Colours follow the same index.
+4. **One numbering for display:** unnamed voices show *Person N* (*Pessoa N*). A call voice keeps
+   its own number, as before this spec (`s3` is *Person 3*), so existing meetings and the notes and
+   exports already written from them read the same. Mic voices come after the highest call voice:
+   with `s1`, `s2` and `m1`–`m3` the meeting shows *Person 1–5*. Colours follow the same number.
 5. **The choice is stored,** so every later run of the speakers step uses it (re-run button,
    `Job::Retranscribe`, `transcript use`).
 6. **Built in two steps, each its own commit:**
@@ -71,8 +72,8 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 - `roster` is unchanged: it skips `you` and keeps every other key, `s` and `m` alike. Names come
   from the previous `speakers.json` by key.
 - `display_name(seg, speakers, language)`: an unnamed `s` or `m` key shows *Person N* /
-  *Pessoa N*. `N` comes from `display_index(key, speakers)` (new, pure): the 1-based position of
-  the key in the roster, ordered `s` keys first, then `m` keys, each by number.
+  *Pessoa N*. `N` comes from `display_index(key, speakers)` (new, pure): an `s` key's own
+  number; an `m` key's number plus the highest `s` number in the roster.
 - `app/src/lib/format.ts`: `speakerName` and `speakerColor` use the same ordering (a
   `displayIndex` helper with a test), so the transcript, Speakers tab and notes agree.
 
@@ -134,8 +135,8 @@ Rust:
 
 - `assign` with `mic = Some(turns)`: You lines split into `m` keys, Call lines into `s` keys, no
   `you` key. With `mic = None`: today's tests pass unchanged.
-- `display_index`: `s1, s2, m1` → 1, 2, 3; a room-only meeting (`m1, m2`) → 1, 2; numbering
-  follows key number, not insertion order.
+- `display_index`: `s1, s2, m1` → 1, 2, 3; a room-only meeting (`m1, m2`) → 1, 2; `s2, s3` keep
+  2, 3; `s1, s3, m1, m2` → 1, 3, 4, 5; numbering follows key number, not insertion order.
 - Turning the flag off then re-running drops the `m` keys and their names, and keeps `s` names.
   Turning it on keeps `s` names.
 - `meta.json` round trip with the flag on and off; an old file without the field reads as off.
@@ -178,8 +179,8 @@ Speakers tab's grouping and checkbox state.
 - **No choice at start:** the option is turned on after recording. Live lines during an in-room
   meeting still say **You**.
 - **The user isn't recognised:** they appear as one of the mic voices until renamed.
-- **Display numbers can shift:** *Person N* is a position, so a re-run that finds a different
-  number of call voices renumbers the mic voices. Names are kept by key and don't shift.
+- **Mic numbers can shift:** a re-run that finds a higher call voice renumbers the mic voices
+  (they come after it). Call voices never shift, and names are kept by key.
 - **Default retention deletes the audio first.** `AudioConfig` defaults to
   `AfterProcessing`: once the after-call chain succeeds, `mic.wav` and `system.wav` are deleted,
   before the user opens the meeting. Under default settings the option can't be turned on for a
