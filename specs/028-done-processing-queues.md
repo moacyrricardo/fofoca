@@ -368,8 +368,7 @@ All three landed on `main` before this spec was built, so it takes in their afte
 - **Steps:** each step's output is atomic (a failing write leaves none of it, the test pattern of a
   directory at `<file>.tmp`), and a step re-run gives the same result.
 - **Session:** Stop frees the slot before any processing step runs; a failed save is never
-  `processed`; with only `retention` queued, a restart before it runs deletes the audio of a
-  successful call and keeps that of a failed save or of a live transcript that lost speech.
+  `processed`.
 - **UI logic and fake:** step states, buttons enabled while processing, the back-to-back flow.
 - Real-model checks stay `#[ignore]` with env-var inputs. The **live check** on the reference
   laptop: two meetings back to back with the default layout, then a quit during processing and a
