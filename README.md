@@ -164,6 +164,8 @@ Requirements (Linux): Rust, Node 20+, the [Tauri prerequisites](https://tauri.ap
 `llama-server` (llama.cpp) build with their models. Bundling those is [spec 006](specs/006-todo-packaging-model-servers.md);
 until then, run [`scripts/fofoca-setup.sh`](scripts/fofoca-setup.sh) or point
 `~/.config/fofoca/config.toml` (created on first run) at your own builds.
+Building the AppImage (`cargo tauri build`) also needs `patchelf`, and it bundles the build
+machine's GStreamer plugins, so install `gstreamer1.0-plugins-base`, `-good` and `-bad` there.
 
 ```bash
 cd app && npm install && cargo tauri dev     # desktop app
