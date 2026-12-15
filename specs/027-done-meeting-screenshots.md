@@ -645,8 +645,16 @@ are kept on Done.
     - With matching on, the re-scan must be complete. With it off, no folder is read.
     - Either way the arbiter runs again on each kept picture's saved time, against all meetings'
       records and the recording probe. A picture whose time can't be parsed isn't eligible.
-    - If ownership can't be established, the export stops with "can't confirm which screenshots
-      belong to this meeting: …".
+    - If ownership can't be established, the export first stopped with "can't confirm which
+      screenshots belong to this meeting: …". **Changed by the user's decision afterwards** ("Skip
+      only the screenshots when export can't establish ownership"): `export_eligible` returns
+      `Eligible::Unconfirmed(why)`. The export then writes every other part, copies and links no
+      screenshot, and reports `screenshots_unconfirmed` in the result, the Tauri event, the dialog
+      ("Screenshots not exported: …") and the CLI. With only Screenshots ticked it fails with the
+      reason and writes nothing. A busy lock or a write error still fails the whole export.
+      Regression test: `export_copies_only_pictures_this_meeting_owns_now`, case (a).
+    - **S5 (recreated folder counts as a different directory)** was accepted by the user as it is;
+      it stays a Known Gap.
     - The re-scan body moved into `rescan_locked`, shared with `refresh_live`.
   - **#51 S5, folder identity** ("Absence is a deletion only in the directory a picture was
     matched in"): items record `folder_id` (`dev`, `ino`) when added. `file_state(item)` confirms
