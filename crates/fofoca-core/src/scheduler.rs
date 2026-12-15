@@ -1,10 +1,19 @@
 //! Processing queues tied to resources (spec 028). One queue per process (`asr`, `llm`,
 //! `diarize`, `disk`); a step of a meeting's graph starts when all its inputs exist and its
-//! resource is free. This module holds the pure planning ([`next`]): which ready steps start
-//! now, given what's running, the live recording and the user's settings.
+//! resource is free. [`next`] is the pure planning (which ready steps start now, given what's
+//! running, the live recording and the user's settings); [`Scheduler`] runs it.
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, Device, Layout};
-use crate::pipeline::Step;
+use crate::pipeline::{self, Models, Outcome, Step, StepCtx};
+use crate::servers::ModelServer;
+use crate::store::Store;
 
 /// The process a step belongs to. `asr`, `llm` and `diarize` run one step at a time; `disk`
 /// (light work: retention, the merge, naming lines, an import's ffmpeg) runs any number.
@@ -208,6 +217,496 @@ pub fn next(ready: &[StepState], busy: &Busy, live: Option<&LiveLane>, cfg: &Con
     out
 }
 
+// ---------------------------------------------------------------------------------------------
+// The runner: a thread that owns the queues, plans on every change, and runs each started step
+// on a worker thread. Whisper and the text model each have a worker thread that lives as long as
+// the scheduler, so the model server it keeps loaded between steps isn't killed when a step ends
+// (spec 013: a server dies with the thread that started it). Other steps get a thread each.
+
+/// Runs one step. The app uses [`PipelineSteps`]; tests use a stand-in.
+pub trait Executor: Send + Sync + 'static {
+    fn run(&self, store: &Store, cfg: &Config, id: &str, step: Step, ctx: &StepCtx) -> Result<Outcome>;
+}
+
+/// The real steps (`pipeline::run_step`).
+pub struct PipelineSteps;
+
+impl Executor for PipelineSteps {
+    fn run(&self, store: &Store, cfg: &Config, id: &str, step: Step, ctx: &StepCtx) -> Result<Outcome> {
+        pipeline::run_step(store, cfg, id, step, ctx)
+    }
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Waiting,
+    Running,
+    Done,
+    Skipped,
+    Failed,
+}
+
+/// One step as the UI shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct StepView {
+    pub id: String,
+    pub state: StepStatus,
+    /// 0..=1 while running, when known.
+    pub progress: f64,
+    /// `gpu`, `cpu` or `disk`.
+    pub resource: String,
+    /// Why it was skipped or failed, or a notice it left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Emitted on every state change of a meeting's steps (D10).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ProcessingEvent {
+    pub meeting_id: String,
+    pub steps: Vec<StepView>,
+    /// The failed step's error, when one failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ProcessingEvent {
+    /// Every step is done or skipped.
+    pub fn finished(&self) -> bool {
+        self.steps.iter().all(|s| matches!(s.state, StepStatus::Done | StepStatus::Skipped))
+    }
+}
+
+pub type ProcessingSink = Arc<dyn Fn(ProcessingEvent) + Send + Sync>;
+/// Read when a step starts, so Settings changes apply to the next step (D2).
+pub type ConfigSource = Arc<dyn Fn() -> Config + Send + Sync>;
+
+struct Slot {
+    step: Step,
+    status: StepStatus,
+    progress: f64,
+    message: Option<String>,
+    /// While running: set to stop it.
+    cancel: Option<Arc<AtomicBool>>,
+    /// While running: what it holds.
+    need: Option<Need>,
+}
+
+struct Work {
+    id: String,
+    class: Class,
+    queued_at: String,
+    slots: Vec<Slot>,
+}
+
+impl Work {
+    fn pending(&self, step: Step) -> bool {
+        self.slots.iter().any(|s| s.step == step && matches!(s.status, StepStatus::Waiting | StepStatus::Running | StepStatus::Failed))
+    }
+    fn view(&self, cfg: &Config) -> ProcessingEvent {
+        ProcessingEvent {
+            meeting_id: self.id.clone(),
+            steps: self
+                .slots
+                .iter()
+                .map(|s| StepView {
+                    id: s.step.id().into(),
+                    state: s.status,
+                    progress: s.progress,
+                    resource: s.need.unwrap_or_else(|| resources_for(s.step, cfg)).chip().into(),
+                    message: s.message.clone(),
+                })
+                .collect(),
+            error: self.slots.iter().find(|s| s.status == StepStatus::Failed).and_then(|s| s.message.clone()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    work: Vec<Work>,
+    live: Option<LiveLane>,
+    stopping: bool,
+}
+
+type Job = Box<dyn FnOnce(&Models) + Send>;
+
+/// A worker thread that keeps one model loaded between its steps.
+struct Lane {
+    tx: Mutex<Sender<Job>>,
+    models: Arc<Models>,
+    model: Model,
+}
+
+impl Lane {
+    fn start(name: &str, model: Model) -> Lane {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let models = Arc::new(Models::new());
+        let held = models.clone();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                for job in rx {
+                    job(&held);
+                }
+                drop(held.evict());
+            })
+            .expect("starting a processing thread");
+        Lane { tx: Mutex::new(tx), models, model }
+    }
+    /// The loaded model, as the resource it holds.
+    fn holds(&self) -> Option<Need> {
+        self.models.loaded().map(|(_, device)| match device {
+            Device::Gpu => Need::Gpu(self.model),
+            Device::Cpu => Need::Cpu,
+        })
+    }
+}
+
+struct Inner {
+    store: Store,
+    cfg: ConfigSource,
+    emit: ProcessingSink,
+    exec: Arc<dyn Executor>,
+    state: Mutex<State>,
+    changed: Condvar,
+    asr: Lane,
+    llm: Lane,
+}
+
+/// The processing scheduler (spec 028). Lives as long as the app.
+pub struct Scheduler {
+    inner: Arc<Inner>,
+}
+
+impl Scheduler {
+    /// Start the scheduler with the real steps and queue the work a quit or a crash left
+    /// (meetings with `finished` and a non-empty `queued`, D8).
+    pub fn start(store: Store, cfg: ConfigSource, emit: ProcessingSink) -> Scheduler {
+        Self::start_with(store, cfg, emit, Arc::new(PipelineSteps))
+    }
+
+    pub fn start_with(store: Store, cfg: ConfigSource, emit: ProcessingSink, exec: Arc<dyn Executor>) -> Scheduler {
+        let inner = Arc::new(Inner {
+            store,
+            cfg,
+            emit,
+            exec,
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            asr: Lane::start("asr", Model::Whisper),
+            llm: Lane::start("llm", Model::Llm),
+        });
+        let runner = inner.clone();
+        std::thread::Builder::new().name("scheduler".into()).spawn(move || runner.run()).expect("starting the scheduler");
+        let s = Scheduler { inner };
+        s.resume();
+        s
+    }
+
+    fn resume(&self) {
+        let Ok(list) = self.inner.store.list(None) else { return };
+        for m in list.iter().filter(|m| m.finished && !m.queued.is_empty()) {
+            if let Err(e) = self.enqueue(&m.id, Class::AfterCall) {
+                eprintln!("re-queueing a meeting's processing: {e:#}");
+            }
+        }
+    }
+
+    /// Hand a meeting's queued steps (already written in its `meta.json`) to the scheduler.
+    pub fn enqueue(&self, id: &str, class: Class) -> Result<()> {
+        let meta = self.inner.store.load(id)?.meta;
+        let queued = pipeline::queued_steps(&meta);
+        if queued.is_empty() {
+            return Ok(());
+        }
+        let cfg = (self.inner.cfg)();
+        let mut st = self.inner.state.lock().unwrap();
+        anyhow::ensure!(!st.work.iter().any(|w| w.id == id), "processing already queued for this meeting");
+        let has = |list: &[String], s: Step| list.iter().any(|x| x == s.id());
+        let slots = Step::ALL
+            .into_iter()
+            .filter_map(|step| {
+                let status = if queued.contains(&step) {
+                    StepStatus::Waiting
+                } else if has(&meta.skipped, step) {
+                    StepStatus::Skipped
+                } else if has(&meta.steps_done, step) {
+                    StepStatus::Done
+                } else {
+                    return None;
+                };
+                Some(Slot { step, status, progress: if status == StepStatus::Waiting { 0.0 } else { 1.0 }, message: None, cancel: None, need: None })
+            })
+            .collect();
+        let work = Work { id: id.into(), class, queued_at: meta.queued_at.unwrap_or_default(), slots };
+        (self.inner.emit)(work.view(&cfg));
+        st.work.push(work);
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+
+    /// Run a failed step again, before other work (D7 class 1).
+    pub fn retry(&self, id: &str, step: Step) -> Result<()> {
+        let cfg = (self.inner.cfg)();
+        let mut st = self.inner.state.lock().unwrap();
+        let work = st.work.iter_mut().find(|w| w.id == id).context("this meeting has nothing being processed")?;
+        let slot = work.slots.iter_mut().find(|s| s.step == step && s.status == StepStatus::Failed).context("that step hasn't failed")?;
+        slot.status = StepStatus::Waiting;
+        slot.message = None;
+        slot.progress = 0.0;
+        work.class = Class::User;
+        (self.inner.emit)(work.view(&cfg));
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+
+    /// A recording started (`on`) or ended. Starting cancels every running step that holds a
+    /// resource the live lane takes and puts it back in its queue (D5); returns at once.
+    pub fn recording(&self, on: bool, cfg: &Config) {
+        let mut stopped = Vec::new();
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if on {
+                let lane = LiveLane::from_config(cfg);
+                let layout = cfg.workflow.layout;
+                let mut cancelled_queues = Vec::new();
+                for w in &st.work {
+                    for s in &w.slots {
+                        if let (Some(cancel), Some(need)) = (&s.cancel, s.need) {
+                            if !allowed_while_live(need, &lane, layout) {
+                                cancel.store(true, Ordering::SeqCst);
+                                cancelled_queues.push(Queue::of(s.step));
+                            }
+                        }
+                    }
+                }
+                for (lane_q, l) in [(Queue::Asr, &self.inner.asr), (Queue::Llm, &self.inner.llm)] {
+                    let in_use = cancelled_queues.contains(&lane_q);
+                    if in_use || l.holds().is_some_and(|need| !allowed_while_live(need, &lane, layout)) {
+                        stopped.extend(l.models.evict());
+                    }
+                }
+                st.live = Some(lane);
+            } else {
+                st.live = None;
+            }
+            self.inner.changed.notify_all();
+        }
+        drop(stopped); // stops the servers (outside the lock)
+    }
+
+    /// Wait until the steps cancelled by a recording start have stopped (at most `timeout`).
+    /// True when they all did.
+    pub fn wait_released(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.inner.state.lock().unwrap();
+        loop {
+            let busy = st.work.iter().flat_map(|w| &w.slots).any(|s| s.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)));
+            let now = Instant::now();
+            if !busy {
+                return true;
+            }
+            if now >= deadline {
+                return false;
+            }
+            st = self.inner.changed.wait_timeout(st, deadline - now).unwrap().0;
+        }
+    }
+
+    /// The meeting has steps queued, running or failed here.
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.inner.state.lock().unwrap().work.iter().any(|w| w.id == id)
+    }
+
+    /// Meetings still being processed (the quit dialog's count).
+    pub fn pending_count(&self) -> usize {
+        self.inner.state.lock().unwrap().work.len()
+    }
+
+    /// Every meeting being processed, as events (for a UI that just opened).
+    pub fn snapshot(&self) -> Vec<ProcessingEvent> {
+        let cfg = (self.inner.cfg)();
+        self.inner.state.lock().unwrap().work.iter().map(|w| w.view(&cfg)).collect()
+    }
+}
+
+impl Drop for Scheduler {
+    /// Running steps are abandoned: they leave no output and stay queued for the next start.
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.stopping = true;
+        for s in st.work.iter().flat_map(|w| &w.slots) {
+            if let Some(c) = &s.cancel {
+                c.store(true, Ordering::SeqCst);
+            }
+        }
+        self.inner.changed.notify_all();
+        drop(st);
+        drop(self.inner.asr.models.evict());
+        drop(self.inner.llm.models.evict());
+    }
+}
+
+impl Inner {
+    fn run(self: Arc<Self>) {
+        loop {
+            let cfg = (self.cfg)();
+            let st = self.state.lock().unwrap();
+            if st.stopping {
+                return;
+            }
+            let (st, stopped) = self.plan(st, &cfg);
+            drop(stopped);
+            if st.stopping {
+                return;
+            }
+            let _ = self.changed.wait_timeout(st, Duration::from_millis(500)).unwrap();
+        }
+    }
+
+    /// Start what `next` says; returns servers to stop.
+    fn plan<'a>(self: &Arc<Self>, mut st: MutexGuard<'a, State>, cfg: &Config) -> (MutexGuard<'a, State>, Vec<ModelServer>) {
+        let mut ready = Vec::new();
+        let mut busy = Busy::default();
+        for w in &st.work {
+            for s in &w.slots {
+                match s.status {
+                    StepStatus::Running => {
+                        match s.need {
+                            Some(Need::Gpu(m)) => busy.gpu.push(m),
+                            Some(Need::Cpu) => busy.cpu = true,
+                            _ => {}
+                        }
+                        let q = Queue::of(s.step);
+                        if q.serial() {
+                            busy.queues.push(q);
+                        }
+                    }
+                    StepStatus::Waiting if s.step.needs().iter().all(|n| !w.pending(*n)) => {
+                        ready.push(StepState { meeting: w.id.clone(), step: s.step, class: w.class, queued_at: w.queued_at.clone() });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for l in [&self.asr, &self.llm] {
+            if let Some(Need::Gpu(m)) = l.holds() {
+                busy.loaded.push(m);
+            }
+        }
+        let mut stopped = Vec::new();
+        for pick in next(&ready, &busy, st.live.as_ref(), cfg) {
+            let need = resources_for(pick.step, cfg);
+            // One model on the GPU: an idle server of the other model makes room.
+            if let Need::Gpu(m) = need {
+                if cfg.workflow.layout != Layout::GpuBoth {
+                    for l in [&self.asr, &self.llm] {
+                        if l.model != m && matches!(l.holds(), Some(Need::Gpu(_))) {
+                            stopped.extend(l.models.evict());
+                        }
+                    }
+                }
+            }
+            let Some(w) = st.work.iter_mut().find(|w| w.id == pick.meeting) else { continue };
+            let Some(slot) = w.slots.iter_mut().find(|s| s.step == pick.step) else { continue };
+            let cancel = Arc::new(AtomicBool::new(false));
+            slot.status = StepStatus::Running;
+            slot.progress = 0.0;
+            slot.message = None;
+            slot.need = Some(need);
+            slot.cancel = Some(cancel.clone());
+            (self.emit)(w.view(cfg));
+            self.dispatch(pick, cancel, cfg.clone());
+        }
+        // A model nobody is going to use stays loaded no longer.
+        for (q, l) in [(Queue::Asr, &self.asr), (Queue::Llm, &self.llm)] {
+            let wanted = st.work.iter().flat_map(|w| &w.slots).any(|s| Queue::of(s.step) == q && matches!(s.status, StepStatus::Waiting | StepStatus::Running));
+            if !wanted && l.holds().is_some() {
+                stopped.extend(l.models.evict());
+            }
+        }
+        (st, stopped)
+    }
+
+    fn dispatch(self: &Arc<Self>, pick: StepRef, cancel: Arc<AtomicBool>, cfg: Config) {
+        let inner = self.clone();
+        let job: Job = Box::new(move |models: &Models| {
+            let (id, step) = (pick.meeting, pick.step);
+            let progress = |f: f64| inner.progress(&id, step, f);
+            let ctx = StepCtx { cancel: &cancel, progress: &progress, models };
+            let result = inner.exec.run(&inner.store, &cfg, &id, step, &ctx).and_then(|o| pipeline::record_outcome(&inner.store, &id, step, &o).map(|_| o));
+            inner.finish(&id, step, &cancel, result);
+        });
+        match Queue::of(pick.step) {
+            Queue::Asr => self.send(&self.asr, job),
+            Queue::Llm => self.send(&self.llm, job),
+            _ => {
+                let spawned = std::thread::Builder::new().name("step".into()).spawn(move || job(&Models::new()));
+                if let Err(e) = spawned {
+                    eprintln!("starting a processing step: {e}");
+                }
+            }
+        }
+    }
+
+    fn send(&self, lane: &Lane, job: Job) {
+        if lane.tx.lock().unwrap().send(job).is_err() {
+            eprintln!("a processing thread is gone");
+        }
+    }
+
+    fn progress(&self, id: &str, step: Step, fraction: f64) {
+        let cfg = (self.cfg)();
+        let mut st = self.state.lock().unwrap();
+        let Some(w) = st.work.iter_mut().find(|w| w.id == id) else { return };
+        let Some(s) = w.slots.iter_mut().find(|s| s.step == step && s.status == StepStatus::Running) else { return };
+        if (fraction - s.progress).abs() >= 0.01 {
+            s.progress = fraction.clamp(0.0, 1.0);
+            (self.emit)(w.view(&cfg));
+        }
+    }
+
+    fn finish(&self, id: &str, step: Step, cancel: &AtomicBool, result: Result<Outcome>) {
+        let cfg = (self.cfg)();
+        let mut st = self.state.lock().unwrap();
+        let Some(wi) = st.work.iter().position(|w| w.id == id) else { return };
+        let w = &mut st.work[wi];
+        let Some(s) = w.slots.iter_mut().find(|s| s.step == step) else { return };
+        s.cancel = None;
+        s.need = None;
+        match result {
+            Ok(Outcome::Done(message)) => {
+                s.status = StepStatus::Done;
+                s.progress = 1.0;
+                s.message = message;
+            }
+            Ok(Outcome::Skipped(why)) => {
+                s.status = StepStatus::Skipped;
+                s.progress = 1.0;
+                s.message = Some(why);
+            }
+            // Cancelled: nothing of it is kept; it goes back to its queue (D5).
+            Err(_) if cancel.load(Ordering::SeqCst) => {
+                s.status = StepStatus::Waiting;
+                s.progress = 0.0;
+            }
+            Err(e) => {
+                s.status = StepStatus::Failed;
+                s.message = Some(format!("{e:#}"));
+            }
+        }
+        let view = w.view(&cfg);
+        let finished = view.finished();
+        (self.emit)(view);
+        if finished {
+            st.work.remove(wi);
+        }
+        self.changed.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +834,223 @@ mod tests {
         // ties within a meeting follow graph order
         let r = ready("m", "1", Class::AfterCall, &[TrackYou, TrackCall]);
         assert_eq!(started(&next(&r, &Busy::default(), None, &c)), [("m", TrackCall)]);
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    use crate::model::StartInfo;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicUsize;
+    use Step::*;
+
+    /// Steps that write `<step>.out` atomically at the end; some block until released (or
+    /// cancelled), some fail once.
+    #[derive(Default)]
+    struct Fake {
+        started: Mutex<Vec<(String, Step)>>,
+        blocked: Mutex<HashSet<Step>>,
+        fail_once: Mutex<HashSet<(String, Step)>>,
+    }
+
+    impl Executor for Fake {
+        fn run(&self, store: &Store, _: &Config, id: &str, step: Step, ctx: &StepCtx) -> Result<Outcome> {
+            self.started.lock().unwrap().push((id.into(), step));
+            if self.fail_once.lock().unwrap().remove(&(id.to_string(), step)) {
+                anyhow::bail!("an invented failure");
+            }
+            while self.blocked.lock().unwrap().contains(&step) {
+                anyhow::ensure!(!ctx.cancelled(), "cancelled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::ensure!(!ctx.cancelled(), "cancelled");
+            store.write_atomic(id, &format!("{}.out", step.id()), b"ok")?;
+            Ok(Outcome::Done(None))
+        }
+    }
+
+    struct Env {
+        store: Store,
+        root: std::path::PathBuf,
+        fake: Arc<Fake>,
+        events: Arc<Mutex<Vec<ProcessingEvent>>>,
+    }
+
+    impl Env {
+        fn new(name: &str) -> Env {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!("fofoca-sched-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            let _ = std::fs::remove_dir_all(&root);
+            Env { store: Store::new(&root).unwrap(), root, fake: Arc::default(), events: Arc::default() }
+        }
+        fn start(&self) -> Scheduler {
+            let events = self.events.clone();
+            Scheduler::start_with(self.store.clone(), Arc::new(Config::default), Arc::new(move |e| events.lock().unwrap().push(e)), self.fake.clone())
+        }
+        fn meeting(&self, graph: &[Step], at: &str) -> String {
+            let id = self.store.create(&StartInfo::default()).unwrap().id;
+            pipeline::queue_graph(&self.store, &id, graph, |m| m.finished = true).unwrap();
+            self.store.update_meta(&id, |m| m.queued_at = Some(at.into())).unwrap();
+            id
+        }
+        fn meta(&self, id: &str) -> crate::model::MeetingMeta {
+            self.store.load(id).unwrap().meta
+        }
+        fn out(&self, id: &str, step: Step) -> bool {
+            self.store.dir(id).join(format!("{}.out", step.id())).exists()
+        }
+        fn block(&self, steps: &[Step]) {
+            self.fake.blocked.lock().unwrap().extend(steps);
+        }
+        fn release(&self) {
+            self.fake.blocked.lock().unwrap().clear();
+        }
+        fn starts(&self, id: &str) -> Vec<Step> {
+            self.fake.started.lock().unwrap().iter().filter(|(m, _)| m == id).map(|(_, s)| *s).collect()
+        }
+        fn state(&self, id: &str, step: Step) -> Option<StepStatus> {
+            self.events.lock().unwrap().iter().rev().find(|e| e.meeting_id == id).and_then(|e| e.steps.iter().find(|s| s.id == step.id()).map(|s| s.state))
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    const GRAPH: [Step; 7] = [TrackCall, TrackYou, Merge, Diarize, Speakers, Notes, Retention];
+
+    #[test]
+    fn a_recording_cancels_gpu_and_diarization_and_they_rerun_after() {
+        let env = Env::new("cancel");
+        env.block(&[TrackCall, Diarize]);
+        let s = env.start();
+        let id = env.meeting(&GRAPH, "2026-11-20T10:00:00-03:00");
+        s.enqueue(&id, Class::AfterCall).unwrap();
+        until("both running", || env.state(&id, TrackCall) == Some(StepStatus::Running) && env.state(&id, Diarize) == Some(StepStatus::Running));
+
+        let t0 = Instant::now();
+        s.recording(true, &Config::default());
+        assert!(s.wait_released(Duration::from_secs(3)), "cancelled within 3 s");
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert_eq!(env.state(&id, TrackCall), Some(StepStatus::Waiting));
+        assert_eq!(env.state(&id, Diarize), Some(StepStatus::Waiting));
+        assert!(!env.out(&id, TrackCall) && !env.out(&id, Diarize), "nothing partial is left");
+        let q = env.meta(&id).queued;
+        assert!(q.contains(&"track_call".to_string()) && q.contains(&"diarize".to_string()), "still queued");
+        // nothing heavy starts again while recording
+        env.release();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(env.starts(&id), [TrackCall, Diarize]);
+
+        s.recording(false, &Config::default());
+        until("processed", || env.meta(&id).queued.is_empty());
+        let m = env.meta(&id);
+        assert!(m.processed);
+        assert_eq!(env.starts(&id).iter().filter(|s| **s == TrackCall).count(), 2, "the call track ran again");
+        assert!(GRAPH.iter().all(|s| env.out(&id, *s)));
+        assert!(!s.is_pending(&id));
+    }
+
+    #[test]
+    fn back_to_back_meetings_both_end_processed() {
+        let env = Env::new("b2b");
+        env.block(&[TrackCall]);
+        let s = env.start();
+        let first = env.meeting(&GRAPH, "2026-11-20T10:00:00-03:00");
+        s.enqueue(&first, Class::AfterCall).unwrap();
+        until("first running", || env.state(&first, TrackCall) == Some(StepStatus::Running));
+        // the second recording starts while the first is being processed
+        s.recording(true, &Config::default());
+        assert!(s.wait_released(Duration::from_secs(3)));
+        env.release();
+        // ... and stops: its meeting is handed over, the slot is free
+        let second = env.meeting(&GRAPH, "2026-11-20T11:00:00-03:00");
+        s.recording(false, &Config::default());
+        s.enqueue(&second, Class::AfterCall).unwrap();
+        until("both processed", || env.meta(&first).queued.is_empty() && env.meta(&second).queued.is_empty());
+        assert!(env.meta(&first).processed && env.meta(&second).processed);
+        assert_eq!(s.pending_count(), 0);
+        // the older meeting's GPU steps went first
+        let order: Vec<(String, Step)> = env.fake.started.lock().unwrap().iter().filter(|(_, st)| *st == TrackCall).cloned().collect();
+        assert_eq!(order.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), [first.as_str(), first.as_str(), second.as_str()]);
+    }
+
+    #[test]
+    fn restart_runs_only_the_steps_still_queued() {
+        let env = Env::new("restart");
+        let id = env.meeting(&GRAPH, "2026-11-20T10:00:00-03:00");
+        env.block(&[Speakers]);
+        let s = env.start(); // a finished meeting with queued steps is picked up at start
+        until("speakers running", || env.state(&id, Speakers) == Some(StepStatus::Running));
+        drop(s); // the app quits mid-graph
+        until("speakers abandoned", || env.starts(&id).contains(&Speakers));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(env.meta(&id).queued, ["speakers", "notes", "retention"]);
+        assert!(!env.out(&id, Speakers));
+        env.release();
+        env.fake.started.lock().unwrap().clear();
+
+        // an unfinished meeting and one from before spec 028 are not picked up
+        let live = env.store.create(&StartInfo::default()).unwrap().id;
+        env.store.update_meta(&live, |m| m.queued = vec!["notes".into()]).unwrap();
+        let old = env.store.create(&StartInfo::default()).unwrap().id;
+        env.store.update_meta(&old, |m| m.finished = true).unwrap();
+
+        let s = env.start(); // queues persisted work by itself
+        until("processed", || env.meta(&id).queued.is_empty());
+        assert_eq!(env.starts(&id), [Speakers, Notes, Retention]);
+        assert!(env.meta(&id).processed);
+        assert!(env.starts(&live).is_empty() && env.starts(&old).is_empty());
+        assert!(!s.is_pending(&live));
+    }
+
+    #[test]
+    fn a_failed_step_holds_the_rest_and_retry_runs_it_first() {
+        let env = Env::new("retry");
+        let s = env.start();
+        let a = env.meeting(&GRAPH, "2026-11-20T10:00:00-03:00");
+        env.fake.fail_once.lock().unwrap().insert((a.clone(), Notes));
+        s.enqueue(&a, Class::AfterCall).unwrap();
+        assert!(s.enqueue(&a, Class::User).is_err(), "already queued");
+        until("notes failed", || env.state(&a, Notes) == Some(StepStatus::Failed));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(env.state(&a, Retention), Some(StepStatus::Waiting), "waits on the failed step");
+        assert!(env.meta(&a).queued.contains(&"notes".to_string()), "a failed step stays queued");
+        let failed = env.events.lock().unwrap().iter().rev().find(|e| e.meeting_id == a).unwrap().clone();
+        assert!(failed.error.as_deref().unwrap().contains("invented failure"));
+        assert!(s.retry(&a, Speakers).is_err(), "only a failed step is retried");
+
+        // an older meeting's after-call GPU work is waiting behind a live recording
+        let b = env.meeting(&GRAPH, "2026-11-20T09:00:00-03:00");
+        s.recording(true, &Config::default());
+        s.enqueue(&b, Class::AfterCall).unwrap();
+        s.retry(&a, Notes).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        env.fake.started.lock().unwrap().clear();
+        s.recording(false, &Config::default());
+        until("both processed", || env.meta(&a).queued.is_empty() && env.meta(&b).queued.is_empty());
+        let gpu: Vec<(String, Step)> = env.fake.started.lock().unwrap().iter().filter(|(_, st)| matches!(st, TrackCall | Notes)).cloned().collect();
+        assert_eq!(gpu.first(), Some(&(a.clone(), Notes)), "the retry goes before the older meeting's GPU steps");
+    }
+
+    #[test]
+    fn events_serialize_for_the_ui() {
+        let e = ProcessingEvent {
+            meeting_id: "m".into(),
+            steps: vec![StepView { id: "diarize".into(), state: StepStatus::Running, progress: 0.5, resource: "cpu".into(), message: None }],
+            error: None,
+        };
+        assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"meeting_id":"m","steps":[{"id":"diarize","state":"running","progress":0.5,"resource":"cpu"}]}"#);
     }
 }
