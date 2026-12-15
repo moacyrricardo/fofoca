@@ -1569,20 +1569,26 @@ pub(crate) mod tests {
         loop {
             let seen = store.screenshots(id).unwrap().revision;
             let mut stale = false;
-            store
-                .update_screenshots(id, |l| {
-                    let mut l = l?;
-                    let unchanged = l.clone();
-                    match set_choice(&mut l, seen, item, choice) {
-                        Ok(()) => Some(l),
-                        Err(Refused::Stale { .. }) => {
-                            stale = true;
-                            Some(unchanged)
-                        }
-                        Err(e) => panic!("{e}"),
+            let done = store.update_screenshots(id, |l| {
+                let mut l = l?;
+                let unchanged = l.clone();
+                match set_choice(&mut l, seen, item, choice) {
+                    Ok(()) => Some(l),
+                    Err(Refused::Stale { .. }) => {
+                        stale = true;
+                        Some(unchanged)
                     }
-                })
-                .unwrap();
+                    Err(e) => panic!("{e}"),
+                }
+            });
+            // A lock still busy after the bounded wait writes nothing, like a stale revision: the
+            // UI says "try again". Under heavy load (slow fsyncs, several writers queued) that can
+            // happen; retrying it keeps the claim these tests check: no update is lost or doubled.
+            match done {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("is busy") => stale = true,
+                Err(e) => panic!("{e:#}"),
+            }
             if !stale {
                 return refused;
             }
