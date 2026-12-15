@@ -21,9 +21,9 @@ export function label(i: Placed): string {
 export const isOut = (i: Pick<ShotItem, "choice">): boolean => i.choice === "leave_out";
 
 /** What the transcript, the panel and the ticks show: everything not left out (A7), except a
- *  replaced file that wasn't chosen again (D16). */
-export function kept<T extends Pick<ShotItem, "choice"> & { replaced?: boolean }>(items: T[]): T[] {
-  return items.filter((i) => !isOut(i) && !i.replaced);
+ *  replaced file that wasn't chosen again and a row never fingerprinted (`sha256` empty), D16. */
+export function kept<T extends Pick<ShotItem, "choice"> & { replaced?: boolean; sha256?: string }>(items: T[]): T[] {
+  return items.filter((i) => !isOut(i) && !i.replaced && i.sha256 !== "");
 }
 
 export interface Inline<T> {

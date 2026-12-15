@@ -468,7 +468,7 @@ function addShots(id: string, reviewed: boolean, list: [number, ShotItem["place"
     revision: 1,
     reviewed_at: reviewed ? new Date(start + (m.meta.duration_s + 600) * 1000).toISOString() : null,
     items: list.map(([at_s, place, pic, source, choice, wall], i) => ({
-      id: i + 1, url: PICS[pic](), taken_at: new Date(start + (wall ?? at_s) * 1000).toISOString(), at_s, place, source, choice, suggestion: null,
+      id: i + 1, url: PICS[pic](), sha256: `fake-${id}-${i + 1}`, taken_at: new Date(start + (wall ?? at_s) * 1000).toISOString(), at_s, place, source, choice, suggestion: null,
     })),
   };
 }
