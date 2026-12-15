@@ -15,6 +15,11 @@ pub fn should_delete(meta: &MeetingMeta, policy: &AudioConfig, now: DateTime<Fix
     if meta.audio_deleted_at.is_some() || !meta.finished || meta.keep_audio == Some(true) {
         return false;
     }
+    // Spec 028: never while a processing step that reads the audio is still queued (only the
+    // `retention` step itself may be left).
+    if meta.queued.iter().any(|s| s != "retention") {
+        return false;
+    }
     match policy.keep {
         KeepAudio::Always => false,
         KeepAudio::AfterProcessing => meta.processed,
@@ -104,6 +109,11 @@ mod tests {
         assert!(!should_delete(&meta(recent, true, true, None), &days, now()));
         assert!(!should_delete(&meta(old, true, true, None), &always, now()));
         assert!(!should_delete(&meta(old, true, true, Some(true)), &days, now()), "kept by hand");
+        let mut busy = meta(old, true, true, None);
+        busy.queued = vec!["track_call".into(), "retention".into()];
+        assert!(!should_delete(&busy, &days, now()), "a queued step still reads the audio");
+        busy.queued = vec!["retention".into()];
+        assert!(should_delete(&busy, &days, now()), "the retention step itself applies the policy");
         let mut gone = meta(old, true, true, None);
         gone.audio_deleted_at = Some("2026-12-01T00:00:00-03:00".into());
         assert!(!should_delete(&gone, &days, now()), "already deleted");
