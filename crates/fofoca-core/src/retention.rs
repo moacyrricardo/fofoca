@@ -82,6 +82,10 @@ mod tests {
             keep_audio: keep,
             audio_deleted_at: None,
             imported_from: None,
+            import_source: None,
+            queued: vec![],
+            queued_at: None,
+            skipped: vec![],
         }
     }
 

@@ -491,6 +491,10 @@ fn eval_notes(cfg: &Config, args: &[String]) -> Result<()> {
         keep_audio: None,
         audio_deleted_at: None,
         imported_from: None,
+        import_source: None,
+        queued: vec![],
+        queued_at: None,
+        skipped: vec![],
     };
     let speakers = Default::default();
     let transcript = prompts::transcript_text(&segments, &speakers, &cfg.language);

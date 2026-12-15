@@ -94,6 +94,10 @@ impl Store {
             keep_audio: None,
             audio_deleted_at: None,
             imported_from: info.imported_from.clone(),
+            import_source: None,
+            queued: Vec::new(),
+            queued_at: None,
+            skipped: Vec::new(),
         };
         self.save_meta(&meta)?;
         Ok(meta)
@@ -252,6 +256,42 @@ impl Store {
         write_json(&path, &all)
     }
 
+    /// Replace the meeting's final summary (partial ones stay), so re-running the notes step
+    /// gives the same result instead of a second final summary (spec 028).
+    pub fn set_final_summary(&self, id: &str, summary: &Summary) -> Result<()> {
+        let path = self.dir(id).join("summaries.json");
+        let mut all: Vec<Summary> = read_json(&path).unwrap_or_default();
+        all.retain(|s| s.kind != crate::model::SummaryKind::Final);
+        all.push(summary.clone());
+        write_json(&path, &all)
+    }
+
+    /// Write a file of the meeting in one step (spec 028): `<name>.tmp`, then a rename. A failed
+    /// write leaves no `<name>` behind, so a step's output is all there or not at all.
+    pub fn write_atomic(&self, id: &str, name: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.dir(id).join(name);
+        let tmp = self.dir(id).join(format!("{name}.tmp"));
+        std::fs::write(&tmp, bytes).with_context(|| format!("writing {name}"))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("saving {name}"))?;
+        Ok(())
+    }
+
+    /// Transcript lines in a step's own file (`transcript.track-call.jsonl`, …), written atomically.
+    pub fn save_segments_file(&self, id: &str, name: &str, segments: &[Segment]) -> Result<()> {
+        let mut out = Vec::new();
+        for s in segments {
+            serde_json::to_writer(&mut out, s)?;
+            out.push(b'\n');
+        }
+        self.write_atomic(id, name, &out)
+    }
+
+    /// The lines of a step's own file; `None` when the step hasn't written it.
+    pub fn segments_file(&self, id: &str, name: &str) -> Result<Option<Vec<Segment>>> {
+        let path = self.dir(id).join(name);
+        if path.is_file() { read_jsonl(&path).map(Some) } else { Ok(None) }
+    }
+
     /// The meeting's audio files that exist, for replay (spec 014). Refuses anything that isn't a
     /// plain meeting folder name, so the UI can't be talked into serving other files.
     pub fn audio_tracks(&self, id: &str) -> Result<AudioTracks> {
@@ -397,6 +437,67 @@ mod tests {
         assert_eq!(store.load(&meta.id).unwrap().speakers["s1"].name.as_deref(), Some("Fernanda"));
         assert!(store.rename_speaker(&meta.id, "s7", "x").is_err());
         assert_eq!(store.rename_speaker(&meta.id, "s1", "").unwrap()["s1"].name, None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parallel_meta_updates_keep_every_field() {
+        // Spec 028: steps of one meeting run at once and each records itself with update_meta.
+        let root = std::env::temp_dir().join(format!("fofoca-store-parallel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        let steps: Vec<String> = (0..16).map(|i| format!("step{i}")).collect();
+        store.update_meta(&id, |m| m.queued = steps.clone()).unwrap();
+        std::thread::scope(|s| {
+            for step in &steps {
+                let store = store.clone();
+                let id = id.clone();
+                s.spawn(move || {
+                    store.update_meta(&id, |m| {
+                        m.queued.retain(|q| q != step);
+                        m.steps_done.push(step.clone());
+                    }).unwrap();
+                });
+            }
+            s.spawn(|| store.set_labels(&id, &["kept"]).unwrap());
+        });
+        let m = store.load(&id).unwrap().meta;
+        assert!(m.queued.is_empty());
+        let mut done = m.steps_done.clone();
+        done.sort();
+        let mut want = steps.clone();
+        want.sort();
+        assert_eq!(done, want, "no step's write was lost");
+        assert_eq!(m.labels, vec!["kept"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_leaves_nothing_when_it_fails_and_final_summary_is_replaced() {
+        let root = std::env::temp_dir().join(format!("fofoca-store-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        // a directory where the temporary file goes makes the write fail
+        std::fs::create_dir_all(store.dir(&id).join("turns.json.tmp")).unwrap();
+        assert!(store.write_atomic(&id, "turns.json", b"[]").is_err());
+        assert!(!store.dir(&id).join("turns.json").exists());
+        std::fs::remove_dir_all(store.dir(&id).join("turns.json.tmp")).unwrap();
+        store.write_atomic(&id, "turns.json", b"[]").unwrap();
+        assert!(!store.dir(&id).join("turns.json.tmp").exists());
+
+        let seg = Segment { start: 0.0, end: 1.0, text: "An invented line".into(), track: Track::Call, words: vec![], speaker: None };
+        assert!(store.segments_file(&id, "transcript.track-call.jsonl").unwrap().is_none());
+        store.save_segments_file(&id, "transcript.track-call.jsonl", std::slice::from_ref(&seg)).unwrap();
+        assert_eq!(store.segments_file(&id, "transcript.track-call.jsonl").unwrap(), Some(vec![seg]));
+
+        let s = |kind, text: &str| Summary { kind, at_s: 1.0, text: text.into(), model: "m".into(), gen_tokens_per_s: 0.0 };
+        store.add_summary(&id, &s(SummaryKind::Partial, "so far")).unwrap();
+        store.set_final_summary(&id, &s(SummaryKind::Final, "one")).unwrap();
+        store.set_final_summary(&id, &s(SummaryKind::Final, "two")).unwrap();
+        let all = store.load(&id).unwrap().summaries;
+        assert_eq!(all.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["so far", "two"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
