@@ -239,8 +239,12 @@ read, plus the PNG header's text keys; no picture was opened.
       - it's kept (not left out and not held back, D16);
       - its bytes verify (D16).
     - **Ownership can't be established** (a meeting's record can't be read, or the scan is
-      incomplete): the export **stops before writing anything**, with the reason. The user can
-      untick Screenshots and export the rest.
+      incomplete): **only the screenshots part is skipped.** The export writes everything else
+      (transcript, notes, tasks, audio) and copies no screenshot. No `screenshots/` folder is
+      written and no image link goes into `transcript.md`. The export result and the dialog's done
+      state say why ("Screenshots not exported: can't confirm which belong to this meeting —
+      <reason>"), next to the existing "changed since review — not exported" count. The decision is
+      still made under the meeting's lock, before the temp folder is created.
     - **A meeting that finished since the last scan** is judged by its final window. A picture the
       arbiter now gives to another meeting, or to **nobody** (it falls in that meeting's final pause,
       say), isn't exported. The next complete scan removes it from the list.
