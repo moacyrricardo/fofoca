@@ -1,3 +1,6 @@
+Status: doing
+Branch: moacyrricardo/spec-028-processing-queues-build
+
 # 028 — Processing queues tied to resources: record anytime, process in the background
 
 > **Decided: option A** of the concern this spec grew from (one queue per process, a scheduler over
