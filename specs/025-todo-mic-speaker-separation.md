@@ -114,12 +114,16 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
     with the faint hint "for a meeting in a room" (the `.keep` checkbox style). Changing it runs
     separation at once, with the button's *Separating voices…* state. It's hidden when the meeting
     has no `mic.wav` (imports) and disabled under the same conditions as *Separate again*.
+  - Once the audio is deleted (retention, spec 011) it stays visible but **disabled**, with the
+    reason under it: "The audio of this meeting was deleted, so the mic can't be separated. To keep
+    audio longer, change Settings → Storage." If the option was already on, it can still be
+    unticked (turning off needs no audio).
   - Turning it **off** when any mic voice has a name asks first, inline, like *Delete audio now*:
     "Names given to voices on the mic will be cleared. Stop separating the mic? Stop · Cancel".
   - When it's on, the voices are grouped under **🎧 On the call** and **🎙 On the mic**. A group
     with no voices says so in one faint line ("No voices on the call track.").
-  - When it's off and the call track has no voices, the empty state adds: "In a room with several
-    people? Separate the voices on the mic too."
+  - When it's off, the call track has no voices and the audio is still stored, the empty state
+    adds: "In a room with several people? Separate the voices on the mic too."
   - The toast names both counts: "Found 2 voices on the call and 3 on the mic."
 - Grouping, labels and button states go in `app/src/lib/*.ts` with tests, not in the `.svelte`
   file.
@@ -158,7 +162,10 @@ Speakers tab's grouping and checkbox state.
    with the mic separated again.
 6. **UI (browser preview, fake backend):** the checkbox separates the mic, the groups and the
    *Person N* numbering appear, and turning it off asks first when a mic voice has a name.
-7. All checks pass (`cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets`,
+7. **Default retention:** with `[audio]` at its default and the after-call steps done, the meeting's
+   audio is deleted; `diarize <id> --mic` is refused and saves nothing, and the Speakers tab shows
+   the checkbox disabled with the reason (preview: *Delete audio now*, then the Speakers tab).
+8. All checks pass (`cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets`,
    `npm run check`, `npm test`, `npm run build`).
 
 ## Known Gaps
@@ -173,5 +180,12 @@ Speakers tab's grouping and checkbox state.
 - **The user isn't recognised:** they appear as one of the mic voices until renamed.
 - **Display numbers can shift:** *Person N* is a position, so a re-run that finds a different
   number of call voices renumbers the mic voices. Names are kept by key and don't shift.
+- **Default retention deletes the audio first.** `AudioConfig` defaults to
+  `AfterProcessing`: once the after-call chain succeeds, `mic.wav` and `system.wav` are deleted,
+  before the user opens the meeting. Under default settings the option can't be turned on for a
+  recorded meeting; the Speakers tab says so and points to Settings → Storage. The same default
+  already blocks replay (014) and re-runs (020, 022). #50 (spec-011) makes new installs keep audio
+  7 days by default; existing installs keep their saved setting until changed in Settings →
+  Storage.
 - **The notes prompt** loses the "You" labels when the option is on. Notes see names, or
   *Person N*, as for call voices.
