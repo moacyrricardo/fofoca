@@ -124,10 +124,10 @@ Mirrors [`specs/CATALOG.md`](specs/CATALOG.md) — `done` is checked, `todo` is 
 - [x] Tray icon: start, stop, show / hide (017)
 - [x] Export a meeting: transcript, notes, tasks, audio, screenshots (023, 027)
 - [x] Screenshots taken during a call, reviewed and shown with the meeting and in replay (027)
+- [x] Record anytime, with processing queued in the background by GPU/CPU (028)
 - [ ] Live transcript per track during the call ([018](specs/018-todo-per-track-transcription.md))
 - [ ] Suggest which screenshots to keep, with a local vision model, after a bake-off ([027](specs/027-done-meeting-screenshots.md), phase 2)
 - [ ] Auto setup: hardware probe, layout planner, first-run benchmark ([002](specs/002-todo-auto-setup.md))
-- [ ] Record anytime, with processing queued in the background by GPU/CPU ([028](specs/028-todo-processing-queues.md))
 - [ ] Packaging: AppImage and .deb test builds are out; engines are not bundled yet ([006](specs/006-todo-packaging-model-servers.md)). Then Windows and macOS
 - [ ] *Exploring:* a local MCP server so assistants can read your meetings ([008](specs/008-concern-mcp-server.md))
 
