@@ -25,6 +25,8 @@ struct AppState {
     store: Store,
     session: Mutex<Option<Session>>,
     starting: Mutex<()>,
+    /// Set once a quit without a save is decided; no recording starts after it (028 review S2).
+    quitting: AtomicBool,
     quit_after_save: AtomicBool,
     calendars: Calendars<Keyring>,
     /// Serves replay audio (spec 014 fix).
@@ -312,10 +314,26 @@ fn processing_state(state: State<AppState>) -> Vec<ProcessingEvent> {
     state.scheduler.snapshot()
 }
 
-/// Quit without waiting: processing goes on at the next start (spec 028, D9).
+/// Quit without waiting: processing goes on at the next start (spec 028, D9). Refused once a
+/// recording runs or is starting: a Quit prompt shown before it is stale, and exiting now would
+/// drop the recording unsaved.
 #[tauri::command]
-fn quit_now(app: AppHandle) {
+fn quit_now(app: AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    claim_quit(&state.starting, &state.session, &state.quitting)?;
     app.exit(0);
+    Ok(())
+}
+
+/// Decide to quit without a save, serialized with recording starts: none is live or starting,
+/// and none can start after this returns `Ok`.
+fn claim_quit<T>(starting: &Mutex<()>, session: &Mutex<Option<T>>, quitting: &AtomicBool) -> CmdResult<()> {
+    let _starting = starting.try_lock().map_err(|_| "a recording is starting — stop it before quitting")?;
+    if session.lock().unwrap().is_some() {
+        return Err("a recording is running — stop it before quitting".into());
+    }
+    quitting.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -342,6 +360,9 @@ fn start_recording(app: &AppHandle, info: impl FnOnce(&AppState) -> StartInfo) -
     // Reserve before calendar I/O. Keep the session slot available to UI queries
     // and reject overlapping starts instead of queuing a second meeting.
     let _starting = state.starting.try_lock().map_err(|_| "a recording is already starting")?;
+    if state.quitting.load(Ordering::SeqCst) {
+        return Err("fo-foca is quitting".into());
+    }
     if state.session.lock().unwrap().is_some() {
         return Err("a recording is already running".into());
     }
@@ -568,7 +589,7 @@ pub fn run() {
             );
             // Replay (spec 014): meeting audio over loopback HTTP, token-guarded, meeting audio only.
             let media = fofoca_core::media::MediaServer::start(store.clone())?;
-            app.manage(AppState { cfg: RwLock::new(cfg.clone()), store: store.clone(), session: Mutex::new(None), starting: Mutex::new(()), quit_after_save: AtomicBool::new(false), calendars, upcoming: Mutex::new(None), scheduler, media, settings: Default::default(), export: Default::default() });
+            app.manage(AppState { cfg: RwLock::new(cfg.clone()), store: store.clone(), session: Mutex::new(None), starting: Mutex::new(()), quitting: AtomicBool::new(false), quit_after_save: AtomicBool::new(false), calendars, upcoming: Mutex::new(None), scheduler, media, settings: Default::default(), export: Default::default() });
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("tray unavailable: {error}");
             }
@@ -634,6 +655,26 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running fo-foca");
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+
+    /// 028 review S2: a Quit prompt shown during processing must not end a recording started
+    /// after it, and no recording starts once the quit is decided.
+    #[test]
+    fn quit_now_is_refused_while_a_recording_runs_or_starts() {
+        let (starting, quitting) = (Mutex::new(()), AtomicBool::new(false));
+        let live = Mutex::new(Some("a recording"));
+        assert!(claim_quit(&starting, &live, &quitting).is_err());
+        let held = starting.lock().unwrap();
+        assert!(claim_quit(&starting, &Mutex::new(None::<&str>), &quitting).is_err(), "a start in progress");
+        drop(held);
+        assert!(!quitting.load(Ordering::SeqCst), "a refused quit changes nothing");
+        assert!(claim_quit(&starting, &Mutex::new(None::<&str>), &quitting).is_ok());
+        assert!(quitting.load(Ordering::SeqCst), "start_recording refuses from now on");
+    }
 }
 
 #[cfg(test)]

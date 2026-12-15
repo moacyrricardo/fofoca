@@ -292,12 +292,16 @@ fn action(app: &AppHandle, id: &str) -> CmdResult<()> {
             let slot = state.session.lock().unwrap();
             // Spec 028: quitting never waits for processing; the dialog says what continues later.
             let processing = state.scheduler.pending_count();
-            let meeting_id = match slot.as_ref() {
-                None if processing == 0 => {
-                    drop(slot);
+            if slot.is_none() && processing == 0 {
+                drop(slot);
+                // Not while a recording is starting (028 review S2): it wins, and a second Quit
+                // asks about it.
+                if super::claim_quit(&state.starting, &state.session, &state.quitting).is_ok() {
                     app.exit(0);
-                    return Ok(());
                 }
+                return Ok(());
+            }
+            let meeting_id = match slot.as_ref() {
                 // A previous Stop has already committed to saving this meeting.
                 Some(_) if mode == Mode::Processing => {
                     state.quit_after_save.store(true, Ordering::Relaxed);

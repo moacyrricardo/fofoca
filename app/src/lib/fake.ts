@@ -251,7 +251,9 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       return undefined as T;
     }
     case "processing_state": return [...work.keys()].map(view) as T;
-    case "quit_now": console.log("quit"); return undefined as T;
+    case "quit_now":
+      if (live) throw new Error("a recording is running — stop it before quitting");
+      console.log("quit"); return undefined as T;
     case "import_recording": {
       const id = `2026-11-20-0900${meetings.length}`;
       const meta: MeetingMeta = { id, title: String(args?.title ?? "") || "reuniao-cliente-bh", started_at: "2026-11-20T09:00:00-03:00", duration_s: 0, finished: true, imported_from: "reuniao-cliente-bh.m4a", labels: normalizeLabels((args?.labels as string[]) ?? []) };

@@ -325,6 +325,13 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   stay until `record_outcome` has written the merge's outcome, and a merge that finds no file for
   a track step recorded as done fails instead of publishing the other track
   (`a_merge_cut_before_its_outcome_publishes_both_tracks_on_restart`).
+- **S2, a stale Quit prompt could end a new recording.** The prompt opened during processing (no
+  recording) stayed up when a recording then started from the tray or the calendar, and its Quit
+  exited at once, without saving the WAVs. `quit_now` (and the tray's direct quit) now decide
+  under the `starting` lock that no recording runs or is starting, and from then on
+  `start_recording` refuses. The UI closes the prompt on `Started`
+  (`quit_now_is_refused_while_a_recording_runs_or_starts`, in the Tauri crate).
+
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
 1. the rename on its own;

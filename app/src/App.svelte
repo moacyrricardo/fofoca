@@ -109,6 +109,8 @@
   function handle(e: SessionEvent) {
     switch (e.type) {
       case "started":
+        // A Quit prompt opened before this recording no longer says what quitting does.
+        quitDialog.close();
         banner = null;
         resetLive(e.meeting);
         screen = "live";
