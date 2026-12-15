@@ -217,6 +217,22 @@ read, plus the PNG header's text keys; no picture was opened.
     - Either way, once both have been scanned after B started, the result is the same.
   - **Ownership removals need a complete candidate set.** If any meeting's `meta.json` can't be
     read during the scan, nothing is removed or added for ownership reasons (D15).
+  - **Export eligibility** is decided again at export time, under the meeting's lock, right before
+    anything is written:
+    - **Matching on:** export runs the re-scan (D5). Only a **complete** scan lets the screenshots
+      part go ahead.
+    - **Matching off:** no folder is read. The arbiter is run again on the saved items, against all
+      meetings' records and the recording probe (D17). That needs no folder.
+    - **Per picture:** in both cases a picture is exported only if all of these hold:
+      - the arbiter gives **this** meeting for its saved time **now**;
+      - it's kept (not left out and not held back, D16);
+      - its bytes verify (D16).
+    - **Ownership can't be established** (a meeting's record can't be read, or the scan is
+      incomplete): the export **stops before writing anything**, with the reason. The user can
+      untick Screenshots and export the rest.
+    - **A meeting that finished since the last scan** is judged by its final window. A picture the
+      arbiter now gives to another meeting, or to **nobody** (it falls in that meeting's final pause,
+      say), isn't exported. The next complete scan removes it from the list.
 - **D14 · Stable identity, revisions and one writer at a time.**
   - **Identity:** each item gets an `id` (u64) from the list's `next_id` when it's added. Ids are
     **never reused** within a meeting. A file that leaves and comes back gets a new id. URLs,
