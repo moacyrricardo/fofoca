@@ -472,8 +472,9 @@ struct Entry {
 /// What the meeting can export, and the entries the options pick, rendered from one snapshot.
 /// With `verify` (a real export, not the dialog's plan), each kept screenshot is read once and
 /// checked against its fingerprint (spec 027 D16); refused ones are left out, links included, and
-/// counted in the third value.
-fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions, verify: bool) -> Result<(Vec<Entry>, Parts, usize)> {
+/// counted in the third value. `eligible`, for a real export, is the list the export decided on
+/// under the meeting's lock (D13); without it (the dialog's plan) the saved kept list is shown.
+fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions, verify: bool, eligible: Option<Vec<screenshots::Item>>) -> Result<(Vec<Entry>, Parts, usize)> {
     let tracks = store.audio_tracks(&m.meta.id)?;
     let imported = m.meta.imported_from.is_some();
     let mut audio: Vec<(String, PathBuf)> = Vec::new();
@@ -490,10 +491,11 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions, ver
     // Spec 027: the kept screenshots, named by their meeting time. Only fingerprinted ones can be
     // exported; a real export also verifies their bytes now (D16).
     let mut skipped = 0;
-    let kept: Vec<(screenshots::Item, PathBuf, Option<Vec<u8>>)> = store
-        .screenshots(&m.meta.id)
-        .map(|l| screenshots::kept(&l).cloned().collect::<Vec<_>>())
-        .unwrap_or_default()
+    let listed = match eligible {
+        Some(items) => items,
+        None => store.screenshots(&m.meta.id).map(|l| screenshots::kept(&l).cloned().collect::<Vec<_>>()).unwrap_or_default(),
+    };
+    let kept: Vec<(screenshots::Item, PathBuf, Option<Vec<u8>>)> = listed
         .into_iter()
         .filter(|i| i.fingerprint.is_some())
         .filter_map(|i| {
@@ -582,7 +584,7 @@ pub fn unique_name(dest: &Path, base: &str) -> String {
 /// What an export with these options would write, without writing anything.
 pub fn plan(store: &Store, cfg: &Config, id: &str, opts: &ExportOptions) -> Result<ExportPlan> {
     let m = store.load(id)?;
-    let (entries, parts, _) = entries(store, &m, &cfg.language, opts, false)?;
+    let (entries, parts, _) = entries(store, &m, &cfg.language, opts, false, None)?;
     let folder_name = unique_name(&opts.dest, &folder_name(&m.meta));
     Ok(ExportPlan {
         dest: opts.dest.clone(),
@@ -639,12 +641,13 @@ fn copy(from: &mut impl Read, to: &mut impl Write, cancel: &AtomicBool, mut on_c
 /// waits for the meeting's lock reads it again under the lock, so matching turned off meanwhile
 /// means no folder is read.
 pub fn run(store: &Store, cfg: &Config, settings: &dyn Fn() -> crate::config::ScreenshotsConfig, id: &str, opts: &ExportOptions, progress: &dyn Fn(ExportProgress), cancel: &AtomicBool) -> Result<ExportDone> {
-    // Spec 027 D5: re-scan first, so the export sees the current list (a no-op with the setting off).
-    if opts.screenshots {
-        crate::screenshots::refresh_live(store, settings, id, chrono::Local::now().fixed_offset())?;
-    }
+    // Spec 027 D13 "Export eligibility": decided under the meeting's lock before anything is
+    // written. With matching on (read then) a complete re-scan runs first; either way only kept
+    // pictures the arbiter gives to this meeting now are eligible, and when ownership can't be
+    // established the export stops here.
+    let eligible = if opts.screenshots { Some(screenshots::export_eligible(store, settings, id, chrono::Local::now().fixed_offset())?) } else { None };
     let m = store.load(id)?;
-    let (entries, parts, skipped_screenshots) = entries(store, &m, &cfg.language, opts, true)?;
+    let (entries, parts, skipped_screenshots) = entries(store, &m, &cfg.language, opts, true, eligible)?;
     anyhow::ensure!(!opts.screenshots || parts.screenshots_kept > 0 || skipped_screenshots == 0, "the kept screenshots changed since review — open the meeting to review them again");
     anyhow::ensure!(!opts.notes || parts.notes.is_some(), "this meeting has no summary or checked notes");
     anyhow::ensure!(!opts.tasks || parts.tasks > 0, "this meeting has no tasks");
@@ -1222,6 +1225,58 @@ mod tests {
         assert_eq!(exported(&|| on.clone()), 2);
     }
 
+    /// #51 S1 (D13 "Export eligibility"): the export re-decides, under the meeting's lock, which
+    /// saved pictures it may copy. Only kept ones the arbiter gives to this meeting **now**; when
+    /// ownership can't be established it stops before writing anything.
+    #[test]
+    fn export_copies_only_pictures_this_meeting_owns_now() {
+        use crate::config::ScreenshotsConfig;
+        use crate::screenshots::{Choice, Item, ShotList, Source, VERSION};
+        let f = Fixture::new("eligible");
+        let a = f.meeting("Sync", false, None); // 14:15:00 to 14:26:04
+        let pics = f.cfg.screenshots.dir.clone();
+        std::fs::create_dir_all(&pics).unwrap();
+        std::fs::write(pics.join("during.png"), vec![1u8; 500]).unwrap();
+        std::fs::write(pics.join("margin.png"), vec![2u8; 500]).unwrap();
+        let item = |name: &str, taken: &str, at_s: f64, place| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: taken.into(), source: Source::Png, at_s, place, added_at: "a".into(), choice: Some(Choice::Keep), suggestion: None, replaced_at: None };
+        let mut list = ShotList { version: VERSION, revision: 0, next_id: 1, folder: "x".into(), reviewed_at: None, items: vec![
+            item("during.png", "2026-11-20T14:16:00-03:00", 60.0, Place::During),
+            item("margin.png", "2026-11-20T14:27:00-03:00", 664.0, Place::After), // 56 s after A's end
+        ] };
+        list.assign_ids();
+        f.store.save_screenshots(&a, &list).unwrap();
+        let off = ScreenshotsConfig { enabled: false, dir: pics.clone() };
+        let on = ScreenshotsConfig { enabled: true, ..off.clone() };
+        let with = ExportOptions { audio: false, screenshots: true, ..f.opts(false) };
+        let exported = |settings: &dyn Fn() -> ScreenshotsConfig| -> Result<Vec<String>> {
+            let done = run(&f.store, &f.cfg, settings, &a, &with, &|_| {}, &AtomicBool::new(false))?;
+            Ok(files_in(&done.folder).into_iter().filter(|x| x.starts_with("screenshots/")).collect())
+        };
+        // (d) the normal case, matching off (no folder read) and on: both are A's
+        assert_eq!(exported(&|| off.clone()).unwrap().len(), 2);
+        assert_eq!(exported(&|| on.clone()).unwrap().len(), 2);
+        // (b) a meeting B that started 26 s after A ended has finished: its core covers the
+        // margin picture, which isn't A's any more, so it isn't exported (matching off: no scan)
+        let b = f.meeting("Next", false, None);
+        f.store.update_meta(&b, |m| { m.started_at = "2026-11-20T14:26:30-03:00".into(); m.duration_s = 600.0; }).unwrap();
+        assert_eq!(exported(&|| off.clone()).unwrap(), vec!["screenshots/01-00.png".to_string()]);
+        // (c) B was paused over that moment: its core claim there gives the picture to nobody
+        f.store.update_meta(&b, |m| m.pauses = vec![crate::model::Pause { at_s: 20.0, from: "2026-11-20T14:26:50-03:00".into(), to: Some("2026-11-20T14:28:00-03:00".into()) }]).unwrap();
+        assert_eq!(exported(&|| off.clone()).unwrap(), vec!["screenshots/01-00.png".to_string()]);
+        // (a) a meeting's record can't be read: ownership can't be established, so the export
+        // stops before writing anything, with matching off or on
+        let before = f.listing();
+        std::fs::write(f.store.dir(&b).join("meta.json"), b"{ not json").unwrap();
+        for settings in [&off, &on] {
+            let err = exported(&|| settings.clone()).unwrap_err().to_string();
+            assert!(err.contains("can't confirm which screenshots"), "{err}");
+            assert_eq!(f.listing(), before, "nothing written");
+        }
+        // without the Screenshots part the rest still exports
+        let text = ExportOptions { screenshots: false, ..with.clone() };
+        assert!(run(&f.store, &f.cfg, &|| off.clone(), &a, &text, &|_| {}, &AtomicBool::new(false)).is_ok());
+    }
+
     #[test]
     fn exports_kept_screenshots_and_links_them() {
         use crate::screenshots::{Choice, Item, ShotList, Source, VERSION};
@@ -1232,7 +1287,9 @@ mod tests {
         for (name, fill) in [("a.png", 1u8), ("b.png", 2), ("c.png", 3), ("d.JPG", 4)] {
             std::fs::write(pics.join(name), vec![fill; 2000]).unwrap();
         }
-        let item = |name: &str, at_s, place, choice| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: "t".into(), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None, replaced_at: None };
+        // taken at their meeting time: the export asks the arbiter who owns them now (D13)
+        let taken = |at_s: f64| (chrono::DateTime::parse_from_rfc3339("2026-11-20T14:15:00-03:00").unwrap() + chrono::Duration::milliseconds((at_s * 1000.0) as i64)).to_rfc3339();
+        let item = |name: &str, at_s: f64, place, choice| Item { id: 0, path: pics.join(name).display().to_string(), folder: pics.display().to_string(), fingerprint: crate::screenshots::fingerprint(&pics.join(name)).ok(), taken_at: taken(at_s), source: Source::Name, at_s, place, added_at: "a".into(), choice, suggestion: None, replaced_at: None };
         let list = ShotList { version: VERSION, revision: 0, next_id: 0, folder: "x".into(), reviewed_at: None, items: vec![
             item("a.png", 2.0, Place::During, Some(Choice::Keep)),
             item("b.png", 2.5, Place::During, None), // not reviewed yet: kept
@@ -1262,7 +1319,7 @@ mod tests {
         // by the verified read: that picture is skipped and counted, its link left out
         std::fs::write(pics.join("a.png"), vec![9u8; 2000]).unwrap();
         let m = f.store.load(&id).unwrap();
-        let (entries, parts, skipped) = entries(&f.store, &m, "en", &with, true).unwrap();
+        let (entries, parts, skipped) = entries(&f.store, &m, "en", &with, true, None).unwrap();
         assert_eq!((skipped, parts.screenshots_kept), (1, 2));
         let shots: Vec<&str> = entries.iter().filter(|e| e.file.part == FilePart::Screenshot).map(|e| e.file.path.as_str()).collect();
         assert_eq!(shots, ["screenshots/00-02.png", "screenshots/after.jpg"], "b.png now takes the plain name");
