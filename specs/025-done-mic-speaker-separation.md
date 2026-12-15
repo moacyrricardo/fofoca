@@ -88,8 +88,13 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 
 - `separate_speakers(store, cfg, id)`:
   - Call track: as today, `system.wav` is required, else `Skipped`.
-  - If `meta.separate_mic`: `mic.wav` is required too, else `Skipped("the mic audio is no longer
-    stored")`. It's run through `diarize::separate` with the same options.
+  - If `meta.separate_mic`: `mic.wav` is run through `diarize::separate` with the same options.
+    If the mic can't be separated any more (no `mic.wav`), the call is still separated, the option
+    is turned off and `Done.note` says why ("mic not separated: the mic audio is no longer
+    stored"), so a meeting never stays stuck on a choice it can't honour.
+  - Nothing is written until the separation succeeded, and then in an order that a failure at any
+    point leaves recoverable by running again: the choice (when turned off), the transcript, the
+    speaker list, the step mark. Never names gone while the choice still says on.
   - `speakers::assign(&base, &call_turns, mic_turns.as_deref())`, then the roster and files as
     today.
 - `set_separate_mic(store, id, on: bool) -> Result<()>` (new): turning on fails without the mic
@@ -97,7 +102,8 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
   right away (mic lines back to `you`) and needs no audio. Callers run it, then
   `separate_speakers`.
 - `StepResult::Done` reports the voices per track: `Done { call: usize, mic: Option<usize>,
-  took_s, note: Option<String> }`; `note` says why the mic wasn't separated when it was asked for. Update the callers that print or show the count (session notice, job event, CLI,
+  took_s, note: Option<String> }`; `note` says why the mic wasn't separated when it was asked for.
+  Update the callers that print or show the count (session notice, job event, CLI,
   Tauri toast).
 - Everything that already calls `separate_speakers` (session end, `Job::Retranscribe`, imports,
   `transcript use`) reads the stored flag, with no change at the call site. Imports have no
@@ -153,7 +159,10 @@ Rust:
 - Turning the flag off then re-running drops the `m` keys and their names, and keeps `s` names.
   Turning it on keeps `s` names.
 - `meta.json` round trip with the flag on and off; an old file without the field reads as off.
-- `separate_mic` on with no `mic.wav` → `Skipped` naming the mic track, files untouched.
+- `separate_mic` on with no `mic.wav`: the call is separated, the option is turned off and
+  `Done.note` names the mic track; a run that fails before writing changes nothing, and a write
+  that fails partway leaves the mic off with the names intact (each write broken in turn, then a
+  retry).
 - The ignored real-model test (`speakers_step_on_a_real_recording`) gains a variant with the WAV
   also copied as `mic.wav`, fake lines on both tracks, and the flag on.
 
