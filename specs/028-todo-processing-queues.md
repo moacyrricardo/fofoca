@@ -166,6 +166,18 @@ comes from the user's setup**, never from code.
   app start the scheduler lists meetings with `finished = true` and a non-empty `queued` and
   queues them again; steps already in `steps_done` are not re-run. No separate job journal.
   Meetings from before this spec (no `queued`) are never re-queued on their own.
+  - **A new graph replaces the old run in one write.** Queueing a graph (Stop, Retranscribe, an
+    import) writes `queued` and `queued_at`, removes the graph's step ids from `steps_done`,
+    clears `skipped` and sets `processed = false` in one `update_meta`. A restart before that
+    write sees the old, completed meeting; a restart after it runs the whole new graph, because
+    none of its steps counts as done any more. The old results stay readable until the step that
+    replaces them runs: `merge` replaces the saved transcript and drops the old notes, and
+    `speakers` and `notes` rewrite theirs. An explicit request (Retranscribe, an import) also sets
+    `finished = true` in that write. A recording cut short by a crash is then resumed like any
+    other. A live recording is never queued: Retranscribe refuses it.
+  - **Failures aren't stored.** A failed step stays in `queued`, and the steps after it wait. The
+    UI shows it as failed, with Retry. After a restart it runs again on its own, like an
+    interrupted step, and shows Retry again only if it fails again.
   - **Imports are admitted before conversion.** The import command creates the meeting, then
     writes in one `update_meta` its graph (`convert` first), `finished = true` and
     `import_source`, the full path of the chosen file. `imported_from` stays the file name, for
