@@ -889,10 +889,12 @@ pub fn finish_review(list: &mut ShotList, now: &str) {
     list.reviewed_at = Some(now.into());
 }
 
-/// Pictures shown with the meeting: everything not left out (unreviewed ones count as kept), except
-/// a picture whose file was replaced after it was first seen, until it's chosen again (D16).
+/// Pictures shown with the meeting, and the only ones an export may copy: everything not left out
+/// (unreviewed ones count as kept, A2), except a picture whose file was replaced after it was
+/// first seen until it's chosen again, and a row never fingerprinted (D16: no choice covers its
+/// bytes yet). The transcript, the replay panel, the ticks and export all use this predicate.
 pub fn kept(list: &ShotList) -> impl Iterator<Item = &Item> {
-    list.items.iter().filter(|i| i.choice != Some(Choice::LeaveOut) && !held_back(i))
+    list.items.iter().filter(|i| i.choice != Some(Choice::LeaveOut) && !held_back(i) && i.fingerprint.is_some())
 }
 
 /// A replaced file not chosen again yet (D16): only the review grid shows it.
@@ -1520,6 +1522,10 @@ pub(crate) mod tests {
             item("c", "2026-12-10T14:03:00-03:00", "2026-12-10T14:40:00-03:00", None),
             item("d", "2026-12-10T14:04:00-03:00", "2026-12-10T14:40:00-03:00", None),
         ] };
+        // fingerprinted rows: a row never fingerprinted isn't kept at all (D16)
+        for i in list.items.iter_mut() {
+            i.fingerprint = Some(Fingerprint { size: 1, mtime_ns: 1, sha256: i.path.clone() });
+        }
         let sugg = |keep| Some(Suggestion { keep, reason: "invented".into(), model: "m".into(), at: "x".into() });
         list.items[2].suggestion = sugg(false);
         list.items[3].suggestion = sugg(true);
@@ -1531,7 +1537,7 @@ pub(crate) mod tests {
         assert_eq!(list.reviewed_at.as_deref(), Some("2026-12-10T15:00:00-03:00"));
         assert_eq!(review_pending(&list), 0);
         // a re-scan adds a picture after the review: the banner comes back for it alone
-        list.items.push(item("e", "2026-12-10T14:05:00-03:00", "2026-12-10T15:10:00-03:00", None));
+        list.items.push(Item { fingerprint: Some(Fingerprint { size: 1, mtime_ns: 1, sha256: "e".into() }), ..item("e", "2026-12-10T14:05:00-03:00", "2026-12-10T15:10:00-03:00", None) });
         assert_eq!(review_pending(&list), 1);
         // an older one whose choice was cleared during "Review again" isn't new
         list.items[0].choice = None;
@@ -1916,6 +1922,23 @@ pub(crate) mod tests {
         let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
         assert_eq!((l.items[0].folder_id, l.items[0].choice), (folder_id(&shots), Some(Choice::LeaveOut)));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #51 S6: the one kept predicate leaves out left-out, held-back and never-fingerprinted rows.
+    #[test]
+    fn kept_needs_a_choice_that_covers_known_bytes() {
+        let fp = Fingerprint { size: 1, mtime_ns: 1, sha256: "ab".into() };
+        let with = |choice, fp: Option<Fingerprint>, replaced: Option<&str>| Item { fingerprint: fp, choice, replaced_at: replaced.map(str::to_string), ..item("~/s/x.png", "2026-12-10T14:01:00-03:00", "a", None) };
+        let mut l = ShotList::new("~/s".into());
+        l.items = vec![
+            with(Some(Choice::Keep), Some(fp.clone()), None),      // kept
+            with(None, Some(fp.clone()), None),                    // unreviewed: kept (A2)
+            with(Some(Choice::LeaveOut), Some(fp.clone()), None),  // left out
+            with(None, Some(fp.clone()), Some("r")),               // replaced, not chosen again
+            with(Some(Choice::Keep), None, None),                  // a v1 Keep never fingerprinted
+        ];
+        l.assign_ids();
+        assert_eq!(super::kept(&l).map(|i| i.id).collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]

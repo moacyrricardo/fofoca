@@ -94,7 +94,7 @@ export type ShotSource = "name" | "png" | "created" | "modified";
 export type ShotChoice = "keep" | "leave_out";
 /** Auto-triage (phase 2); always null in phase 1. */
 export interface ShotSuggestion { keep: boolean; reason: string; model: string; at: string }
-export interface ShotItem { id: number; url: string; taken_at: string; at_s: number; place: ShotPlace; source: ShotSource; choice: ShotChoice | null; suggestion: ShotSuggestion | null; /** Replaced since first seen and not chosen again (D16): only the review grid shows it. */ replaced?: boolean }
+export interface ShotItem { id: number; url: string; taken_at: string; at_s: number; place: ShotPlace; source: ShotSource; choice: ShotChoice | null; suggestion: ShotSuggestion | null; /** Replaced since first seen and not chosen again (D16): only the review grid shows it. */ replaced?: boolean; /** The listed bytes' sha256; empty when never fingerprinted (never shown as kept, D16). Draft edits carry it (D7). */ sha256: string }
 /** How the scan went (D15): an incomplete one changed nothing. */
 export type ShotScan = { state: "complete" } | { state: "incomplete"; reason: string } | { state: "off" };
 export interface ShotView { revision: number; items: ShotItem[]; reviewed: boolean; pending: number; enabled: boolean; scan: ShotScan }

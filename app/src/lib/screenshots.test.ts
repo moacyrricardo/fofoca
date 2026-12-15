@@ -6,7 +6,7 @@ import type { ShotItem, ShotSettings } from "./types";
 
 // An invented 32-minute meeting: one picture just before, three during, one left out, one just after.
 const shot = (n: number, at_s: number, place: ShotItem["place"] = "during", choice: ShotItem["choice"] = null): ShotItem =>
-  ({ id: n, url: `shot/${n}`, taken_at: "2026-12-10T14:00:00-03:00", at_s, place, source: "name", choice, suggestion: null });
+  ({ id: n, url: `shot/${n}`, sha256: `sha${n}`, taken_at: "2026-12-10T14:00:00-03:00", at_s, place, source: "name", choice, suggestion: null });
 const items: ShotItem[] = [shot(0, 0, "before"), shot(1, 190), shot(2, 585, "during", "keep"), shot(3, 602), shot(4, 1290, "during", "leave_out"), shot(5, 1920, "after")];
 const starts = [4, 22, 188, 214, 580, 600, 648, 1286, 1905];
 
@@ -124,4 +124,10 @@ test("a replaced picture not chosen again is held back everywhere but the review
   assert.deepEqual(kept(list).map((s) => s.id), [6], "not inline, in replay or ticks");
   assert.deepEqual(viewerList(list, true).map((s) => s.id), [6, 7], "the review grid and its viewer still show it");
   assert.deepEqual(kept([shot(6, 600), { ...replaced, choice: "keep", replaced: false }]).map((s) => s.id), [6, 7], "a new Keep shows it again");
+});
+
+test("a row never fingerprinted is never shown as kept (D16)", () => {
+  const bare: ShotItem = { ...shot(8, 800, "during", "keep"), sha256: "" };
+  assert.deepEqual(kept([shot(6, 600), bare]).map((s) => s.id), [6]);
+  assert.deepEqual(viewerList([shot(6, 600), bare], true).map((s) => s.id), [6, 8], "the review grid still lists it");
 });
