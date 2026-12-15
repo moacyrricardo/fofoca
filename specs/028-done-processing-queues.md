@@ -1,4 +1,4 @@
-Status: doing
+Status: done
 Branch: moacyrricardo/spec-028-processing-queues-build
 
 # 028 — Processing queues tied to resources: record anytime, process in the background
@@ -264,3 +264,92 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   noted after spec 025.
 - **Heavy CPU work is simply off during recordings** (D6) until 026 is explained, so on an all-CPU
   setup nothing after-call runs during a long day of back-to-back calls.
+- **The Speakers tab's re-run and the Notes tab's rewrite still run inline**, outside the
+  scheduler, as before this spec. They don't wait for the heavy CPU slot, and a re-run started
+  during a recording breaks D6. Routing them through the scheduler as class 1 is a follow-up.
+  While a meeting is being processed, both refuse to run.
+- **Two Whisper servers at once share `whisper-server.log`**: a live lane on the CPU next to a
+  background step on the GPU. The second one truncates the first one's log.
+
+## Implementation Notes
+
+### How the build differed from the spec
+- **A `merge` step (light CPU) was added** between the track steps and `speakers`. It turns
+  `transcript.track-call.jsonl` and `transcript.track-you.jsonl` into `transcript.tracks.jsonl`
+  and the saved transcript, then removes the per-track files. The spec had `speakers` merge the
+  tracks, but then "speaker separation off" would have no merged transcript. `speakers` now needs
+  `merge` and `diarize`, and `notes` needs `speakers` or `merge`. `merge` also applies spec 020's
+  "keep the live transcript" rules, and the track steps check the same rules up front, so a
+  meeting with one track stored doesn't spend minutes on Whisper for nothing.
+- **Two meta fields beyond D8.**
+  - `skipped`: the steps of the current graph that were skipped. A meeting is `processed` once only
+    `retention` is left and `skipped` is empty, and this holds across a restart.
+  - `import_source`: the imported file's full path. `imported_from` holds only the file name, and
+    a `convert` resumed after a quit needs the path.
+- **Imports are `finished` when they are queued**, so an import cut by a quit is picked up at the
+  next start (D8 re-queues `finished` meetings only).
+- **Threads.** Whisper and the text model each have a worker thread that lives as long as the
+  scheduler (the asr and llm lanes). This keeps a server loaded between consecutive steps (D7).
+  A server dies with the thread that started it (spec 013), so per-step threads would kill it.
+  `diarize` and disk/light steps get a thread each.
+- **Cancellation (D5).** Starting a recording sets the step's cancel flag and stops its lane's
+  server. Diarization checks the flag between segmentation windows and embeddings, ffmpeg is
+  killed, and a server that is still loading gives up. The session's first live model load waits
+  up to 3 s for the cancelled steps to stop (`Session::start_gated`, `Scheduler::wait_released`).
+  Capture starts at once.
+- **The final summary moved out of the session** into the `notes` step. If checked-notes
+  extraction fails, the step writes a plain summary and counts as skipped, as the session did.
+  The parse error isn't shown or stored. `Store::set_final_summary` replaces the final summary, so
+  re-running the step never adds a second one.
+- **Retention outside the graph** (the startup sweep, a Settings change) now leaves alone any
+  meeting with a queued step other than `retention`. This was found in the eval.
+- **D7.** A Retry makes the whole meeting class 1, not only the retried step. The Speakers-tab
+  re-run stays an inline call (see Known Gaps).
+- **CLI.** `retranscribe`, `import`, `record`, `diarize` and `transcript use` build their graph
+  and run it inline in graph order (`pipeline::run_queued`). They print the same reports as
+  before. After a failed step the CLI drops the rest of the graph (`abandon`), so the app never
+  picks up a graph the CLI gave up on.
+- **UI.**
+  - `Finished` no longer opens the meeting. The processing screen keeps following its steps and
+    offers "Open the notes" when they are done.
+  - The quit dialog also appears without a recording when meetings are still being processed, and
+    then offers Quit (`quit_now`).
+  - New commands: `retry_step`, `processing_state`, `quit_now`. The `job` event is now `processing`.
+- `pipeline::transcribe_tracks` has no production caller left. It stays as the inline
+  composition that spec 020's regression tests exercise.
+
+### Change division
+There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
+1. the rename on its own;
+2. the mock as the first feature commit;
+3. one concern per commit, each compiling and passing the five checks: meta fields and atomic
+   files, step functions, planning, runner, hand-off (session, Tauri, `jobs.rs` removal), UI,
+   tests;
+4. the eval fix in its own commit;
+5. this close-out.
+
+The hand-off commit is the largest. Splitting it would leave a commit where the app never
+processes anything after Stop.
+
+### What was measured
+- `cargo test -p fofoca-core`: 108 lib tests pass, 3 ignored (real models). The base had 87, plus
+  1 in `jobs.rs`, which was removed.
+- `npm test`: 27 tests pass. Clippy has no warnings, and `svelte-check` reports no errors.
+- Runner tests with a stand-in executor:
+  - a recording cancels a running GPU step and a running diarization well under 3 s;
+  - back-to-back meetings both end processed;
+  - a restart runs only the steps still queued;
+  - Retry goes first.
+- I ran the scheduler tests about 400 times. One run failed and could not be reproduced in the
+  330 runs that followed.
+- Browser preview (fake backend, headless Chromium): `#processing`, `#back-to-back`, `#failed`
+  and `#list` match the mock.
+
+### Not verified yet
+- **Nothing here ran in the desktop app (`cargo tauri dev`) or on the reference laptop.** The real
+  model servers were never started under the scheduler. Still unmeasured: the D5 3 s bound with a
+  real Whisper or llama-server, the gated live model load, VRAM release on the MX230, and the
+  live check the spec asks for (two meetings back to back with the default layout, then a quit
+  during processing and a restart). These timings still have to be recorded here.
+- The tray's new quit flow and `quit_now` were only checked by `cargo clippy` and the fake.
+- `fofoca-cli record` and `import` were not run against real devices or models in this build.
