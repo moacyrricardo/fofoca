@@ -160,18 +160,24 @@ fn settle(m: &mut MeetingMeta) {
     }
 }
 
+/// Recorded in `meta.skipped` when the recording itself failed (a WAV write or its finalization):
+/// the audio may be incomplete, so the meeting is never `processed` by this graph and the
+/// audio policy keeps what was saved.
+pub const CAPTURE_FAILED: &str = "capture";
+
 /// Write a new graph for the meeting: its steps are queued, and forgotten in `steps_done` and
-/// `skipped`. `also` changes other fields in the same write (e.g. `finished` at Stop).
+/// `skipped`. `also` changes other fields in the same write (e.g. `finished` at Stop, or
+/// [`CAPTURE_FAILED`] in `skipped`); it runs after that reset.
 pub fn queue_graph(store: &Store, id: &str, steps: &[Step], also: impl FnOnce(&mut MeetingMeta)) -> Result<MeetingMeta> {
     let now = chrono::Local::now().to_rfc3339();
     store.update_meta(id, |m| {
-        also(m);
         let ids: Vec<String> = steps.iter().map(|s| s.id().to_string()).collect();
         m.steps_done.retain(|s| !ids.contains(s));
         m.skipped.clear();
         m.queued = ids;
         m.queued_at = Some(now);
         m.processed = false;
+        also(m);
         settle(m);
     })
 }

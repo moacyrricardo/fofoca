@@ -284,7 +284,7 @@ impl Worker {
         self.llm = None;
         self.set(Kind::Whisper, ModelState::Off);
         self.shared.running.store(false, Ordering::Relaxed);
-        let summarize = match result {
+        let (summarize, capture_failed) = match result {
             Ok(Outcome::Discarded) => {
                 if let Err(e) = std::fs::remove_dir_all(&self.dir) {
                     self.error(format!("could not delete the discarded recording: {e}"));
@@ -292,18 +292,24 @@ impl Worker {
                 (self.emit)(SessionEvent::Discarded { meeting_id: self.meeting.id.clone() });
                 return;
             }
-            Ok(Outcome::Finished { summarize }) => summarize,
+            Ok(Outcome::Finished { summarize }) => (summarize, false),
+            // The recording failed to save (a WAV write, its finalization): what was saved is
+            // still processed, but the meeting never counts as processed (028 review S3).
             Err(e) => {
                 self.error(format!("{e:#}"));
-                true
+                (true, true)
             }
         };
-        match hand_off(&self.store, &self.cfg, &self.meeting.id, self.offset_s, summarize) {
+        match hand_off(&self.store, &self.cfg, &self.meeting.id, self.offset_s, summarize, capture_failed) {
             Ok(m) => self.meeting = m,
+            // No graph was written: the meeting stays unprocessed with its audio, and its empty
+            // `queued` tells whoever waits for this `Finished` (a quit) that nothing is queued.
             Err(e) => {
                 self.error(format!("saving the meeting: {e:#}"));
                 self.meeting.duration_s = self.offset_s;
                 self.meeting.finished = true;
+                self.meeting.processed = false;
+                self.meeting.queued.clear();
                 let _ = self.store.save_meta(&self.meeting);
             }
         }
@@ -578,11 +584,14 @@ impl Worker {
 /// What Stop writes (spec 028, D9): the meeting is finished and its after-call steps queued, in
 /// one write. Nothing is processed here: the scheduler starts the steps once the session has
 /// emitted `Finished` and given the recording slot back.
-fn hand_off(store: &Store, cfg: &Config, id: &str, duration_s: f64, summarize: bool) -> Result<MeetingMeta> {
+fn hand_off(store: &Store, cfg: &Config, id: &str, duration_s: f64, summarize: bool, capture_failed: bool) -> Result<MeetingMeta> {
     let steps = pipeline::after_call_graph(cfg, summarize);
     pipeline::queue_graph(store, id, &steps, |m| {
         m.duration_s = duration_s;
         m.finished = true;
+        if capture_failed {
+            m.skipped.push(pipeline::CAPTURE_FAILED.into());
+        }
     })
 }
 
@@ -610,12 +619,44 @@ mod tests {
         std::fs::write(store.dir(&id).join("mic.wav"), audio::wav_bytes(&[0; 1600])).unwrap();
         std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[0; 1600])).unwrap();
         let before: Vec<_> = std::fs::read_dir(store.dir(&id)).unwrap().map(|e| e.unwrap().file_name()).collect();
-        let m = hand_off(&store, &Config::default(), &id, 42.0, false).unwrap();
+        let m = hand_off(&store, &Config::default(), &id, 42.0, false, false).unwrap();
         assert!(m.finished && !m.processed && m.queued_at.is_some());
         assert_eq!(m.duration_s, 42.0);
         assert_eq!(m.queued, ["track_call", "track_you", "merge", "diarize", "speakers", "retention"], "no notes: stopped without a summary");
         let after: Vec<_> = std::fs::read_dir(store.dir(&id)).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(before.len(), after.len(), "no step ran: no transcript, turns or notes were written");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 028 review S3: a recording that failed to save, with only `retention` left in its graph
+    /// (live transcript on, the three after-call options off), never counts as processed, so
+    /// "delete after processing" keeps what was saved.
+    #[test]
+    fn a_failed_save_never_authorizes_deleting_the_audio() {
+        use crate::config::{AudioConfig, KeepAudio};
+        let root = std::env::temp_dir().join(format!("fofoca-session-failed-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[0; 1600])).unwrap();
+        let mut cfg = Config::default();
+        cfg.workflow.live_transcript = true;
+        (cfg.workflow.transcript_after, cfg.workflow.speakers_after, cfg.workflow.notes_after) = (false, false, false);
+        let policy = AudioConfig { keep: KeepAudio::AfterProcessing, ..Default::default() };
+        let now = chrono::Local::now().fixed_offset();
+
+        let m = hand_off(&store, &cfg, &id, 42.0, true, true).unwrap();
+        assert_eq!(m.queued, ["retention"]);
+        assert!(m.finished && !m.processed, "a failed save is not processed");
+        assert_eq!(m.skipped, [pipeline::CAPTURE_FAILED]);
+        let m = pipeline::record_outcome(&store, &id, pipeline::Step::Retention, &pipeline::Outcome::Done(None)).unwrap();
+        assert!(!m.processed && !crate::retention::should_delete(&m, &policy, now));
+        assert!(crate::retention::apply(&store, &policy, now, None, false).unwrap().is_empty());
+        assert!(store.dir(&id).join("system.wav").exists());
+
+        // The same graph after a clean save is processed, and the policy applies.
+        let m = hand_off(&store, &cfg, &id, 42.0, true, false).unwrap();
+        assert!(m.processed && m.skipped.is_empty() && crate::retention::should_delete(&m, &policy, now));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

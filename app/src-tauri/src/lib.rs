@@ -325,6 +325,12 @@ fn quit_now(app: AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
+/// A stopped meeting may be left by a quit only once its after-call graph is stored (it always
+/// holds at least `retention`): an empty `queued` means the Stop write failed.
+fn saved_for_quit(meeting: &MeetingMeta) -> bool {
+    !meeting.queued.is_empty()
+}
+
 /// Decide to quit without a save, serialized with recording starts: none is live or starting,
 /// and none can start after this returns `Ok`.
 fn claim_quit<T>(starting: &Mutex<()>, session: &Mutex<Option<T>>, quitting: &AtomicBool) -> CmdResult<()> {
@@ -388,8 +394,16 @@ fn start_recording(app: &AppHandle, info: impl FnOnce(&AppState) -> StartInfo) -
             }
             tray::session_event(&handle, &e);
             let _ = handle.emit("session", &e);
-            if state.quit_after_save.swap(false, Ordering::Relaxed) && matches!(e, SessionEvent::Finished { .. }) {
-                handle.exit(0);
+            if state.quit_after_save.swap(false, Ordering::Relaxed) {
+                if let SessionEvent::Finished { meeting } = &e {
+                    if saved_for_quit(meeting) {
+                        handle.exit(0);
+                    } else {
+                        // 028 review S3: its processing isn't stored; quitting would lose it.
+                        let message = "fo-foca stays open: this meeting's processing couldn't be saved. Retranscribe it from the meeting, then quit.".to_string();
+                        let _ = handle.emit("session", SessionEvent::Error { message });
+                    }
+                }
             }
             return;
         }
@@ -674,6 +688,20 @@ mod quit_tests {
         assert!(!quitting.load(Ordering::SeqCst), "a refused quit changes nothing");
         assert!(claim_quit(&starting, &Mutex::new(None::<&str>), &quitting).is_ok());
         assert!(quitting.load(Ordering::SeqCst), "start_recording refuses from now on");
+    }
+}
+
+#[cfg(test)]
+mod saved_for_quit_tests {
+    use super::*;
+
+    /// 028 review S3: "Stop and save" quits only once the meeting's queue is on disk.
+    #[test]
+    fn quit_after_save_waits_for_a_stored_graph() {
+        let mut meeting: MeetingMeta = serde_json::from_str(r#"{"id":"m","title":"Example","started_at":"2026-01-01T09:00:00-03:00","finished":true}"#).unwrap();
+        assert!(!saved_for_quit(&meeting), "the Stop write failed: nothing is queued");
+        meeting.queued = vec!["retention".into()];
+        assert!(saved_for_quit(&meeting));
     }
 }
 

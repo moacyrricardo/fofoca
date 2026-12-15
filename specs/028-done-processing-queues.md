@@ -331,6 +331,14 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   under the `starting` lock that no recording runs or is starting, and from then on
   `start_recording` refuses. The UI closes the prompt on `Started`
   (`quit_now_is_refused_while_a_recording_runs_or_starts`, in the Tauri crate).
+- **S3, a failed save could authorize deleting the audio.** A WAV append or finalization error
+  took the normal hand-off. With the live transcript on and the three after-call options off,
+  only `retention` was queued, so the meeting was `processed` and "after processing" deleted
+  what was saved (the base set `processed = false`). The hand-off now records the failure as
+  `capture` in `skipped`, in the same write as the graph, so the meeting is never `processed`
+  by it. If that write fails, the meeting is saved `finished` with nothing queued, and "quit
+  after save" stays open with an error instead of quitting (`saved_for_quit`). Tests:
+  `a_failed_save_never_authorizes_deleting_the_audio`, `quit_after_save_waits_for_a_stored_graph`.
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
