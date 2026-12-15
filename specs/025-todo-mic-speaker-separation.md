@@ -118,6 +118,9 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 - **Mock:** `specs/025-assets/mic-speakers-mock.html` (AGENTS.md: mock before any `.svelte` edit).
 - Tauri: `separate_speakers(id, separate_mic: Option<bool>)`. `Some(b)` → `set_separate_mic`, then
   separate. `None` → today's behaviour. Refused while the meeting is recording, as today.
+  The command **holds the meeting** (`jobs::Jobs::hold`) from saving the choice until the result is
+  written: while it's held, a second speakers run and queued processing for that meeting are
+  refused, and a meeting with queued processing can't be held.
 - `api.ts`: `separateSpeakers(id, separateMic?)`. `fake.ts` mirrors it: it stores
   `meta.separate_mic` and, when on, splits the fake meeting's You lines into two `m` voices.
 - `types.ts`: `MeetingMeta.separate_mic?: boolean`.
@@ -204,5 +207,8 @@ Speakers tab's grouping and checkbox state.
   already blocks replay (014) and re-runs (020, 022). #50 (spec-011) makes new installs keep audio
   7 days by default; existing installs keep their saved setting until changed in Settings →
   Storage.
+- **The CLI and the app writing one meeting at the same moment** can overwrite each other's
+  `meta.json` change: the meta lock is per process. This predates 025 and applies to every
+  meeting write; nothing here makes it more likely.
 - **The notes prompt** loses the "You" labels when the option is on. Notes see names, or
   *Person N*, as for call voices.
