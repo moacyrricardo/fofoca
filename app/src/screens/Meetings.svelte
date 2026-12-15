@@ -1,6 +1,6 @@
 <script lang="ts">
-  import type { JobEvent, MeetingMeta } from "../lib/types";
-  import { JOB_STEPS } from "../lib/api";
+  import type { MeetingMeta, ProcessingEvent } from "../lib/types";
+  import { rowStatus } from "../lib/processing";
   import { minutes, when } from "../lib/format";
   import mascot from "../assets/mascot.jpg";
   import summaryIcon from "../assets/summary.png";
@@ -8,10 +8,12 @@
   import UpNext from "./UpNext.svelte";
   import LabelEditor from "./LabelEditor.svelte";
 
-  let { meetings, recording, jobs = {}, onimport, onopen, onstart, onresume, onsetup }: {
+  let { meetings, recording, processing = {}, onretry, onimport, onopen, onstart, onresume, onsetup }: {
     meetings: MeetingMeta[];
     recording: boolean;
-    jobs?: Record<string, JobEvent>;
+    /** Spec 028: each meeting's processing steps; a failed one gets Retry. */
+    processing?: Record<string, ProcessingEvent>;
+    onretry: (id: string, step: string) => void;
     onimport: () => void;
     onopen: (id: string) => void;
     onstart: (title: string, attendees?: string[], labels?: string[], calendarUid?: string | null) => void;
@@ -78,6 +80,8 @@
   {:else}
     <div class="list">
       {#each shown as m (m.id)}
+        {@const st = rowStatus(processing[m.id])}
+        <div class="rowwrap">
         <button class="item" onclick={() => onopen(m.id)}>
           <img class="ic" src={m.finished ? summaryIcon : transcriptionIcon} alt="" />
           <div class="txt">
@@ -86,15 +90,18 @@
             {#if m.labels?.length}<div class="rowlabels">{#each m.labels as l (l)}<span class="chip label">{l}</span>{/each}</div>{/if}
           </div>
           <div class="tail">
-            {#if jobs[m.id] && !["done", "failed"].includes(jobs[m.id].step)}
-              {@const j = jobs[m.id]}
-              <span class="chip gpu"><span class="spin sm"></span>{JOB_STEPS[j.step] ?? j.step}{["tracks", "transcribing"].includes(j.step) ? ` ${Math.round(j.progress * 100)}%` : ""}</span>
+            {#if st}
+              {#each st.parts as p (p.text)}
+                <span class="chip" class:gpu={st.kind === "running" && p.resource === "gpu"} class:cpu={st.kind === "running" && p.resource === "cpu"} class:bad={st.kind === "failed"}>{#if st.kind !== "failed"}<span class="spin sm"></span>{:else}✕{/if}{p.text}</span>
+              {/each}
             {:else}
               {#if m.imported_from}<span class="chip" title={m.imported_from}>⤓ Imported</span>{/if}
               {#if m.finished}<span class="chip ok">✓ Saved</span>{:else}<span class="chip">Unfinished</span>{/if}
             {/if}
           </div>
         </button>
+        {#if st?.retry}{@const step = st.retry}<button class="btn teal sm" onclick={() => onretry(m.id, step)}>Retry</button>{/if}
+        </div>
       {/each}
     </div>
   {/if}
@@ -109,7 +116,9 @@
   .start { display: flex; gap: 10px; margin-top: 14px; }
   .start input { flex: 1; max-width: 380px; }
   .list { display: flex; flex-direction: column; }
-  .item { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: 12px; cursor: pointer; border: 1px solid transparent; background: none; color: inherit; text-align: left; font-size: inherit; }
+  .rowwrap { display: flex; align-items: center; gap: 8px; }
+  .chip.bad { color: #ffd2d2; border-color: #a04848; background: #4a2626; }
+  .item { flex: 1; display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: 12px; cursor: pointer; border: 1px solid transparent; background: none; color: inherit; text-align: left; font-size: inherit; }
   .item:hover { background: var(--navy-2); border-color: var(--line); }
   .ic { width: 42px; height: 42px; border-radius: 11px; flex: none; }
   .txt { min-width: 0; }
