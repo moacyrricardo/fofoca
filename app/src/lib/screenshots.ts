@@ -98,44 +98,61 @@ export function effective(i: Pick<ShotItem, "choice" | "suggestion">, hasSuggest
 // ── The review draft (D7 A2) ─────────────────────────────────────────────────────────────
 // Keep, Leave out and Keep all change a draft held by the meeting page; nothing is written and
 // nothing is hidden until Done, which sends the whole draft in one write (D14). Entries are by
-// stable item id; an entry may be `null` (the saved choice cleared).
+// stable item id, each tied to the bytes it was made on (the item's sha256 then, D7); a choice may
+// be `null` (the saved choice cleared).
 
-export type Draft = Readonly<Record<number, ShotChoice | null>>;
+export interface DraftEntry { choice: ShotChoice | null; sha256: string }
+export type Draft = Readonly<Record<number, DraftEntry>>;
 
 /** The choice the review shows for a picture: the draft's, else the saved one. */
 export function draftChoice(i: Pick<ShotItem, "id" | "choice">, draft: Draft): ShotChoice | null {
-  return i.id in draft ? draft[i.id] : i.choice;
+  return i.id in draft ? draft[i.id].choice : i.choice;
 }
 
 /** The items as the review shows them (the draft applied), for the grid and the viewer. */
 export function withDraft<T extends ShotItem>(items: T[], draft: Draft): T[] {
-  return items.map((i) => (i.id in draft ? { ...i, choice: draft[i.id] } : i));
+  return items.map((i) => (i.id in draft ? { ...i, choice: draft[i.id].choice } : i));
+}
+
+/** One picture's draft choice, made on the bytes it's listed with now. */
+export function draftSet(draft: Draft, item: Pick<ShotItem, "id" | "sha256">, choice: ShotChoice | null): Draft {
+  return { ...draft, [item.id]: { choice, sha256: item.sha256 } };
 }
 
 /** Clicking Keep / Leave out in the review: the chosen one again clears it (A3). */
-export function draftChoose(draft: Draft, item: Pick<ShotItem, "id" | "choice">, clicked: ShotChoice): Draft {
-  return { ...draft, [item.id]: toggleChoice(draftChoice(item, draft), clicked) };
+export function draftChoose(draft: Draft, item: Pick<ShotItem, "id" | "choice" | "sha256">, clicked: ShotChoice): Draft {
+  return draftSet(draft, item, toggleChoice(draftChoice(item, draft), clicked));
 }
 
 /** Keep all: every picture Keep, in the draft. */
-export function draftKeepAll(items: Pick<ShotItem, "id">[]): Draft {
-  return Object.fromEntries(items.map((i) => [i.id, "keep" as ShotChoice]));
+export function draftKeepAll(items: Pick<ShotItem, "id" | "sha256">[]): Draft {
+  return Object.fromEntries(items.map((i) => [i.id, { choice: "keep" as ShotChoice, sha256: i.sha256 }]));
 }
 
-/** After the list was reloaded (a re-scan, a stale Done): keep the entries for pictures still listed. */
-export function draftAfterReload(draft: Draft, items: Pick<ShotItem, "id">[]): Draft {
-  const ids = new Set(items.map((i) => i.id));
-  return Object.fromEntries(Object.entries(draft).filter(([id]) => ids.has(Number(id))));
+/** After the list was reloaded (a re-scan, a stale Done): keep the edits for pictures still listed
+ *  **with the same bytes**; drop those for pictures that left or whose file changed (D7), and say
+ *  how many were dropped. */
+export function draftAfterReload(draft: Draft, items: Pick<ShotItem, "id" | "sha256">[]): { draft: Draft; dropped: number } {
+  const listed = new Map(items.map((i) => [i.id, i.sha256]));
+  const keep = Object.entries(draft).filter(([id, e]) => listed.get(Number(id)) === e.sha256);
+  return { draft: Object.fromEntries(keep), dropped: Object.keys(draft).length - keep.length };
 }
 
-/** What Done sends: only the pictures the draft changed. */
-export function draftEntries(draft: Draft): { item: number; choice: ShotChoice | null }[] {
-  return Object.entries(draft).map(([id, choice]) => ({ item: Number(id), choice }));
+/** The notice after a reload dropped draft edits (D7), or `null` when none were dropped. */
+export function reloadNotice(dropped: number): string | null {
+  if (dropped <= 0) return null;
+  const were = dropped === 1 ? "was" : "were";
+  return `The list changed. ${dropped} of your choices ${were} for pictures that changed or left and ${were} cleared — check them and press Done again.`;
+}
+
+/** What Done sends: only the pictures the draft changed, each with the bytes it was made on. */
+export function draftEntries(draft: Draft): { item: number; sha256: string; choice: ShotChoice | null }[] {
+  return Object.entries(draft).map(([id, e]) => ({ item: Number(id), sha256: e.sha256, choice: e.choice }));
 }
 
 /** Entries that differ from what's saved: "not applied yet". */
 export const draftPending = (items: Pick<ShotItem, "id" | "choice">[], draft: Draft): number =>
-  items.filter((i) => i.id in draft && draft[i.id] !== i.choice).length;
+  items.filter((i) => i.id in draft && draft[i.id].choice !== i.choice).length;
 
 export interface ReviewSummary { keep: number; out: number; open: number; text: string }
 

@@ -1,7 +1,7 @@
 // Run with `npm test`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bannerText, currentAt, draftAfterReload, draftChoice, draftChoose, draftEntries, draftKeepAll, draftPending, effectiveAfterDone, folderStatus, kept, label, lineAtOrAfter, placeInline, reviewSummary, sourceText, tabVisible, ticks, toggleChoice, viewerList, withDraft } from "./screenshots";
+import { bannerText, currentAt, draftAfterReload, draftChoice, draftChoose, draftEntries, draftKeepAll, draftPending, draftSet, reloadNotice, effectiveAfterDone, folderStatus, kept, label, lineAtOrAfter, placeInline, reviewSummary, sourceText, tabVisible, ticks, toggleChoice, viewerList, withDraft } from "./screenshots";
 import type { ShotItem, ShotSettings } from "./types";
 
 // An invented 32-minute meeting: one picture just before, three during, one left out, one just after.
@@ -112,10 +112,28 @@ test("the review is a draft: nothing hidden before Done, applied whole at Done (
   assert.equal(draftChoice(items[1], draft), null);
   draft = draftKeepAll(items);
   assert.deepEqual(effectiveAfterDone(items, draft, false).map((s) => s.choice), ["keep", "keep", "keep", "keep", "keep", "keep"]);
-  // Done sends only the draft's entries, by stable id
-  assert.deepEqual(draftEntries({ 3: "leave_out", 5: null }), [{ item: 3, choice: "leave_out" }, { item: 5, choice: null }]);
+  // Done sends only the draft's entries, by stable id, with the bytes each was made on
+  assert.deepEqual(draftEntries({ 3: { choice: "leave_out", sha256: "sha3" }, 5: { choice: null, sha256: "sha5" } }),
+    [{ item: 3, sha256: "sha3", choice: "leave_out" }, { item: 5, sha256: "sha5", choice: null }]);
   // after a reload (stale Done, a re-scan): entries for pictures still listed survive
-  assert.deepEqual(draftAfterReload({ 1: "leave_out", 4: "keep", 99: "keep" }, items), { 1: "leave_out", 4: "keep" });
+  const r = draftAfterReload({ 1: { choice: "leave_out", sha256: "sha1" }, 4: { choice: "keep", sha256: "sha4" }, 99: { choice: "keep", sha256: "x" } }, items);
+  assert.deepEqual(r, { draft: { 1: { choice: "leave_out", sha256: "sha1" }, 4: { choice: "keep", sha256: "sha4" } }, dropped: 1 });
+});
+
+test("a draft edit is tied to the bytes it was made on: a reload clears it for a replaced picture (D7)", () => {
+  // Keep on picture 1 and Leave out on picture 3, made on the bytes listed then
+  let draft = draftSet(draftChoose({}, items[1], "keep"), items[3], "leave_out");
+  assert.equal(draft[1].sha256, "sha1");
+  // a re-scan found other bytes in picture 1 (same id), picture 3 untouched
+  const reloaded = items.map((s) => (s.id === 1 ? { ...s, sha256: "sha1-new", replaced: true } : s));
+  const r = draftAfterReload(draft, reloaded);
+  assert.deepEqual(Object.keys(r.draft), ["3"], "the sibling's edit stays");
+  assert.equal(r.dropped, 1);
+  assert.equal(draftChoice(reloaded[1], r.draft), null, "the replaced picture shows no choice");
+  assert.match(reloadNotice(r.dropped)!, /^The list changed\. 1 of your choices was for pictures that changed or left and was cleared/);
+  assert.equal(reloadNotice(0), null);
+  draft = r.draft;
+  assert.deepEqual(draftEntries(draft), [{ item: 3, sha256: "sha3", choice: "leave_out" }]);
 });
 
 test("a replaced picture not chosen again is held back everywhere but the review grid (D16)", () => {

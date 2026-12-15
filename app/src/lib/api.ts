@@ -59,7 +59,7 @@ export const api = {
   /** One picture's choice, against the revision last loaded (D14): "stale: …" when it changed. */
   setScreenshotChoice: (id: string, item: number, choice: ShotChoice | null, revision: number) => call<ShotView>("set_screenshot_choice", { id, item, choice, revision }),
   /** Done (D7 A2): the review draft in one write. */
-  applyScreenshotReview: (id: string, revision: number, drafts: { item: number; choice: ShotChoice | null }[]) => call<ShotView>("apply_screenshot_review", { id, revision, drafts }),
+  applyScreenshotReview: (id: string, revision: number, drafts: { item: number; sha256: string; choice: ShotChoice | null }[]) => call<ShotView>("apply_screenshot_review", { id, revision, drafts }),
   screenshotSettings: () => call<ShotSettings>("screenshot_settings"),
   setScreenshotSettings: (enabled: boolean, dir: string) => call<ShotSettings>("set_screenshot_settings", { enabled, dir }),
   activeSession: () => call<MeetingMeta | null>("active_session"),
