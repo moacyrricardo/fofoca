@@ -126,12 +126,16 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
     with the faint hint "for a meeting in a room" (the `.keep` checkbox style). Changing it runs
     separation at once, with the button's *Separating voices…* state. It's hidden when the meeting
     has no `mic.wav` (imports) and disabled under the same conditions as *Separate again*.
+  - Once the audio is deleted (retention, spec 011) it stays visible but **disabled**, with the
+    reason under it: "The audio of this meeting was deleted, so the mic can't be separated. To keep
+    audio longer, change Settings → Storage." If the option was already on, it can still be
+    unticked (turning off needs no audio).
   - Turning it **off** when any mic voice has a name asks first, inline, like *Delete audio now*:
     "Names given to voices on the mic will be cleared. Stop separating the mic? Stop · Cancel".
   - When it's on, the voices are grouped under **🎧 On the call** and **🎙 On the mic**. A group
     with no voices says so in one faint line ("No voices on the call track.").
-  - When it's off and the call track has no voices, the empty state adds: "In a room with several
-    people? Separate the voices on the mic too."
+  - When it's off, the call track has no voices and the audio is still stored, the empty state
+    adds: "In a room with several people? Separate the voices on the mic too."
   - The toast names both counts: "Found 2 voices on the call and 3 on the mic."
 - Grouping, labels and button states go in `app/src/lib/*.ts` with tests, not in the `.svelte`
   file.
@@ -172,7 +176,10 @@ Speakers tab's grouping and checkbox state.
    with the mic separated again.
 6. **UI (browser preview, fake backend):** the checkbox separates the mic, the groups and the
    *Person N* numbering appear, and turning it off asks first when a mic voice has a name.
-7. All checks pass (`cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets`,
+7. **Default retention:** with `[audio]` at its default and the after-call steps done, the meeting's
+   audio is deleted; `diarize <id> --mic` is refused and saves nothing, and the Speakers tab shows
+   the checkbox disabled with the reason (preview: *Delete audio now*, then the Speakers tab).
+8. All checks pass (`cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets`,
    `npm run check`, `npm test`, `npm run build`).
 
 ## Known Gaps
@@ -324,6 +331,20 @@ found three more, all reproduced and fixed with a test each:
   cross-process gap in Known Gaps.
 - **Measured:** `cargo test -p fofoca-core` 101 passed (5 ignored); clippy clean; `npm run check`
   clean; `npm test` 33 passed; build OK.
+
+### Spec review follow-up (#47 S1, 2026-12-15)
+
+- **The deleted-audio state, written down and in the mock.** The Dec 9 fixes built it (disabled
+  checkbox, reason, no "in a room?" hint) but the spec described it only in Known Gaps. Step 2 UI
+  now describes it, the mock has an "audio already deleted" scenario, and acceptance 7 runs under
+  the default retention.
+- **Acceptance 7, measured:** in a scratch data folder with no config file (default `[audio]`,
+  `AfterProcessing`), a finished, processed meeting with invented lines and placeholder audio:
+  `fofoca-cli retention` deleted both tracks; `diarize <id> --mic` exited 1 with "the mic audio is
+  no longer stored" and left `meta.json` without `separate_mic`. In the browser preview (fake
+  backend), *Delete audio now* then the Speakers tab: checkbox shown and disabled, the reason shown,
+  the "in a room?" hint hidden.
+- The mock's new scenario was only syntax-checked; it wasn't rendered.
 
 ### Not verified yet
 
