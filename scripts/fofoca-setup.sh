@@ -27,6 +27,16 @@ done
 need() { command -v "$1" >/dev/null || { echo "missing: $1 ($2)" >&2; exit 1; }; }
 need curl "sudo apt install curl"
 
+# Replay plays the recordings through WebKitGTK's GStreamer: base + good play the audio, and
+# WebKit also asks for elements from plugins-bad (fakevideosink). Warn, don't stop: the
+# AppImage bundles the plugins it was built with.
+if command -v gst-inspect-1.0 >/dev/null; then
+  for el in appsink autoaudiosink wavparse fakevideosink; do
+    gst-inspect-1.0 "$el" >/dev/null 2>&1 || echo "warning: GStreamer element $el is missing (for replay):" \
+      "sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad" >&2
+  done
+fi
+
 # get <url> <dest> <exact size in bytes>
 get() {
   local url=$1 dest=$2 size=$3

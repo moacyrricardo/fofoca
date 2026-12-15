@@ -134,9 +134,10 @@ steps.
 
 1. Install the system pieces (Debian/Ubuntu names):
    ```bash
-   sudo apt install pipewire-bin mesa-vulkan-drivers libwebkit2gtk-4.1-0
+   sudo apt install pipewire-bin mesa-vulkan-drivers libwebkit2gtk-4.1-0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
    ```
-   With an NVIDIA GPU, use the NVIDIA driver, which includes Vulkan.
+   With an NVIDIA GPU, use the NVIDIA driver, which includes Vulkan. The GStreamer plugins play
+   meetings back (replay); the AppImage bundles them, the .deb and a plain build use the system's.
 2. Download the models and engines with [`scripts/fofoca-setup.sh`](scripts/fofoca-setup.sh)
    (also attached to each release):
    ```bash
