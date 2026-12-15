@@ -79,9 +79,16 @@ What this showed:
    **Merge when behind**: when more than `backlog_s` = **10 s** of audio is queued, the worker joins
    the next slice with following queued slices **of the same track**, contiguous with gaps ≤ 3 s and
    ≤ 28 s in total. (10 s was measured better than 20 s: same Whisper time, much lower delay.)
-5. **Packing like 020.** A merged request carries only the slices' speech, joined the way 020's
-   `pack` joins spans (short joints, not the real gaps), mapped back with 020's `Window`/`Piece`
-   logic. Long silent gaps don't count toward the 28 s.
+5. **Packing like 020, for every request.** A request, single slice or merged, carries only the
+   slices' **speech spans**, joined the way 020's `pack` joins spans (short joints, not the real
+   gaps), and is mapped back with 020's `Window`/`Piece` logic. So:
+   - a slice's inner pauses are **not** sent as audio. A call slice held open across a short You
+     turn has a joint there, and `map_segment` splits a line that crosses a joint, so no Call line
+     spans the You turn;
+   - a held "uhum" that joins a turn up to `hold_s` later is one more span, not `hold_s` of
+     silence;
+   - **the 28 s counts packed audio** (spans + joints). "Gaps ≤ 3 s" in Decision 4 is measured
+     between one slice's last span end and the next slice's first span start, in track time.
 6. **Lines are placed by start time**, as 018 Decision 4 specifies. Live lines are appended to
    **`transcript.jsonl`** in arrival order, and these readers stable-sort by start on read:
    `Store::load`, `Store::live_transcript`, `Store::source_transcript`, `Store::base_transcript`.
@@ -106,7 +113,18 @@ What this showed:
 ### 1. Slicer (`slicer.rs`, streaming spans in `audio/speech.rs`)
 
 ```rust
-pub struct Slice { pub track: Track, pub start_s: f64, pub end_s: f64, pub samples: Vec<i16> }
+pub struct Slice {
+    pub track: Track,
+    pub start_s: f64, pub end_s: f64,   // track time of the slice
+    pub samples: Vec<i16>,              // start_s..end_s, contiguous
+    pub spans: Vec<Span>,               // speech spans in `samples` (Decision 2), never empty
+}
+/// What the worker sends: one track, one or more slices, packed with 020's `pack`.
+pub struct Request {
+    pub track: Track,
+    pub window: Window,      // 020's packed audio (spans + joints, ≤ 28 s) and its pieces
+    pub slices: Vec<(f64, f64)>, // the (start_s, end_s) of the slices it covers, for the queue
+}
 pub struct SlicerConfig { pub min_s: f64, pub max_s: f64, pub hold_s: f64, pub pause_ms: u32 }
 impl Slicer {
     pub fn new(track: Track, cfg: SlicerConfig) -> Self;
@@ -147,6 +165,9 @@ impl SliceQueue {
 - Tests (Whisper as a closure): earliest-start-first; a later-finishing, earlier-starting call slice
   still lands in place; merging only above `backlog_s` and only within one track; merged gaps and
   total respected; mapping back across joints; a due summary runs before the next request.
+  Plus: a single slice with an inner 2 s pause is sent packed (shorter than the slice), and a line
+  across that joint comes back as two lines; the 28 s limit counts packed audio, so three 12 s
+  slices with long gaps merge into ≤ 28 s of audio, not 36 s.
 
 ### 3. Order (`store.rs`, UI)
 
