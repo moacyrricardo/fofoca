@@ -368,7 +368,10 @@ read, plus the PNG header's text keys; no picture was opened.
   - `apply_review(list, revision, drafts: {id → choice}, now) -> Result<(), Stale|NoSuchPicture>`:
     D7 A2 in one step.
   - `set_choice(list, revision, id, choice)`: the same errors.
-  - `kept(list)`: items whose effective choice isn't leave-out (unreviewed counts as kept).
+  - `kept(list)`: items not left out **and not held back** (D16: `choice` unset with `replaced_at`
+    set). A brand-new unreviewed picture counts as kept (A2); a replaced one doesn't. The
+    transcript, the replay panel, the ticks and export all use this one predicate (the UI's
+    `kept()` mirrors it). Only the review grid and its viewer list held-back items.
   - `read_verified(item) -> Result<Vec<u8>, Refused>`: D16, used by both media and export.
 - **`screenshots.json`** (meeting folder):
 
@@ -390,9 +393,14 @@ read, plus the PNG header's text keys; no picture was opened.
   - Paths are stored with `~` collapsed (as `config.rs` does for the export folder).
   - No image data and no thumbnails. The only content-derived field is the sha256 (D16).
   - A version-1 file (from a pre-release build) is upgraded on its first locked write: ids are
-    assigned in list order and the fingerprints computed. Any item whose file can't be
-    fingerprinted keeps its row with `fingerprint: null`. It isn't served or exported until a scan
-    fingerprints it, and it then goes back to review.
+    assigned in list order and the fingerprints computed. A v1 choice was never tied to bytes, so
+    at the **first fingerprint**:
+    - **Leave out** stays. It authorizes nothing.
+    - **Keep**, or no choice: the choice is cleared and `replaced_at` is set, so the row is **held
+      back** until it's chosen again on the bytes just fingerprinted.
+    - **A file that can't be fingerprinted yet** keeps its row with `fingerprint: null` and its v1
+      choice. It's never served, exported or counted as kept. When a later scan fingerprints it,
+      the rules above apply then.
 - **`model.rs`**: `MeetingMeta.ended_at: Option<String>`.
 - **`session.rs`** (D4, D17):
   - `Command::Stop { at }`, `Pause { at }` and `Resume { at }` carry the press time;
@@ -421,9 +429,13 @@ read, plus the PNG header's text keys; no picture was opened.
 
 ### Tauri (`app/src-tauri`)
 
-- `meeting_screenshots(id) -> ShotView { revision, items: [{ id, url, taken_at, at_s, place,
-  source, choice, suggestion }], reviewed: bool, pending: usize, scan: "complete" | "incomplete" |
-  "off" }`.
+- `meeting_screenshots(id) -> ShotView { revision, items: [{ id, url, sha256, taken_at, at_s,
+  place, source, choice, suggestion, replaced }], reviewed: bool, pending: usize, scan: "complete" |
+  "incomplete" | "off" }`.
+  - `replaced` is true while the item is held back (D16). The UI hides it everywhere but the review
+    grid and its viewer, which label it "Changed since your review".
+  - `url` names the listed bytes (it ends in their sha256), so an older view can't load replacement
+    bytes. `sha256` is the same value, for the draft (D7).
   - It re-scans and merges first (D5), only when the setting (read now) is on and the meeting isn't
     recording.
   - Errors are typed: `stale` and `no_such_picture` (D14).
