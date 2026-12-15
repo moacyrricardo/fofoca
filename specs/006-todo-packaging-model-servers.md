@@ -36,3 +36,17 @@ Users need a single install that works.
 ## Known Gaps
 
 - No auto-update in the first release.
+
+## Notes
+
+- **GStreamer in the AppImage (2026-12-15, fix under spec 014):** WebKitGTK plays replay audio
+  through GStreamer, so the AppImage must bundle GStreamer's plugins, not only its libraries.
+  `tauri.conf.json` sets `bundle.linux.appimage.bundleMediaFramework: true`.
+  - The build machine needs `patchelf` and the plugins it should ship: `gstreamer1.0-plugins-base`,
+    `-good`, and `-bad` for the `fakevideosink` WebKit asks for.
+  - This took the AppImage from 98.3 MB to 169.0 MB, because every installed plugin is copied.
+  - The CI image in this spec has to install them too, and its smoke test should check one
+    element with the AppImage's own GStreamer.
+  - The `.deb` *recommends* `gstreamer1.0-plugins-bad`; WebKit's own package already depends on
+    base and good.
+
