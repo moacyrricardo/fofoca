@@ -326,8 +326,26 @@ impl Work {
 #[derive(Default)]
 struct State {
     work: Vec<Work>,
+    /// Meetings held by a run outside the queue ([`Scheduler::hold`]).
+    held: std::collections::HashSet<String>,
     live: Option<LiveLane>,
     stopping: bool,
+}
+
+/// Why a graph or a run outside the queue is refused: something else holds the meeting.
+pub const BUSY: &str = "this meeting is already being processed — try again when it finishes";
+
+/// A meeting held by [`Scheduler::hold`]; released when dropped, also when the run fails or panics.
+pub struct Hold {
+    inner: Arc<Inner>,
+    id: String,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).held.remove(&self.id);
+        self.inner.changed.notify_all();
+    }
 }
 
 type Job = Box<dyn FnOnce(&Models) + Send>;
@@ -424,6 +442,7 @@ impl Scheduler {
         let cfg = (self.inner.cfg)();
         let mut st = self.inner.state.lock().unwrap();
         anyhow::ensure!(!st.work.iter().any(|w| w.id == id), "processing already queued for this meeting");
+        anyhow::ensure!(!st.held.contains(id), BUSY);
         let has = |list: &[String], s: Step| list.iter().any(|x| x == s.id());
         let slots = Step::ALL
             .into_iter()
@@ -515,9 +534,20 @@ impl Scheduler {
         }
     }
 
-    /// The meeting has steps queued, running or failed here.
+    /// The meeting has steps queued, running or failed here, or a run outside the queue holds it.
     pub fn is_pending(&self, id: &str) -> bool {
-        self.inner.state.lock().unwrap().work.iter().any(|w| w.id == id)
+        let st = self.inner.state.lock().unwrap();
+        st.held.contains(id) || st.work.iter().any(|w| w.id == id)
+    }
+
+    /// Hold a meeting for a run outside the queue, such as separating its speakers again from
+    /// the Speakers tab (spec 025). A held meeting counts as pending: no graph is queued for it and
+    /// no other run can hold it until the [`Hold`] is dropped, and a meeting with steps here can't
+    /// be held. So two runs never read a meeting's choices and write their results over each other.
+    pub fn hold(&self, id: &str) -> Result<Hold> {
+        let mut st = self.inner.state.lock().unwrap();
+        anyhow::ensure!(!st.work.iter().any(|w| w.id == id) && st.held.insert(id.to_owned()), BUSY);
+        Ok(Hold { inner: self.inner.clone(), id: id.to_owned() })
     }
 
     /// Meetings still being processed (the quit dialog's count).
@@ -1042,6 +1072,29 @@ mod runner_tests {
         until("both processed", || env.meta(&a).queued.is_empty() && env.meta(&b).queued.is_empty());
         let gpu: Vec<(String, Step)> = env.fake.started.lock().unwrap().iter().filter(|(_, st)| matches!(st, TrackCall | Notes)).cloned().collect();
         assert_eq!(gpu.first(), Some(&(a.clone(), Notes)), "the retry goes before the older meeting's GPU steps");
+    }
+
+    /// Spec 025 review (S5), on the scheduler: a second speakers run on a meeting, or a graph,
+    /// must not overlap the first and write over its result.
+    #[test]
+    fn a_held_meeting_takes_no_second_run_and_no_graph_until_released() {
+        let env = Env::new("hold");
+        let s = env.start();
+        let held = env.meeting(&[Retention], "2026-11-20T10:00:00-03:00");
+        let hold = s.hold(&held).unwrap();
+        assert!(s.is_pending(&held));
+        assert_eq!(s.hold(&held).err().expect("a second run on a held meeting is refused").to_string(), BUSY);
+        assert!(s.enqueue(&held, Class::User).is_err(), "no graph is queued for a held meeting");
+        drop(hold);
+        assert!(!s.is_pending(&held), "released when the run ends");
+
+        env.block(&[Retention]);
+        let busy = env.meeting(&[Retention], "2026-11-20T11:00:00-03:00");
+        s.enqueue(&busy, Class::User).unwrap();
+        assert!(s.hold(&busy).is_err(), "a meeting with steps can't be held");
+        env.release();
+        until("processed", || !s.is_pending(&busy));
+        drop(s.hold(&busy).unwrap()); // and can be held again
     }
 
     #[test]

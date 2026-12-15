@@ -290,26 +290,38 @@ fn action(app: &AppHandle, id: &str) -> CmdResult<()> {
         }
         "quit" => {
             let slot = state.session.lock().unwrap();
-            let Some(session) = slot.as_ref() else {
-                drop(slot);
-                app.exit(0);
-                return Ok(());
+            // Spec 028: quitting never waits for processing; the dialog says what continues later.
+            let processing = state.scheduler.pending_count();
+            let meeting_id = match slot.as_ref() {
+                None if processing == 0 => {
+                    drop(slot);
+                    app.exit(0);
+                    return Ok(());
+                }
+                // A previous Stop has already committed to saving this meeting.
+                Some(_) if mode == Mode::Processing => {
+                    state.quit_after_save.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                session => session.map(|s| s.meeting.id.clone()),
             };
-            // A previous Stop has already committed to saving this meeting.
-            if mode == Mode::Processing {
-                state.quit_after_save.store(true, Ordering::Relaxed);
-                return Ok(());
-            }
-            let id = session.meeting.id.clone();
             drop(slot);
             let main = main_window(app)?;
             show_window(&main)?;
             refresh_window(app);
-            main.emit("quit-requested", id).map_err(err)?;
+            main.emit("quit-requested", QuitRequest { meeting_id, processing }).map_err(err)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+/// What the quit dialog asks about: the recording (if one runs) and the meetings still being
+/// processed, which continue the next time the app opens.
+#[derive(serde::Serialize, Clone)]
+struct QuitRequest {
+    meeting_id: Option<String>,
+    processing: usize,
 }
 
 #[tauri::command]
