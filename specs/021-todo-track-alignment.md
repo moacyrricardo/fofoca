@@ -124,8 +124,13 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - `gaps() -> Vec<(f64, f64)>`.
   - `Store::time_maps(id) -> TrackMaps { mic, call }` reads `timing.json`, or returns identity
     maps when it's absent.
-- **`duration_s`:** the meeting time of the last sample of the later-ending track, instead of
-  `offset_s`. `Pause.at_s` is in meeting time too.
+- **Pauses count in meeting time.** Meeting time is the clock, so a pause is a stretch of meeting
+  time with no samples on either track. `Pause.at_s` is in meeting time.
+  - **`duration_s` keeps its meaning, "recorded time":** the meeting time of the later-ending
+    track's last sample, minus the pauses (`from`→`to`). Lists and exports show the same length as
+    today.
+  - Only the timeline itself (line times, the player, the lane) spans the pauses, and replay skips
+    them (§3).
 
 ### 2. Transcript in meeting time
 
@@ -201,6 +206,12 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - steady reads give only periodic anchors;
   - a 2 s stall gives a bracketing pair;
   - discarded (paused) reads add no samples, so the pause is a gap.
+- **Combined case (unit):** a call track starting 85 ms after the mic, a mic that loses 3 s at
+  minute 2 and 7 s at minute 9, and two pauses (minute 4 for 30 s, minute 12 for 60 s), all in one
+  synthetic recording. Each `to_file`/`to_meeting` lands within 0.1 s of the truth. Lines from both
+  tracks merge in true order across both pauses and both drops. `duration_s` equals recorded time
+  without the pauses. Replay's targets put both tracks within 0.08 s of each other, except inside
+  the mic's drops, where the mic is paused.
 - **`timing.json`:** round-trip; a missing file gives identity maps.
 - **Join:** two tracks where the mic lost 5 s at minute 1. After mapping, `merge_tracks` orders
   You/Call lines by real time; before mapping, the same input misorders them. Also: speaker turns
