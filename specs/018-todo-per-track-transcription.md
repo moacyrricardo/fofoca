@@ -81,12 +81,24 @@ Findings that shape this spec:
    tracks. Live per-track only improves what's shown during the call and in `transcript.live.jsonl`.
    With live already per-track, whether 020's rebuild stays on by default is revisited when this
    ships, not here.
-6. **Acceptance: the live cost must fit on the MX230.** On the 10:38 call (read in place, counts
-   only), at the Balanced profile with the automatic summary running, **Whisper busy ≤ 1.0×** and a
+6. **Acceptance: the live cost must fit on the MX230, in every layout and pace it applies to.**
+   Decision 1 removes the mixed path everywhere, so the gate covers the configurations users run,
+   not one. These must each pass, on the MX230:
+   - layout `swap` at Balanced and at Fast;
+   - layout `gpu_transcript` at Balanced (Whisper on the GPU, notes on the CPU);
+   - live Whisper on the CPU (`live_device = cpu`, as in layout `cpu` or `gpu_summary`) at
+     Balanced.
+
+   Light sends fewer, longer requests than Balanced and isn't gated separately.
+   **GPU memory is unchanged:** live per-track uses the same single Whisper server and model as
+   the mixed path, one request at a time, so no layout's VRAM budget (015) moves.
+
+   For each configuration, on the 10:38 call (read in place, counts only), **Whisper busy ≤ 1.0×** and a
    **bounded backlog**: the backlog may rise but returns below 30 s at least once every 5 minutes,
    and the text is done ≤ 30 s after the audio ends. The median delay must not be worse than mixed
    by more than 10 s. Labels: at least as many You lines as mixed (19) and no Call line spanning a
-   You turn of ≥ 2 s. **If 019's design can't meet ≤ 1.0×, this spec isn't shipped.** It goes back
+   You turn of ≥ 2 s. **If 019's design can't meet ≤ 1.0× in any one of the gated configurations, this spec isn't
+   shipped.** It goes back
    to a decision instead of landing a live path that falls behind.
 7. **Out of scope:** echo removal (020's Known Gaps apply live too, and echo work gets its own spec),
    track alignment (021), and speaker separation live (003 stays after-call only).
