@@ -147,7 +147,9 @@ pub fn run_track(store: &Store, cfg: &Config, id: &str, track: Track, ctx: &Step
     Ok(Outcome::Done(None))
 }
 
-fn remove_track_files(store: &Store, id: &str) {
+/// Remove the per-track files once the `merge` outcome is recorded (never before: a merge cut
+/// between the two removals would find one track and publish half a transcript).
+pub(super) fn remove_track_files(store: &Store, id: &str) {
     for name in [TRACK_CALL_FILE, TRACK_YOU_FILE] {
         let _ = std::fs::remove_file(store.dir(id).join(name));
     }
@@ -155,19 +157,28 @@ fn remove_track_files(store: &Store, id: &str) {
 
 /// The `merge` step: both track files become `transcript.tracks.jsonl` and the saved transcript
 /// (the live one is kept aside). Old notes are dropped: they cite the transcript that's gone.
+/// The track files stay until the outcome is recorded ([`super::record_outcome`] removes them),
+/// so a merge cut short and run again gives the same transcript. A track step recorded as done
+/// in this graph must have left its file: a missing one fails the merge instead of publishing
+/// the other track alone.
 pub fn run_merge(store: &Store, id: &str) -> Result<Outcome> {
     if let Some(why) = tracks_skip_reason(store, id)? {
-        remove_track_files(store, id);
         return Ok(Outcome::Skipped(why));
     }
+    let meta = store.load(id)?.meta;
+    let in_graph = meta.queued.iter().any(|q| q == Step::Merge.id());
     let you = store.segments_file(id, TRACK_YOU_FILE)?;
     let call = store.segments_file(id, TRACK_CALL_FILE)?;
+    for (step, file, what) in [(Step::TrackCall, &call, "call"), (Step::TrackYou, &you, "mic")] {
+        if in_graph && file.is_none() && meta.steps_done.iter().any(|s| s == step.id()) {
+            anyhow::bail!("the {what} track's transcript is missing — retranscribe the meeting");
+        }
+    }
     if you.is_none() && call.is_none() {
         return Ok(Outcome::Skipped("no track was transcribed — the live transcript is kept".into()));
     }
     let merged = merge_tracks(you.unwrap_or_default(), call.unwrap_or_default());
     if merged.is_empty() && !store.load(id)?.segments.is_empty() {
-        remove_track_files(store, id);
         return Ok(Outcome::Skipped("transcribing each track found no speech — the live transcript is kept".into()));
     }
     store.keep_live(id)?;
@@ -175,7 +186,6 @@ pub fn run_merge(store: &Store, id: &str) -> Result<Outcome> {
     store.replace_transcript(id, &merged)?;
     store.update_meta(id, |m| m.transcript_source = None)?;
     store.clear_transcript_results(id)?;
-    remove_track_files(store, id);
     Ok(Outcome::Done(None))
 }
 
@@ -216,9 +226,8 @@ pub fn transcribe_tracks(store: &Store, cfg: &Config, id: &str, client: Option<&
             }
         })
     })();
-    if result.is_err() {
-        remove_track_files(store, id);
-    }
+    // No graph records this merge: its outcome is final here, whatever it was.
+    remove_track_files(store, id);
     result
 }
 
@@ -342,11 +351,53 @@ mod tests {
             f.store.save_segments_file(&f.id, TRACK_YOU_FILE, &you).unwrap();
             f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).unwrap();
             assert_eq!(run_merge(&f.store, &f.id).unwrap(), Outcome::Done(None));
+            super::super::record_outcome(&f.store, &f.id, Step::Merge, &Outcome::Done(None)).unwrap();
             assert!(!f.store.dir(&f.id).join(TRACK_YOU_FILE).exists() && !f.store.dir(&f.id).join(TRACK_CALL_FILE).exists());
             results.push(f.store.load(&f.id).unwrap().segments);
         }
         assert_eq!(results[0], merge_tracks(you, call));
         assert_eq!(results[0], results[1], "a re-run gives the same transcript");
+    }
+
+    /// A restart between the merge's writes and its recorded outcome runs the merge again: it
+    /// must publish both tracks again, never one of them alone (#54 review, S1).
+    #[test]
+    fn a_merge_cut_before_its_outcome_publishes_both_tracks_on_restart() {
+        use super::super::{queue_graph, record_outcome};
+        let f = Fixture::new(true, false, &["mic.wav", "system.wav"]);
+        let you = vec![line(0.5, 1., Track::You)];
+        let call = vec![line(0.2, 0.8, Track::Call)];
+        let graph = [Step::TrackCall, Step::TrackYou, Step::Merge, Step::Retention];
+        queue_graph(&f.store, &f.id, &graph, |m| m.finished = true).unwrap();
+        f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).unwrap();
+        record_outcome(&f.store, &f.id, Step::TrackCall, &Outcome::Done(None)).unwrap();
+        f.store.save_segments_file(&f.id, TRACK_YOU_FILE, &you).unwrap();
+        record_outcome(&f.store, &f.id, Step::TrackYou, &Outcome::Done(None)).unwrap();
+        let both = merge_tracks(you.clone(), call.clone());
+
+        // Interruption 1: the merge wrote everything, then the app quit before the outcome.
+        assert_eq!(run_merge(&f.store, &f.id).unwrap(), Outcome::Done(None));
+        assert!(f.store.dir(&f.id).join(TRACK_CALL_FILE).exists(), "inputs stay until the outcome is recorded");
+        assert_eq!(run_merge(&f.store, &f.id).unwrap(), Outcome::Done(None), "the restart merges again");
+        assert_eq!(f.store.load(&f.id).unwrap().segments, both);
+
+        // Interruption 2: a track file of a recorded track step is gone (one track left).
+        std::fs::remove_file(f.store.dir(&f.id).join(TRACK_CALL_FILE)).unwrap();
+        let err = run_merge(&f.store, &f.id).unwrap_err().to_string();
+        assert!(err.contains("call track"), "{err}");
+        assert_eq!(f.store.load(&f.id).unwrap().segments, both, "the saved transcript keeps both tracks");
+        // ...and both gone: still a failure, not a skip that leaves the meeting half processed.
+        std::fs::remove_file(f.store.dir(&f.id).join(TRACK_YOU_FILE)).unwrap();
+        assert!(run_merge(&f.store, &f.id).is_err());
+        assert!(f.store.load(&f.id).unwrap().meta.queued.iter().any(|q| q == "merge"));
+
+        // Recorded: the inputs go, and only then.
+        f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).unwrap();
+        f.store.save_segments_file(&f.id, TRACK_YOU_FILE, &you).unwrap();
+        let outcome = run_merge(&f.store, &f.id).unwrap();
+        record_outcome(&f.store, &f.id, Step::Merge, &outcome).unwrap();
+        assert!(!f.store.dir(&f.id).join(TRACK_CALL_FILE).exists() && !f.store.dir(&f.id).join(TRACK_YOU_FILE).exists());
+        assert_eq!(f.store.load(&f.id).unwrap().segments, both);
     }
 
     #[test]

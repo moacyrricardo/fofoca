@@ -318,6 +318,14 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
 - `pipeline::transcribe_tracks` has no production caller left. It stays as the inline
   composition that spec 020's regression tests exercise.
 
+### Review fixes (PR #54)
+- **S1, a restart could publish one track alone.** `merge` removed the call track's file before
+  the mic track's and before its outcome was recorded, so a quit in between re-ran `merge` on the
+  mic track only, reported success, and let retention delete the audio. The per-track files now
+  stay until `record_outcome` has written the merge's outcome, and a merge that finds no file for
+  a track step recorded as done fails instead of publishing the other track
+  (`a_merge_cut_before_its_outcome_publishes_both_tracks_on_restart`).
+
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
 1. the rename on its own;

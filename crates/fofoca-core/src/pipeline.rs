@@ -181,8 +181,17 @@ pub fn queued_steps(meta: &MeetingMeta) -> Vec<Step> {
     Step::ALL.into_iter().filter(|s| meta.queued.iter().any(|q| q == s.id())).collect()
 }
 
-/// Move a step that ended from `queued` to `steps_done` or `skipped`, in one write.
+/// Move a step that ended from `queued` to `steps_done` or `skipped`, in one write. Inputs a
+/// step only consumes (the merge's per-track files) are removed after that write, never before.
 pub fn record_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Result<MeetingMeta> {
+    let meta = write_outcome(store, id, step, outcome)?;
+    if step == Step::Merge {
+        tracks::remove_track_files(store, id);
+    }
+    Ok(meta)
+}
+
+fn write_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Result<MeetingMeta> {
     let sid = step.id().to_string();
     store.update_meta(id, |m| {
         m.queued.retain(|q| *q != sid);
