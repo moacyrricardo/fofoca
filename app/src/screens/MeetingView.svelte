@@ -2,8 +2,8 @@
   import { api, preview } from "../lib/api";
   import { onDestroy, tick } from "svelte";
   import { markdown, minutes, mmss, pausesBefore, speakerColor, speakerName, when } from "../lib/format";
-  import type { JobEvent, Meeting } from "../lib/types";
-  import { JOB_STEPS } from "../lib/api";
+  import type { Meeting, ProcessingEvent } from "../lib/types";
+  import { isActive, isFinished, percent, stepTitle } from "../lib/processing";
   import summaryIcon from "../assets/summary.png";
   import transcriptionIcon from "../assets/transcription.png";
   import LabelEditor from "./LabelEditor.svelte";
@@ -13,14 +13,18 @@
   import { load as loadAudio, play, player, seek, skip, toggle, unload as unloadAudio } from "../lib/player.svelte";
   import { lineAt, wordAt, wordTimes } from "../lib/replay";
 
-  let { id, job, recording, onback, notify, initialTab, backLabel = "Meetings" }: {
-    id: string; recording: boolean; job?: JobEvent; onback: () => void; notify: (t: string, e?: boolean) => void;
+  let { id, processing: event, recording, onback, notify, initialTab, backLabel = "Meetings" }: {
+    id: string; recording: boolean; processing?: ProcessingEvent; onback: () => void; notify: (t: string, e?: boolean) => void;
     /** Open on this tab (spec 016: a task opens its meeting on Tasks). */
     initialTab?: "tasks"; backLabel?: string;
   } = $props();
-  const processing = $derived(!!job && !["done", "failed"].includes(job.step));
-
-  const jobFinished = $derived(job?.step === "done" || job?.step === "failed");
+  // Spec 028: steps of this meeting still queued, running, or failed.
+  const processing = $derived(isActive(event));
+  const jobFinished = $derived(!!event && isFinished(event));
+  const runningText = $derived(
+    event?.steps.filter((s) => s.state === "running").map((s) => [stepTitle(s.id), percent(s)].filter(Boolean).join(" · ")).join(", ") ||
+      (event?.steps.some((s) => s.state === "failed") ? "A step failed — Retry it from the meeting list" : "Queued"),
+  );
   let requesting = $state(false);
   async function retranscribe() {
     requesting = true;
@@ -235,9 +239,9 @@
     {#if meeting.meta.attendees?.length}
       <div class="faint small">Invited: {meeting.meta.attendees.join(", ")}</div>
     {/if}
-    {#if processing && job}
+    {#if processing}
       <div class="card importing"><span class="spin"></span><div><b>Processing recording</b>
-        <div class="faint small">{JOB_STEPS[job.step] ?? job.step}{["tracks", "transcribing"].includes(job.step) ? ` · ${Math.round(job.progress * 100)}%` : ""}. Recording a meeting pauses this job.</div></div></div>
+        <div class="faint small">{runningText}. A new recording comes first: steps that need the GPU or the processor wait for it.</div></div></div>
     {:else if meeting.meta.imported_from}
       <div class="faint small">⤓ Imported from {meeting.meta.imported_from}</div>
     {/if}

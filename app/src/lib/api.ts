@@ -1,7 +1,7 @@
 // Backend bridge. Inside Tauri it calls the Rust commands; in a plain browser (`npm run dev`
 // without Tauri) it falls back to a scripted fake so the UI can be developed and screenshotted.
 
-import type { AudioConfig, DownloadEvent, ExportEvent, ExportOptions, ExportPlan, TaskItem, ModelSetting, ModelsView, Workflow, WorkflowView, JobEvent, StorageView, CalendarSettings, CalendarSource, ConfigView, LabelCount, Meeting, MeetingMeta, SessionEvent, Upcoming } from "./types";
+import type { AudioConfig, DownloadEvent, ExportEvent, ExportOptions, ExportPlan, TaskItem, ModelSetting, ModelsView, Workflow, WorkflowView, ProcessingEvent, QuitRequest, StorageView, CalendarSettings, CalendarSource, ConfigView, LabelCount, Meeting, MeetingMeta, SessionEvent, Upcoming } from "./types";
 import * as fake from "./fake";
 import type { TrackUrls } from "./player.svelte";
 
@@ -23,6 +23,12 @@ export const api = {
   tasks: () => call<TaskItem[]>("list_tasks"),
   renameSpeaker: (id: string, speaker: string, name: string) => call<Meeting>("rename_speaker", { id, speaker, name }),
   retranscribe: (id: string) => call<void>("retranscribe", { id }),
+  /** Spec 028: run a failed step again, first. */
+  retryStep: (id: string, step: string) => call<void>("retry_step", { id, step }),
+  /** Every meeting being processed now. */
+  processingState: () => call<ProcessingEvent[]>("processing_state"),
+  /** Quit without waiting; processing continues at the next start. */
+  quitNow: () => call<void>("quit_now"),
   separateSpeakers: (id: string) => call<Meeting>("separate_speakers", { id }),
   writeNotes: (id: string) => call<Meeting>("write_notes", { id }),
   setKeepAudio: (id: string, keep: boolean) => call<Meeting>("set_keep_audio", { id, keep }),
@@ -79,10 +85,10 @@ export async function onSession(cb: (e: SessionEvent) => void): Promise<() => vo
   return listen<SessionEvent>("session", (e) => cb(e.payload));
 }
 
-export async function onQuitRequested(cb: (meetingId: string) => void): Promise<() => void> {
-  if (!inTauri) return () => {};
+export async function onQuitRequested(cb: (q: QuitRequest) => void): Promise<() => void> {
+  if (!inTauri) return fake.onQuitRequested(cb);
   const { listen } = await import("@tauri-apps/api/event");
-  return listen<string>("quit-requested", (e) => cb(e.payload));
+  return listen<QuitRequest>("quit-requested", (e) => cb(e.payload));
 }
 
 /** Model download progress (spec 015). */
@@ -99,13 +105,10 @@ export async function onExport(cb: (e: ExportEvent) => void): Promise<() => void
   return listen<ExportEvent>("export", (e) => cb(e.payload));
 }
 
-/** Background job progress (imports, spec 012). */
-export async function onJob(cb: (e: JobEvent) => void): Promise<() => void> {
-  if (!inTauri) return fake.onJob(cb);
+/** Processing steps of every meeting (spec 028): after-call work, imports, re-runs. */
+export async function onProcessing(cb: (e: ProcessingEvent) => void): Promise<() => void> {
+  if (!inTauri) return fake.onProcessing(cb);
   const { listen } = await import("@tauri-apps/api/event");
-  return listen<JobEvent>("job", (e) => cb(e.payload));
+  return listen<ProcessingEvent>("processing", (e) => cb(e.payload));
 }
-
-export const JOB_STEPS: Record<string, string> = {
-  queued: "Waiting", tracks: "Transcribing each track", converting: "Converting", transcribing: "Transcribing", speakers: "Separating speakers", notes: "Writing notes",
-};
+export const previewHooks = fake.previewHooks;
