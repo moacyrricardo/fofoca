@@ -132,9 +132,20 @@ read, plus the PNG header's text keys; no picture was opened.
       changes.
     - **Reopening** (Review again, or the banner after new pictures): the draft starts from the
       saved choices.
+    - **A draft edit is tied to the bytes it was made on:** the picture's id *and* its sha256 as
+      listed when the edit was made.
     - **If the list changed meanwhile** (a re-scan; Done gets "stale", D14): the page reloads the
-      list. It keeps the draft for pictures still present, drops it for pictures that are gone, and
-      asks the user to press Done again.
+      list.
+      - It **keeps** the draft for pictures still present with the same sha256.
+      - It **drops** the draft for pictures that are gone, and for pictures whose bytes changed.
+        Those show with no choice and the label "Changed since your review" (they're held back,
+        D16).
+      - A notice says what happened ("The list changed. *n* of your choices were for pictures that
+        changed or left and were cleared. Check them and press Done again."), and nothing is
+        applied until the user presses Done again.
+    - **The server checks it too:** each draft entry sent with Done carries its sha256. An entry
+      whose picture's current sha256 differs refuses the whole Done as `stale`, and nothing is
+      written. So an old Keep can't land on new bytes even if a page skipped the reload filter.
   - **A3:** a suggestion is drawn **dashed** (a dashed note with the reason, and a dashed outline
     on the suggested button). The user's choice is a **filled** button (teal Keep, coral Leave out)
     with "Your choice" under it, plus "— differs from the suggestion" when it does. The choice always
@@ -441,7 +452,8 @@ read, plus the PNG header's text keys; no picture was opened.
   - Errors are typed: `stale` and `no_such_picture` (D14).
 - `set_screenshot_choice(id, item, choice: Option<"keep"|"leave_out">, revision) -> ShotView`:
   outside review, Undo and Put back.
-- `apply_screenshot_review(id, revision, drafts: [{ item, choice }]) -> ShotView`: Done.
+- `apply_screenshot_review(id, revision, drafts: [{ item, sha256, choice }]) -> ShotView`: Done.
+  A draft entry whose sha256 isn't the item's current one refuses the whole Done as `stale` (D7).
 - `screenshot_settings() -> { enabled, dir, default_dir, exists, count, newest }`;
   `set_screenshot_settings(enabled, dir)`.
 - **The folder picker:** `pick_export_folder` is generalized to `pick_folder(start)`, and the
