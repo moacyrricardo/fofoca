@@ -624,11 +624,53 @@ are kept on Done.
     refused, and a re-listed picture gets a new URL, so the grid reloads it.
   - **v1 lists:** an item never fingerprinted keeps a Leave out at its first fingerprint. Anything
     else is held back until chosen again: the bytes the choice was made on are unknown.
+- **Fourth review round** (one commit per finding; spec text cherry-picked from #51 first):
+  - **#52 S9, header read errors** ("A header read error keeps a listed picture and its choice"):
+    `taken_at_checked` / `png_creation_time_checked` keep an I/O error apart from "no time" (a
+    truncated or non-PNG file is still "no time"). Re-timing a rewritten listed file keeps its
+    saved time on an error. The scan **skips** a candidate whose time or bytes can't be read right
+    now, per file: it no longer abandons the whole scan, and no longer dates the file by its mtime.
+    A listed picture whose file is briefly unreadable keeps its row and its Leave out, v1 rows
+    included.
+  - **#52 S2, export reads the live setting** ("Export reads the screenshot setting when it
+    re-scans"): `export::run` takes a settings source. The app passes its live config. The CLI
+    re-reads the config file, and an unreadable file counts as off. The setting is read up front
+    and again under the lock, which decides. `fofoca-cli screenshots --rescan` is unchanged.
+  - **#51 S1, export eligibility** ("Export copies only pictures this meeting owns now"):
+    `export_eligible` decides under the meeting's lock before anything is written.
+    - With matching on, the re-scan must be complete. With it off, no folder is read.
+    - Either way the arbiter runs again on each kept picture's saved time, against all meetings'
+      records and the recording probe. A picture whose time can't be parsed isn't eligible.
+    - If ownership can't be established, the export stops with "can't confirm which screenshots
+      belong to this meeting: …".
+    - The re-scan body moved into `rescan_locked`, shared with `refresh_live`.
+  - **#51 S5, folder identity** ("Absence is a deletion only in the directory a picture was
+    matched in"): items record `folder_id` (`dev`, `ino`) when added. `file_state(item)` confirms
+    a deletion only in that same directory, so an empty mount point isn't one. Older rows learn
+    the identity when their file is next seen (inside the locked re-scan).
+  - **#51 S6, kept needs a fingerprint** ("A row never fingerprinted is never shown as kept"):
+    `kept()` in the core and the UI also excludes rows with no fingerprint. `ShotItemView` carries
+    `sha256` (empty when none). The hold-back (`replaced`) and the v1 rules were already in.
+  - **#51 S7, draft tied to bytes** ("A review draft edit is tied to the bytes it was made on"):
+    - draft entries are `{ choice, sha256 }`;
+    - `draftAfterReload` keeps an edit only for a picture listed with the same sha256, and counts
+      the dropped ones;
+    - the page shows "The list changed. *N* of your choices were for pictures that changed or left
+      and were cleared — check them and press Done again.";
+    - `apply_review` refuses a Done as `stale` when an entry's sha256 isn't the picture's current
+      one, with nothing written.
+  - **#51 S8, discard on leaving** (no code change): `App.svelte` mounts `MeetingView` only while
+    the meeting screen is shown, and the draft is that component's state. Leaving for Settings, by
+    the nav or the tab's link, unmounts it and the draft goes. Switching tabs keeps it.
+  - **Test robustness** ("The two-writer tests retry a busy lock like a stale revision"): at load
+    average above 20, with slow fsyncs, a queued writer in the four-thread test could pass the
+    10 s lock bound. A busy refusal writes nothing, so the test helper now retries it like a stale
+    one. The claim checked is unchanged.
 
 ### What was measured and checked
 
-- `cargo test -p fofoca-core`: 122 passed, 4 ignored (3 need real models; the 4th is the second
-  writer process, which its test runs itself). `npm test`: 34 passed. Clippy and `svelte-check`
+- `cargo test -p fofoca-core`: 129 passed, 4 ignored (3 need real models; the 4th is the second
+  writer process, which its test runs itself). `npm test`: 36 passed. Clippy and `svelte-check`
   have no warnings. The second review round added tests for:
   - the press time through a late worker, a stop during a pause, and the legacy open pause;
   - the setting read at each folder read;
@@ -644,8 +686,18 @@ are kept on Done.
   - (third round) the setting turned off while a scan waits for the lock, a replacement whose time
     falls in another meeting, a v1 Leave out surviving its first fingerprint, and old URLs refused
     after a re-listing. The lock test no longer probes during an abandoned waiter's instant: it
-    failed once in about ten runs. All fixtures are invented: PNGs written byte by byte in temp
-  folders, and generated SVG pictures in the fake backend.
+    failed once in about ten runs;
+  - (fourth round) `an_unreadable_header_keeps_the_row_and_its_leave_out` (the reviewer's case,
+    fingerprinted and v1; skipped as root), `png_header_errors_are_not_missing_times`,
+    `export_reads_the_live_screenshot_setting`, `export_copies_only_pictures_this_meeting_owns_now`
+    (an unreadable record stops the export before writing; a later meeting's core and its pause;
+    the normal case), `absence_is_deletion_only_in_the_same_directory` (an empty directory at the
+    same path, a real deletion, a row without `folder_id`), `kept_needs_a_choice_that_covers_known_bytes`,
+    `a_draft_edit_on_replaced_bytes_refuses_done`, and the npm tests for a never-fingerprinted row
+    and a reload clearing a replaced picture's edit.
+
+  All fixtures are invented: PNGs written byte by byte in temp folders, and generated SVG pictures
+  in the fake backend.
 - **Browser preview only** (fake backend, headless Chromium): each route was rendered and compared
   with the mock. That found three cosmetic issues (a missing space, a wrapping export row, a
   lowercased "PM"), all fixed. In the second round (headless Firefox): a Leave out in review kept
@@ -665,6 +717,10 @@ are kept on Done.
   reading the code. Only the review draft was driven in a browser.
 - Locks on network filesystems: `flock` over NFS or SMB may not exclude other machines. A
   meetings folder shared between computers isn't supported.
+- Fourth round, not checked in a browser: the reload notice after a stale Done, and leaving the
+  meeting with a draft (verified by reading `App.svelte` and `MeetingView.svelte`). A real
+  unmounted volume (the test uses a directory renamed away). `chmod`-based tests are skipped as
+  root.
 
 ### Deferred
 
@@ -693,6 +749,13 @@ Why each change can't race or leave a partial state:
 - **Verified bytes:** media and export read the bytes once, hash them, and send or write those
   same bytes, so a swap between check and use is caught.
 - **Times are taken when pressed:** the worker only writes values it was handed.
+- **Export decides under the lock (fourth round):** eligibility is computed inside the same locked
+  read-modify-write as a re-scan, so no writer can change the list or the setting between the
+  decision and the snapshot the export copies from. The copy then sends only verified bytes.
+- **Draft edits name their bytes:** the sha256 check runs under the lock with the revision check,
+  so a Done can't apply an edit to bytes it wasn't made on, whatever ran in between.
+- **Deletion needs the same directory:** `folder_id` is compared at the moment of the check. A
+  volume coming back later finds its rows untouched.
 
 ### Change division
 
@@ -715,6 +778,8 @@ changes from #51:
 - the review draft.
 
 The third round added one commit per finding (the live setting under the lock, v1 exclusions,
-replaced-picture ownership, versioned URLs), one for the flaky lock test, and this note.
+replaced-picture ownership, versioned URLs), one for the flaky lock test, and this note. The fourth
+round added one commit per finding (#52 S9, S2; #51 S1, S5, S6, S7), one test-only commit for the
+two-writer test under load, and this note. #51 S8 needed no code change.
 
 No version bump: versions change in their own release PR.
