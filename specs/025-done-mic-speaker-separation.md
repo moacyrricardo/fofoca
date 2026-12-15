@@ -115,6 +115,9 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 - **Mock:** `specs/025-assets/mic-speakers-mock.html` (AGENTS.md: mock before any `.svelte` edit).
 - Tauri: `separate_speakers(id, separate_mic: Option<bool>)`. `Some(b)` → `set_separate_mic`, then
   separate. `None` → today's behaviour. Refused while the meeting is recording, as today.
+  The command **holds the meeting** (`jobs::Jobs::hold`) from saving the choice until the result is
+  written: while it's held, a second speakers run and queued processing for that meeting are
+  refused, and a meeting with queued processing can't be held.
 - `api.ts`: `separateSpeakers(id, separateMic?)`. `fake.ts` mirrors it: it stores
   `meta.separate_mic` and, when on, splits the fake meeting's You lines into two `m` voices.
 - `types.ts`: `MeetingMeta.separate_mic?: boolean`.
@@ -300,10 +303,27 @@ found three more, all reproduced and fixed with a test each:
   either nothing changed or the mic off with the names intact, and the next run (mic off) finishes
   the same way. `set_separate_mic(false)` follows the same order. Tests break each write in turn
   (its temp path made a directory) and retry. 100 tests pass (5 ignored).
-- **Concurrency:** no new overlap. A speakers run can't run twice on a meeting in the app (the
-  command refuses while it records or processes, and the tab disables its buttons during a run);
-  `meta.json` updates take the existing in-process lock. A CLI run at the same moment as the app is
-  the same cross-process gap every `meta.json` write already has (Known Gaps).
+- **Concurrency:** superseded by the third re-review fix below. This note said a speakers run
+  can't run twice on a meeting in the app; the command only refused while the meeting recorded.
+
+### Third re-review fix (2026-12-15)
+
+- **S5, two speakers runs on one meeting:** leaving the meeting and opening it again while a run
+  was still out re-enabled the tab's buttons, and the command had no per-meeting guard. Each run
+  reads the mic choice before inference and writes after, so an older call-only run could write
+  over a newer mic result with the choice still on; a queued `Retranscribe` job could overlap a run
+  the same way. The reviewer reproduced it in the browser preview; here it was confirmed in the
+  code, and `fake.test.ts` sends the second request while the first is out. Now `Jobs::hold` reserves the meeting in the queue's own pending set:
+  the command holds it from the choice through the writes, a second run or a queued job is refused
+  with "this meeting is already being processed", and a held meeting can't be queued. The hold is
+  released when the run ends, also on failure. Export, which already refuses a pending meeting,
+  now also waits for a speakers run. The fake backend mirrors the hold. Tests:
+  `jobs::a_held_meeting_takes_no_second_run_and_no_job_until_released` and the app's
+  `fake.test.ts`. The tab doesn't learn about a run started before it was reopened; the second
+  click gets the refusal as an error toast. A CLI run at the same time as the app is still the
+  cross-process gap in Known Gaps.
+- **Measured:** `cargo test -p fofoca-core` 101 passed (5 ignored); clippy clean; `npm run check`
+  clean; `npm test` 33 passed; build OK.
 
 ### Not verified yet
 
