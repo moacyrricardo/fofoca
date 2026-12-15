@@ -124,6 +124,21 @@ pub struct MeetingMeta {
     /// mic line is **You**. Set after recording, read by every later run of the speakers step.
     #[serde(default, skip_serializing_if = "is_false")]
     pub separate_mic: bool,
+    /// Full path of the imported file, read by the `convert` step (spec 028) so an import
+    /// interrupted by a quit can still be converted on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<String>,
+    /// Processing steps still to run (spec 028), set when the step graph is built (at Stop, on an
+    /// import or a re-run). A step leaves this list in the same write that records its outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<String>,
+    /// RFC 3339 time the steps were queued: oldest meeting first (spec 028, D7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
+    /// Steps of the current graph that were skipped (models missing, audio gone, too few words…).
+    /// They count as done for the steps after them, but the meeting is not `processed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {

@@ -806,6 +806,10 @@ mod tests {
             audio_deleted_at: None,
             imported_from: None,
             separate_mic: false,
+            import_source: None,
+            queued: vec![],
+            queued_at: None,
+            skipped: vec![],
         }
     }
 
