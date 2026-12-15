@@ -17,7 +17,7 @@
   let chosen = $state(false);
   let sel = $state<Selection>({ transcript: true, format: "markdown", notes: true, tasks: true, audio: false, screenshots: false, zip: false });
   let progress = $state<ExportEvent | null>(null);
-  let result = $state<{ folder: string; zip: string | null; skipped: number } | null>(null);
+  let result = $state<{ folder: string; zip: string | null; skipped: number; unconfirmed: string | null } | null>(null);
   let opened = $state(false);
 
   const files = $derived(plan ? picked(plan.files, sel) : []);
@@ -84,7 +84,7 @@
       if (e.meeting_id !== meeting.meta.id) return;
       if (e.state === "running") progress = e;
       else if (e.state === "done") {
-        result = { folder: e.folder ?? "", zip: e.zip, skipped: e.skipped_screenshots ?? 0 };
+        result = { folder: e.folder ?? "", zip: e.zip, skipped: e.skipped_screenshots ?? 0, unconfirmed: e.screenshots_unconfirmed ?? null };
         remembered = true;
         view = "done"; // closed meanwhile: App.svelte announces it
       } else {
@@ -172,6 +172,7 @@
         <div class="muted small">
           Saved to <b>{plan?.dest_display}/{baseName(result.folder)}/</b>
           {#if result.zip}<br />and <b>{baseName(result.zip)}</b> next to it.{/if}
+          {#if result.unconfirmed}<br /><span class="warnline">Screenshots not exported: {result.unconfirmed}.</span>{/if}
           {#if result.skipped}<br /><span class="warnline">{result.skipped} screenshot{result.skipped === 1 ? "" : "s"} changed since review — not exported.</span>{/if}
         </div>
       </div>

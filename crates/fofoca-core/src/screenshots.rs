@@ -1029,10 +1029,11 @@ fn rescan_locked(store: &Store, cfg: &ScreenshotsConfig, meta: &MeetingMeta, exi
 /// - either way the arbiter runs again on each kept picture's saved time, against every meeting's
 ///   record and the recording probe: only pictures it gives to **this** meeting now are eligible.
 ///
-/// An `Err` (the export must stop before writing) when ownership can't be established: an
-/// incomplete scan, or a meeting record that can't be read. The bytes are verified later, at the
-/// copy (D16).
-pub fn export_eligible(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<Vec<Item>> {
+/// [`Eligible::Unconfirmed`] when ownership can't be established (an incomplete scan, or a meeting
+/// record that can't be read): the export then skips only the screenshots part and says why (the
+/// user's decision on D13). An `Err` is a real failure (the lock is busy, a write failed). The
+/// bytes are verified later, at the copy (D16).
+pub fn export_eligible(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id: &str, now: DateTime<FixedOffset>) -> Result<Eligible> {
     let meta = store.meta(id)?;
     let now = now.to_rfc3339();
     // read twice, like refresh_live: up front, and again under the lock, which decides (D5)
@@ -1060,7 +1061,19 @@ pub fn export_eligible(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, 
         verdict = Ok(kept(l).filter(|i| parse(&i.taken_at).is_some_and(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id))).cloned().collect());
         list
     })?;
-    verdict.map_err(anyhow::Error::msg)
+    Ok(match verdict {
+        Ok(items) => Eligible::Items(items),
+        Err(why) => Eligible::Unconfirmed(why),
+    })
+}
+
+/// What an export may do with the screenshots part (D13 "Export eligibility").
+#[derive(Debug, Clone, PartialEq)]
+pub enum Eligible {
+    /// These pictures are this meeting's now; copy them (after verifying their bytes, D16).
+    Items(Vec<Item>),
+    /// Ownership can't be established: copy no screenshot, and say why.
+    Unconfirmed(String),
 }
 
 /// Where the screenshot setting is read from at the moment of each automatic folder read (D5):
