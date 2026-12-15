@@ -1,10 +1,25 @@
-//! Post-call steps (spec 003; 005 and 012 add to it). Each step records itself in
-//! `meta.steps_done` when it succeeds, so a failed one can be re-run alone.
+//! After-call processing as a graph of steps (spec 028; the steps come from 003, 005, 011, 012 and
+//! 020). Each step writes its own output atomically and then, in one `update_meta`, moves from
+//! `meta.queued` to `meta.steps_done` (or `meta.skipped`), so a quit or a crash between steps
+//! redoes only the steps still queued.
+//!
+//! ```text
+//! convert (imports) ─▶ track_call ─┐
+//!                  ─▶ track_you  ─┴▶ merge ─┐
+//!                  ─▶ diarize ──────────────┴▶ speakers ─▶ notes ─▶ retention
+//! ```
+//!
+//! The app runs the steps with the scheduler (`scheduler.rs`); the CLI runs a graph inline, in
+//! this order, with [`run_queued`].
 
 use anyhow::{Context, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::config::Config;
+use crate::config::{Config, Device};
+use crate::model::MeetingMeta;
+use crate::servers::{Kind, ModelServer};
 use crate::store::Store;
 use crate::{audio, diarize, speakers};
 
@@ -13,8 +28,119 @@ pub use tracks::*;
 
 pub const STEP_SPEAKERS: &str = "speakers";
 pub const STEP_NOTES: &str = "notes";
+/// Voice turns found by `diarize`, read by `speakers`.
+pub const TURNS_FILE: &str = "turns.json";
 
-/// Record a finished step in `meta.steps_done`.
+/// One step of a meeting's processing graph (spec 028, D3). The order of [`Step::ALL`] is a
+/// valid running order: every step comes after the steps it needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    /// ffmpeg: an imported file → `system.wav`.
+    Convert,
+    /// Whisper on `system.wav` → `transcript.track-call.jsonl`.
+    TrackCall,
+    /// Whisper on `mic.wav` → `transcript.track-you.jsonl`.
+    TrackYou,
+    /// The two track files → `transcript.tracks.jsonl` and the saved transcript.
+    Merge,
+    /// Voice turns on `system.wav` → `turns.json`.
+    Diarize,
+    /// Voices put on the transcript lines (`speakers.json`).
+    Speakers,
+    /// Checked notes and the final summary.
+    Notes,
+    /// The audio policy (spec 011), once nothing else reads the audio.
+    Retention,
+}
+
+impl Step {
+    pub const ALL: [Step; 8] = [Step::Convert, Step::TrackCall, Step::TrackYou, Step::Merge, Step::Diarize, Step::Speakers, Step::Notes, Step::Retention];
+
+    /// The id stored in `meta.json` and shown in the UI.
+    pub fn id(self) -> &'static str {
+        match self {
+            Step::Convert => "convert",
+            Step::TrackCall => "track_call",
+            Step::TrackYou => "track_you",
+            Step::Merge => "merge",
+            Step::Diarize => "diarize",
+            Step::Speakers => STEP_SPEAKERS,
+            Step::Notes => STEP_NOTES,
+            Step::Retention => "retention",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Step> {
+        Step::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// Steps that must be done (or skipped, or not in the graph) before this one starts.
+    pub fn needs(self) -> &'static [Step] {
+        use Step::*;
+        match self {
+            Convert => &[],
+            TrackCall | TrackYou | Diarize => &[Convert],
+            Merge => &[Convert, TrackCall, TrackYou],
+            Speakers => &[Convert, TrackCall, TrackYou, Merge, Diarize],
+            Notes => &[Convert, TrackCall, TrackYou, Merge, Diarize, Speakers],
+            Retention => &[Convert, TrackCall, TrackYou, Merge, Diarize, Speakers, Notes],
+        }
+    }
+}
+
+/// The graph after a recording stops. `summarize` is false when the user stopped without a summary.
+pub fn after_call_graph(cfg: &Config, summarize: bool) -> Vec<Step> {
+    let w = &cfg.workflow;
+    let mut steps = Vec::new();
+    if !w.live_transcript || w.transcript_after {
+        steps.extend([Step::TrackCall, Step::TrackYou, Step::Merge]);
+    }
+    if w.speakers_after {
+        steps.extend([Step::Diarize, Step::Speakers]);
+    }
+    if w.notes_after && summarize {
+        steps.push(Step::Notes);
+    }
+    steps.push(Step::Retention);
+    steps
+}
+
+/// The graph of an explicit request (Retranscribe, an import): the per-track transcript runs
+/// whatever the automatic toggle says. `imported`: there is no mic track; `convert`: the file
+/// still has to be converted.
+pub fn rerun_graph(cfg: &Config, imported: bool, convert: bool) -> Vec<Step> {
+    let w = &cfg.workflow;
+    let mut steps = Vec::new();
+    if convert {
+        steps.push(Step::Convert);
+    }
+    steps.push(Step::TrackCall);
+    if !imported {
+        steps.push(Step::TrackYou);
+    }
+    steps.push(Step::Merge);
+    if w.speakers_after {
+        steps.extend([Step::Diarize, Step::Speakers]);
+    }
+    if w.notes_after {
+        steps.push(Step::Notes);
+    }
+    steps.push(Step::Retention);
+    steps
+}
+
+/// How a step ended, when it didn't fail.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Its output is written. The message, if any, is shown as a notice.
+    Done(Option<String>),
+    /// Not possible (models missing, audio gone, too few words…): counts as done for the steps
+    /// after it, and leaves the meeting `processed = false`.
+    Skipped(String),
+}
+
+/// Record a finished step in `meta.steps_done` (outside a graph: the Notes tab, the CLI).
 pub fn mark_done(store: &Store, id: &str, step: &str) -> Result<()> {
     store.update_meta(id, |m| {
         if !m.steps_done.iter().any(|s| s == step) {
@@ -24,41 +150,275 @@ pub fn mark_done(store: &Store, id: &str, step: &str) -> Result<()> {
     Ok(())
 }
 
+/// When only retention (or nothing) is left, the meeting is processed unless a step was skipped.
+fn settle(m: &mut MeetingMeta) {
+    if m.queued.iter().all(|q| q == Step::Retention.id()) {
+        m.processed = m.skipped.is_empty();
+    }
+    if m.queued.is_empty() {
+        m.queued_at = None;
+    }
+}
+
+/// Write a new graph for the meeting: its steps are queued, and forgotten in `steps_done` and
+/// `skipped`. `also` changes other fields in the same write (e.g. `finished` at Stop).
+pub fn queue_graph(store: &Store, id: &str, steps: &[Step], also: impl FnOnce(&mut MeetingMeta)) -> Result<MeetingMeta> {
+    let now = chrono::Local::now().to_rfc3339();
+    store.update_meta(id, |m| {
+        also(m);
+        let ids: Vec<String> = steps.iter().map(|s| s.id().to_string()).collect();
+        m.steps_done.retain(|s| !ids.contains(s));
+        m.skipped.clear();
+        m.queued = ids;
+        m.queued_at = Some(now);
+        m.processed = false;
+        settle(m);
+    })
+}
+
+/// The steps a meeting still has to run, in running order (unknown ids are ignored).
+pub fn queued_steps(meta: &MeetingMeta) -> Vec<Step> {
+    Step::ALL.into_iter().filter(|s| meta.queued.iter().any(|q| q == s.id())).collect()
+}
+
+/// Move a step that ended from `queued` to `steps_done` or `skipped`, in one write.
+pub fn record_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Result<MeetingMeta> {
+    let sid = step.id().to_string();
+    store.update_meta(id, |m| {
+        m.queued.retain(|q| *q != sid);
+        match outcome {
+            Outcome::Done(_) => {
+                m.skipped.retain(|q| *q != sid);
+                if !m.steps_done.contains(&sid) {
+                    m.steps_done.push(sid.clone());
+                }
+            }
+            Outcome::Skipped(_) => {
+                m.steps_done.retain(|q| *q != sid);
+                if !m.skipped.contains(&sid) {
+                    m.skipped.push(sid.clone());
+                }
+            }
+        }
+        settle(m);
+    })
+}
+
+/// Drop what is left of a graph (the CLI gives up after a failed step, as it always did).
+pub fn abandon(store: &Store, id: &str) -> Result<()> {
+    store.update_meta(id, |m| {
+        m.queued.clear();
+        m.queued_at = None;
+        m.processed = false;
+    })?;
+    Ok(())
+}
+
+/// The model server a step uses, kept loaded between steps that use the same model on the same
+/// device (spec 028, D7). Servers are started on the caller's thread, so a server must only be
+/// asked for on a thread that outlives it (spec 013: it dies with the thread that started it).
+#[derive(Default)]
+pub struct Models {
+    slot: Mutex<Option<(Kind, Device, ModelServer)>>,
+}
+
+impl Models {
+    pub fn new() -> Models {
+        Models::default()
+    }
+
+    /// The base URL of a ready server for `kind` on `device`: the loaded one if it matches,
+    /// otherwise the loaded one is stopped and a new one started.
+    pub fn url(&self, kind: Kind, cfg: &Config, device: Device, cancel: &AtomicBool) -> Result<String> {
+        {
+            let mut slot = self.slot.lock().unwrap();
+            match slot.as_ref() {
+                Some((k, d, s)) if *k == kind && *d == device => return Ok(s.base_url.clone()),
+                Some(_) => drop(slot.take()),
+                None => {}
+            }
+        }
+        let server = ModelServer::start_cancellable(kind, cfg, device, cancel)?;
+        let url = server.base_url.clone();
+        *self.slot.lock().unwrap() = Some((kind, device, server));
+        // The scheduler sets `cancel` before it evicts: either it saw this server, or we see it.
+        if cancel.load(Ordering::SeqCst) {
+            drop(self.evict());
+            anyhow::bail!("cancelled");
+        }
+        Ok(url)
+    }
+
+    /// The model loaded now, if any.
+    pub fn loaded(&self) -> Option<(Kind, Device)> {
+        self.slot.lock().unwrap().as_ref().map(|(k, d, _)| (*k, *d))
+    }
+
+    /// Take the loaded server out; dropping it stops the process and frees its memory.
+    pub fn evict(&self) -> Option<ModelServer> {
+        self.slot.lock().unwrap().take().map(|(_, _, s)| s)
+    }
+}
+
+/// What a running step gets from whoever runs it.
+pub struct StepCtx<'a> {
+    /// Set when the step must stop (a recording started, the app quits). Long steps check it.
+    pub cancel: &'a AtomicBool,
+    /// Fraction done, 0..=1, when the step knows it.
+    pub progress: &'a dyn Fn(f64),
+    pub models: &'a Models,
+}
+
+impl StepCtx<'_> {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.cancelled(), "cancelled");
+        Ok(())
+    }
+}
+
+/// Run one step of a meeting. Its output is written atomically before it returns `Ok`; the
+/// caller then records the outcome ([`record_outcome`]).
+pub fn run_step(store: &Store, cfg: &Config, id: &str, step: Step, ctx: &StepCtx) -> Result<Outcome> {
+    match step {
+        Step::Convert => convert(store, id, ctx),
+        Step::TrackCall => run_track(store, cfg, id, crate::model::Track::Call, ctx),
+        Step::TrackYou => run_track(store, cfg, id, crate::model::Track::You, ctx),
+        Step::Merge => run_merge(store, id),
+        Step::Diarize => diarize_step(store, cfg, id, ctx),
+        Step::Speakers => speakers_step(store, id),
+        Step::Notes => notes_step(store, cfg, id, ctx),
+        Step::Retention => retention_step(store, cfg, id),
+    }
+}
+
+fn convert(store: &Store, id: &str, ctx: &StepCtx) -> Result<Outcome> {
+    let meta = store.load(id)?.meta;
+    let src = meta.import_source.context("the imported file's path is not stored")?;
+    let tmp = store.dir(id).join("system.wav.tmp");
+    let wav = store.dir(id).join("system.wav");
+    if let Err(e) = crate::import::convert_cancellable(std::path::Path::new(&src), &tmp, ctx.cancel) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, &wav)?;
+    let duration = hound::WavReader::open(&wav)?.duration() as f64 / audio::SAMPLE_RATE as f64;
+    store.update_meta(id, |m| m.duration_s = duration)?;
+    Ok(Outcome::Done(None))
+}
+
+fn diarize_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<Outcome> {
+    let dc = &cfg.diarization;
+    if !dc.segmentation_model.exists() || !dc.embedding_model.exists() {
+        return Ok(Outcome::Skipped(format!(
+            "Speaker separation skipped: models not found in {}.",
+            dc.segmentation_model.parent().map(|p| p.display().to_string()).unwrap_or_default()
+        )));
+    }
+    let wav = store.dir(id).join("system.wav");
+    if !wav.exists() {
+        return Ok(Outcome::Skipped("Speaker separation skipped: the call audio is no longer stored.".into()));
+    }
+    let samples = audio::read_wav(&wav)?;
+    ctx.check()?;
+    // No speaker cap: the attendee-based one was unreliable and its floor of 4 hid bad clustering
+    // (spec 022). Small clusters are folded instead.
+    let opts = diarize::Options { threshold: dc.threshold, max_speakers: None, min_cluster_s: diarize::MIN_CLUSTER_S };
+    let turns = diarize::separate_cancellable(&samples, &dc.segmentation_model, &dc.embedding_model, &opts, ctx.cancel)?;
+    store.write_atomic(id, TURNS_FILE, &serde_json::to_vec(&turns)?)?;
+    Ok(Outcome::Done(None))
+}
+
+/// Put the voices found by `diarize` on the transcript. Re-running starts again from the
+/// selected base transcript; names already given to `s1`, `s2`, … are kept.
+fn speakers_step(store: &Store, id: &str) -> Result<Outcome> {
+    let path = store.dir(id).join(TURNS_FILE);
+    if !path.is_file() {
+        return Ok(Outcome::Skipped("Speaker separation skipped: no voice turns were found.".into()));
+    }
+    let turns: Vec<diarize::Turn> = serde_json::from_slice(&std::fs::read(&path)?).context("reading turns.json")?;
+    let segments = speakers::assign(&store.base_transcript(id)?, &turns);
+    let roster = speakers::roster(&segments, &store.speakers(id));
+    store.replace_transcript(id, &segments)?;
+    store.save_speakers(id, &roster)?;
+    Ok(Outcome::Done(None))
+}
+
+/// Checked notes (spec 005); a plain summary if extraction fails (then the meeting isn't processed).
+fn notes_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<Outcome> {
+    use crate::model::{Summary, SummaryKind};
+    let m = store.load(id)?;
+    let words: usize = m.segments.iter().map(|s| s.text.split_whitespace().count()).sum();
+    if words < crate::session::MIN_WORDS_TO_SUMMARIZE {
+        return Ok(Outcome::Skipped("Too little was said for a summary — the transcript is saved.".into()));
+    }
+    let url = ctx.models.url(Kind::Llm, cfg, cfg.workflow.notes_device, ctx.cancel)?;
+    let client = crate::llm::LlmClient::new(&url)?;
+    let lang = cfg.language.as_str();
+    match crate::notes::extract(&client, &m.segments, &m.speakers, &m.meta, cfg) {
+        Ok(n) => {
+            store.save_notes(id, &n)?;
+            let text = crate::notes::to_markdown(&n, lang);
+            store.set_final_summary(id, &Summary { kind: SummaryKind::Final, at_s: m.meta.duration_s, text, model: n.model.clone(), gen_tokens_per_s: n.gen_tokens_per_s })?;
+            Ok(Outcome::Done(None))
+        }
+        Err(e) if ctx.cancelled() => Err(e),
+        // The parse error may quote generated text: it isn't shown or stored.
+        Err(_) => {
+            let text = crate::prompts::transcript_text(&m.segments, &m.speakers, lang);
+            let c = client.complete(&crate::prompts::final_summary(&text, lang), 700)?;
+            store.set_final_summary(id, &Summary { kind: SummaryKind::Final, at_s: m.meta.duration_s, text: c.text, model: cfg.llm_name(), gen_tokens_per_s: c.gen_tokens_per_s })?;
+            Ok(Outcome::Skipped("Couldn't write checked notes; wrote a plain summary instead.".into()))
+        }
+    }
+}
+
+fn retention_step(store: &Store, cfg: &Config, id: &str) -> Result<Outcome> {
+    let freed = crate::retention::apply(store, &cfg.audio, chrono::Local::now().fixed_offset(), Some(id), false)?;
+    Ok(Outcome::Done((!freed.is_empty()).then(|| "Audio deleted after processing, as set in Settings — the transcript and notes are kept.".to_string())))
+}
+
+/// Run the meeting's queued steps one after another, in graph order, on this thread (the CLI).
+/// Stops at the first failed step and drops the rest of the graph.
+pub fn run_queued(store: &Store, cfg: &Config, id: &str, models: &Models, progress: &dyn Fn(Step, f64), on_step: &mut dyn FnMut(Step, &Outcome)) -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    for step in queued_steps(&store.load(id)?.meta) {
+        let p = |f: f64| progress(step, f);
+        let ctx = StepCtx { cancel: &cancel, progress: &p, models };
+        let result = run_step(store, cfg, id, step, &ctx).and_then(|o| record_outcome(store, id, step, &o).map(|_| o));
+        match result {
+            Ok(outcome) => on_step(step, &outcome),
+            Err(e) => {
+                abandon(store, id)?;
+                return Err(e.context(format!("step {}", step.id())));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub enum StepResult {
     Done { speakers: usize, took_s: f64 },
     /// Nothing to do or not possible right now — the message says why (shown as a notice).
     Skipped(String),
 }
 
-pub const STEP_CONVERT: &str = "converting";
-pub const STEP_TRANSCRIBE: &str = "transcribing";
-
-/// Callbacks for long offline work (imports, spec 012).
-pub struct Hooks<'a> {
-    /// `(step, fraction done 0..=1)`.
-    pub progress: &'a dyn Fn(&str, f64),
-    /// True while a live recording needs the GPU: model servers are stopped until it's false.
-    pub yield_gpu: &'a dyn Fn() -> bool,
-}
-
-impl Hooks<'_> {
-    pub(crate) fn wait_for_gpu(&self) {
-        while (self.yield_gpu)() {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+/// Separate the voices on the call track (CPU) and put them on the transcript, as one call (the
+/// Speakers tab, `fofoca-cli diarize`): `diarize` then `speakers`, outside any graph.
+pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepResult> {
+    let t0 = Instant::now();
+    let cancel = AtomicBool::new(false);
+    let models = Models::new();
+    let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+    for step in [Step::Diarize, Step::Speakers] {
+        match run_step(store, cfg, id, step, &ctx)? {
+            Outcome::Skipped(why) => return Ok(StepResult::Skipped(why)),
+            Outcome::Done(_) => mark_done(store, id, step.id())?,
         }
     }
-}
-
-/// Import a recording, then run the same chain as an explicit retranscription.
-pub fn run_import(store: &Store, cfg: &Config, id: &str, src: &std::path::Path, hooks: &Hooks) -> Result<()> {
-    (hooks.progress)(STEP_CONVERT, 0.0);
-    let wav = store.dir(id).join("system.wav");
-    crate::import::convert(src, &wav)?;
-    let duration = hound::WavReader::open(wav)?.duration() as f64 / audio::SAMPLE_RATE as f64;
-    store.update_meta(id, |m| m.duration_s = duration)?;
-    let progress = |step: &str, p| (hooks.progress)(if step == STEP_TRACKS { STEP_TRANSCRIBE } else { step }, p);
-    retranscribe(store, cfg, id, &Hooks { progress: &progress, yield_gpu: hooks.yield_gpu })?;
-    Ok(())
+    Ok(StepResult::Done { speakers: store.speakers(id).len(), took_s: t0.elapsed().as_secs_f64() })
 }
 
 pub struct ChainReport {
@@ -67,99 +427,107 @@ pub struct ChainReport {
     pub notes: String,
 }
 
-/// Called by the queue and the CLI. Explicit requests ignore the automatic transcript toggle.
-pub fn retranscribe(store: &Store, cfg: &Config, id: &str, hooks: &Hooks) -> Result<ChainReport> {
-    store.update_meta(id, |m| m.processed = false)?;
-    let counts = match transcribe_tracks(store, cfg, id, None, hooks)? {
-        TrackResult::Skipped(reason) => anyhow::bail!(reason),
-        TrackResult::Done(counts) => counts,
-    };
-    let (speakers, notes) = finish_transcript(store, cfg, id, hooks, true)
-        .with_context(|| format!("You {}, Call {}, tracks {:.1}s", counts.you, counts.call, counts.took_s))?;
-    Ok(ChainReport { tracks: counts, speakers, notes })
+/// What became of the speakers and notes steps, for the CLI's one-line report.
+#[derive(Default)]
+struct Report {
+    speakers: Option<String>,
+    notes: Option<String>,
 }
 
-/// Drop citations from the previous transcript before running optional consumers.
-/// Even a disabled or failing notes step must not display obsolete checked notes.
-pub fn finish_transcript(store: &Store, cfg: &Config, id: &str, hooks: &Hooks, apply_retention: bool) -> Result<(String, String)> {
-    store.clear_transcript_results(id)?;
-    let mut ok = true;
-    let mut speakers = String::from("off");
-    if cfg.workflow.speakers_after && (apply_retention || store.dir(id).join("system.wav").is_file()) {
-        hooks.wait_for_gpu();
-        (hooks.progress)(STEP_SPEAKERS, 0.);
-        match separate_speakers(store, cfg, id) {
-            Ok(StepResult::Done { speakers: n, .. }) => speakers = format!("{n} voices"),
-            Ok(StepResult::Skipped(reason)) => { ok = false; speakers = reason; }
-            Err(e) => { ok = false; speakers = format!("failed ({e})"); }
+impl Report {
+    fn note(&mut self, store: &Store, id: &str, step: Step, outcome: &Outcome) {
+        let text = match outcome {
+            Outcome::Skipped(why) => why.clone(),
+            Outcome::Done(_) if step == Step::Speakers => format!("{} voices", store.speakers(id).len()),
+            Outcome::Done(_) => "written".into(),
+        };
+        match step {
+            Step::Diarize | Step::Speakers => {
+                if step == Step::Speakers || matches!(outcome, Outcome::Skipped(_)) {
+                    self.speakers.get_or_insert(text);
+                }
+            }
+            Step::Notes => self.notes = Some(text),
+            _ => {}
         }
     }
-    let mut notes = String::from("off");
-    if cfg.workflow.notes_after {
-        let words: usize = store.load(id)?.segments.iter().map(|s| s.text.split_whitespace().count()).sum();
-        if words < crate::session::MIN_WORDS_TO_SUMMARIZE {
-            notes = String::from("too few words");
-        } else {
-            hooks.wait_for_gpu();
-            (hooks.progress)(STEP_NOTES, 0.);
-            match write_notes(store, cfg, id) {
-                Ok(()) => notes = String::from("written"),
-                // Model parse errors may contain generated text. This chain also powers the counts-only CLI.
-                Err(_) => { ok = false; notes = String::from("failed to write checked notes"); }
+    fn finish(self) -> (String, String) {
+        (self.speakers.unwrap_or_else(|| "off".into()), self.notes.unwrap_or_else(|| "off".into()))
+    }
+}
+
+/// Retranscribe a stored meeting on this thread (the CLI): the re-run graph, inline.
+pub fn retranscribe(store: &Store, cfg: &Config, id: &str, progress: &dyn Fn(Step, f64)) -> Result<ChainReport> {
+    let meta = store.load(id)?.meta;
+    let steps = rerun_graph(cfg, meta.imported_from.is_some(), false);
+    queue_graph(store, id, &steps, |_| {})?;
+    run_report(store, cfg, id, progress)
+}
+
+/// Run the queued graph inline and report on it; a per-track transcript that was skipped ends
+/// it, as before spec 028 (the live transcript is kept).
+fn run_report(store: &Store, cfg: &Config, id: &str, progress: &dyn Fn(Step, f64)) -> Result<ChainReport> {
+    let models = Models::new();
+    let cancel = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let mut tracks_s = 0.0;
+    let mut report = Report::default();
+    for step in queued_steps(&store.load(id)?.meta) {
+        let p = |f: f64| progress(step, f);
+        let ctx = StepCtx { cancel: &cancel, progress: &p, models: &models };
+        let outcome = match run_step(store, cfg, id, step, &ctx).and_then(|o| record_outcome(store, id, step, &o).map(|_| o)) {
+            Ok(o) => o,
+            Err(e) => {
+                abandon(store, id)?;
+                return Err(e.context(format!("step {}", step.id())));
+            }
+        };
+        report.note(store, id, step, &outcome);
+        if step == Step::Merge {
+            tracks_s = t0.elapsed().as_secs_f64();
+            // A skipped per-track transcript ends the run, as before spec 028.
+            if let Outcome::Skipped(why) = outcome {
+                abandon(store, id)?;
+                anyhow::bail!(why);
             }
         }
     }
-    store.update_meta(id, |m| {
-        if apply_retention { m.finished = true; }
-        m.processed = ok;
+    let lines = store.source_transcript(id, crate::model::TranscriptSource::Tracks).unwrap_or_default();
+    let you = lines.iter().filter(|s| s.track == crate::model::Track::You).count();
+    let (speakers, notes) = report.finish();
+    let processed = store.load(id)?.meta.processed;
+    let tracks = TrackCounts { you, call: lines.len() - you, took_s: tracks_s };
+    anyhow::ensure!(processed, "You {}, Call {}, tracks {:.1}s: speakers {speakers}, notes {notes}", tracks.you, tracks.call, tracks.took_s);
+    Ok(ChainReport { tracks, speakers, notes })
+}
+
+/// Import a recording on this thread (the CLI): the import graph, inline.
+pub fn run_import(store: &Store, cfg: &Config, id: &str, src: &std::path::Path, progress: &dyn Fn(Step, f64)) -> Result<()> {
+    let src = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+    queue_graph(store, id, &rerun_graph(cfg, true, true), |m| {
+        m.import_source = Some(src.display().to_string());
+        m.finished = true;
     })?;
-    anyhow::ensure!(ok, "Speakers {speakers}, notes {notes}");
-    if apply_retention {
-        crate::retention::apply(store, &cfg.audio, chrono::Local::now().fixed_offset(), Some(id), false)?;
+    run_report(store, cfg, id, progress).map(|_| ())
+}
+
+/// After choosing another base transcript (`fofoca-cli transcript use`): speakers and notes
+/// again, inline, without touching the audio.
+pub fn finish_transcript(store: &Store, cfg: &Config, id: &str) -> Result<(String, String)> {
+    store.clear_transcript_results(id)?;
+    let mut steps = Vec::new();
+    if cfg.workflow.speakers_after {
+        steps.extend([Step::Diarize, Step::Speakers]);
     }
+    if cfg.workflow.notes_after {
+        steps.push(Step::Notes);
+    }
+    queue_graph(store, id, &steps, |_| {})?;
+    let mut report = Report::default();
+    run_queued(store, cfg, id, &Models::new(), &|_, _| {}, &mut |step, o| report.note(store, id, step, o))?;
+    let (speakers, notes) = report.finish();
+    anyhow::ensure!(store.load(id)?.meta.processed, "Speakers {speakers}, notes {notes}");
     Ok((speakers, notes))
-}
-
-/// Load the summary model and write checked notes (+ the Markdown copy as the final summary).
-pub fn write_notes(store: &Store, cfg: &Config, id: &str) -> Result<()> {
-    use crate::model::{Summary, SummaryKind};
-    use crate::servers::{Kind, ModelServer};
-    let m = store.load(id)?;
-    let server = ModelServer::start(Kind::Llm, cfg, cfg.workflow.notes_device)?;
-    let n = crate::notes::extract(&crate::llm::LlmClient::new(&server.base_url)?, &m.segments, &m.speakers, &m.meta, cfg)?;
-    drop(server);
-    store.save_notes(id, &n)?;
-    let text = crate::notes::to_markdown(&n, &cfg.language);
-    store.add_summary(id, &Summary { kind: SummaryKind::Final, at_s: m.meta.duration_s, text, model: n.model.clone(), gen_tokens_per_s: n.gen_tokens_per_s })?;
-    mark_done(store, id, STEP_NOTES)
-}
-
-/// Separate the voices on the call track (CPU) and put them on the transcript. Re-running starts
-/// again from the selected base transcript; names already given to `s1`, `s2`, … are kept.
-pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepResult> {
-    let dc = &cfg.diarization;
-    if !dc.segmentation_model.exists() || !dc.embedding_model.exists() {
-        return Ok(StepResult::Skipped(format!(
-            "Speaker separation skipped: models not found in {}.",
-            dc.segmentation_model.parent().map(|p| p.display().to_string()).unwrap_or_default()
-        )));
-    }
-    let wav = store.dir(id).join("system.wav");
-    if !wav.exists() {
-        return Ok(StepResult::Skipped("Speaker separation skipped: the call audio is no longer stored.".into()));
-    }
-    let t0 = Instant::now();
-    let samples = audio::read_wav(&wav)?;
-    // No speaker cap: the attendee-based one was unreliable and its floor of 4 hid bad clustering
-    // (spec 022). Small clusters are folded instead.
-    let opts = diarize::Options { threshold: dc.threshold, max_speakers: None, min_cluster_s: diarize::MIN_CLUSTER_S };
-    let turns = diarize::separate(&samples, &dc.segmentation_model, &dc.embedding_model, &opts)?;
-    let segments = speakers::assign(&store.base_transcript(id)?, &turns);
-    let roster = speakers::roster(&segments, &store.speakers(id));
-    store.replace_transcript(id, &segments)?;
-    store.save_speakers(id, &roster)?;
-    mark_done(store, id, STEP_SPEAKERS)?;
-    Ok(StepResult::Done { speakers: roster.len(), took_s: t0.elapsed().as_secs_f64() })
 }
 
 #[cfg(test)]
@@ -168,15 +536,112 @@ mod tests {
     use crate::model::{Segment, StartInfo, Track};
     use crate::whisper::approx_words;
 
+    fn temp_store(name: &str) -> (Store, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("fofoca-pipeline-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        (Store::new(&root).unwrap(), root)
+    }
+
+    #[test]
+    fn graphs_follow_the_settings() {
+        let mut cfg = Config::default();
+        use Step::*;
+        assert_eq!(after_call_graph(&cfg, true), [TrackCall, TrackYou, Merge, Diarize, Speakers, Notes, Retention]);
+        assert_eq!(after_call_graph(&cfg, false), [TrackCall, TrackYou, Merge, Diarize, Speakers, Retention], "Stop without a summary");
+        cfg.workflow.transcript_after = false;
+        cfg.workflow.speakers_after = false;
+        assert_eq!(after_call_graph(&cfg, true), [Notes, Retention]);
+        cfg.workflow.live_transcript = false; // record only: the tracks are the transcript
+        assert_eq!(after_call_graph(&cfg, true), [TrackCall, TrackYou, Merge, Notes, Retention]);
+        assert_eq!(rerun_graph(&cfg, true, true), [Convert, TrackCall, Merge, Notes, Retention], "the toggle doesn't apply to a re-run");
+        for s in Step::ALL {
+            assert_eq!(Step::parse(s.id()), Some(s));
+            for n in s.needs() {
+                assert!(n < &s, "{s:?} comes after what it needs");
+            }
+        }
+    }
+
+    #[test]
+    fn outcomes_move_steps_and_settle_processed() {
+        let (store, root) = temp_store("outcomes");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        store.update_meta(&id, |m| m.steps_done = vec!["speakers".into(), "older".into()]).unwrap();
+        let m = queue_graph(&store, &id, &[Step::Diarize, Step::Speakers, Step::Retention], |m| m.finished = true).unwrap();
+        assert_eq!(m.queued, ["diarize", "speakers", "retention"]);
+        assert_eq!(m.steps_done, ["older"], "the graph's steps are run again");
+        assert!(m.finished && !m.processed && m.queued_at.is_some());
+        record_outcome(&store, &id, Step::Diarize, &Outcome::Done(None)).unwrap();
+        let m = record_outcome(&store, &id, Step::Speakers, &Outcome::Done(None)).unwrap();
+        assert!(m.processed, "only retention is left and nothing was skipped");
+        let m = record_outcome(&store, &id, Step::Retention, &Outcome::Done(None)).unwrap();
+        assert!(m.queued.is_empty() && m.queued_at.is_none() && m.processed);
+
+        queue_graph(&store, &id, &[Step::Notes, Step::Retention], |_| {}).unwrap();
+        let m = record_outcome(&store, &id, Step::Notes, &Outcome::Skipped("too few words".into())).unwrap();
+        assert_eq!(m.skipped, ["notes"]);
+        assert!(!m.processed, "a skipped step leaves the meeting unprocessed");
+        assert_eq!(queue_graph(&store, &id, &[Step::Retention], |_| {}).unwrap().skipped, Vec::<String>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn speakers_step_is_atomic_and_repeatable() {
+        let (store, root) = temp_store("speakers");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        for (i, track) in [Track::You, Track::Call, Track::Call].into_iter().enumerate() {
+            let (start, end) = (i as f64 * 4.0, i as f64 * 4.0 + 3.0);
+            let text = "an invented line".to_string();
+            store.append_segment(&id, &Segment { start, end, words: approx_words(start, end, &text), text, track, speaker: None }).unwrap();
+        }
+        assert!(matches!(speakers_step(&store, &id).unwrap(), Outcome::Skipped(_)), "no turns yet");
+        let turns = vec![diarize::Turn { start: 4.0, end: 7.0, speaker: 1 }, diarize::Turn { start: 8.0, end: 11.0, speaker: 2 }];
+        // a failed write of the turns leaves no file, so speakers still has nothing to read
+        std::fs::create_dir_all(store.dir(&id).join("turns.json.tmp")).unwrap();
+        assert!(store.write_atomic(&id, TURNS_FILE, &serde_json::to_vec(&turns).unwrap()).is_err());
+        assert!(matches!(speakers_step(&store, &id).unwrap(), Outcome::Skipped(_)));
+        std::fs::remove_dir_all(store.dir(&id).join("turns.json.tmp")).unwrap();
+        store.write_atomic(&id, TURNS_FILE, &serde_json::to_vec(&turns).unwrap()).unwrap();
+        assert_eq!(speakers_step(&store, &id).unwrap(), Outcome::Done(None));
+        let first = store.load(&id).unwrap();
+        assert_eq!(speakers_step(&store, &id).unwrap(), Outcome::Done(None));
+        let again = store.load(&id).unwrap();
+        assert_eq!(first.segments, again.segments, "a re-run gives the same transcript");
+        assert_eq!(first.speakers, again.speakers);
+        assert_eq!(again.speakers.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn notes_skip_on_too_few_words_and_retention_follows_processed() {
+        let (store, root) = temp_store("notes");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        let cancel = AtomicBool::new(false);
+        let models = Models::new();
+        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+        let cfg = Config::default();
+        assert!(matches!(run_step(&store, &cfg, &id, Step::Notes, &ctx).unwrap(), Outcome::Skipped(_)));
+        assert!(models.loaded().is_none(), "no model was loaded for nothing");
+        std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[0; 160])).unwrap();
+        let mut policy = cfg.clone();
+        policy.audio.keep = crate::config::KeepAudio::AfterProcessing;
+        queue_graph(&store, &id, &[Step::Notes, Step::Retention], |m| m.finished = true).unwrap();
+        record_outcome(&store, &id, Step::Notes, &Outcome::Skipped("few words".into())).unwrap();
+        assert_eq!(run_step(&store, &policy, &id, Step::Retention, &ctx).unwrap(), Outcome::Done(None));
+        assert!(store.dir(&id).join("system.wav").exists(), "kept: a step was skipped");
+        queue_graph(&store, &id, &[Step::Retention], |_| {}).unwrap();
+        assert!(matches!(run_step(&store, &policy, &id, Step::Retention, &ctx).unwrap(), Outcome::Done(Some(_))));
+        assert!(!store.dir(&id).join("system.wav").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Runs the real models. `FOFOCA_DIAR_WAV=<16 kHz mono wav> cargo test -- --ignored speakers_step`
     /// (pyannote-rs' public `6_speakers.wav` works); models from the default config paths.
     #[test]
     #[ignore]
     fn speakers_step_on_a_real_recording() {
         let wav = std::env::var("FOFOCA_DIAR_WAV").expect("set FOFOCA_DIAR_WAV");
-        let root = std::env::temp_dir().join(format!("fofoca-pipeline-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = Store::new(&root).unwrap();
+        let (store, root) = temp_store("diar");
         let meta = store.create(&StartInfo { title: "diar".into(), ..Default::default() }).unwrap();
         std::fs::copy(&wav, store.dir(&meta.id).join("system.wav")).unwrap();
         let secs = audio::read_wav(std::path::Path::new(&wav)).unwrap().len() as f64 / audio::SAMPLE_RATE as f64;
@@ -195,9 +660,6 @@ mod tests {
             StepResult::Done { speakers, took_s } => {
                 let m = store.load(&meta.id).unwrap();
                 eprintln!("{speakers} voices in {took_s:.1}s; {before} lines -> {}", m.segments.len());
-                for s in &m.segments {
-                    eprintln!("{:6.1}-{:6.1} {:?}", s.start, s.end, s.speaker);
-                }
                 assert!(speakers >= 2, "a multi-speaker file has more than one voice");
                 assert!(m.segments.iter().all(|s| s.speaker.is_some()));
                 assert!(m.meta.steps_done.contains(&STEP_SPEAKERS.to_string()));

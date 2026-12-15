@@ -4,6 +4,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct ImportInfo {
     pub duration_s: f64,
@@ -39,6 +40,38 @@ fn parse_probe(json: &str) -> Result<ImportInfo> {
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.with_timezone(&chrono::Local).to_rfc3339());
     Ok(ImportInfo { duration_s, created_at })
+}
+
+/// [`convert`] that kills ffmpeg and fails as soon as `cancel` is set (spec 028).
+pub fn convert_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
+    let mut child = tool("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(src)
+        .args(["-vn", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-f", "wav"])
+        .arg(dst)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running ffmpeg (is it installed?)")?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("cancelled");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    if !status.success() {
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut e, &mut err);
+        }
+        bail!("ffmpeg couldn't convert {}: {}", src.display(), err.trim());
+    }
+    Ok(())
 }
 
 /// Any audio (or video) ffmpeg reads → 16 kHz mono s16 WAV.

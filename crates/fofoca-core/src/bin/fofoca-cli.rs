@@ -64,7 +64,7 @@ fn run() -> Result<()> {
         Some("transcript") => transcript(&cfg, &store, &args[1..]),
         Some("retranscribe") => {
             let id = args.get(1).context("usage: retranscribe <id>")?;
-            let report = pipeline::retranscribe(&store, &cfg, id, &offline_hooks())?;
+            let report = pipeline::retranscribe(&store, &cfg, id, &|_, _| {})?;
             println!("You {}, Call {}, tracks {:.1}s", report.tracks.you, report.tracks.call, report.tracks.took_s);
             println!("Speakers {}, notes {}", report.speakers, report.notes);
             Ok(())
@@ -148,16 +148,12 @@ fn transcript(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         }
         "use" if args.len() == 3 => {
             store.select_transcript(id, source.context(USAGE)?)?;
-            let (speakers, notes) = pipeline::finish_transcript(store, cfg, id, &offline_hooks(), false)?;
+            let (speakers, notes) = pipeline::finish_transcript(store, cfg, id)?;
             println!("Speakers {speakers}, notes {notes}");
         }
         _ => bail!(USAGE),
     }
     Ok(())
-}
-
-fn offline_hooks() -> pipeline::Hooks<'static> {
-    pipeline::Hooks { progress: &|_, _| {}, yield_gpu: &|| false }
 }
 
 
@@ -544,8 +540,9 @@ fn eval_notes(cfg: &Config, args: &[String]) -> Result<()> {
 
 /// Offline evaluation uses the same packed Call track as an import.
 fn transcribe_segments(cfg: &Config, samples: &[i16]) -> Result<Vec<fofoca_core::Segment>> {
-    let hooks = fofoca_core::pipeline::Hooks { progress: &|_, _| {}, yield_gpu: &|| false };
-    pipeline::transcribe_track(&mut pipeline::TrackAsr::new(None), fofoca_core::model::Track::Call, samples, cfg, &hooks)
+    let server = ModelServer::start(Kind::Whisper, cfg, cfg.live_devices().0)?;
+    let client = WhisperClient::new(&server.base_url)?;
+    pipeline::transcribe_track(&client, fofoca_core::model::Track::Call, samples, cfg, &|_| {}, &std::sync::atomic::AtomicBool::new(false))
 }
 
 /// Import a recording made elsewhere as a meeting (spec 012) and print its notes.
@@ -563,9 +560,8 @@ fn import(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         ..Default::default()
     })?;
     eprintln!("meeting {} ({:.0}s of audio)", meta.id, info.duration_s);
-    let progress = |step: &str, p: f64| eprint!("\r{step:<13} {:3.0}%   ", p * 100.0);
-    let hooks = fofoca_core::pipeline::Hooks { progress: &progress, yield_gpu: &|| false };
-    fofoca_core::pipeline::run_import(store, cfg, &meta.id, &path, &hooks)?;
+    let progress = |step: pipeline::Step, p: f64| eprint!("\r{:<13} {:3.0}%   ", step.id(), p * 100.0);
+    pipeline::run_import(store, cfg, &meta.id, &path, &progress)?;
     eprintln!();
     let m = store.load(&meta.id)?;
     match &m.notes {

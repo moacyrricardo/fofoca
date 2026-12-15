@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::collections::HashSet;
 
 use crate::config::Config;
-use crate::pipeline::{self, Hooks};
+use crate::pipeline::{self, Step};
 use crate::store::Store;
 
 #[derive(Serialize, Clone, Debug)]
@@ -60,13 +60,13 @@ impl Jobs {
                 for job in rx {
                     let id = job.id();
                     let ev = |step: &str, progress: f64, error| sink(JobEvent { meeting_id: id.to_owned(), step: step.into(), progress, error });
-                    let progress = |step: &str, p: f64| ev(step, p, None);
-                    let yield_gpu = || rec.load(Ordering::SeqCst);
-                    let hooks = Hooks { progress: &progress, yield_gpu: &yield_gpu };
-                    hooks.wait_for_gpu();
+                    let progress = |step: Step, p: f64| ev(step.id(), p, None);
+                    while rec.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
                     let result = match &job {
-                        Job::Import { src, .. } => pipeline::run_import(&store, &cfg(), id, src, &hooks),
-                        Job::Retranscribe { .. } => pipeline::retranscribe(&store, &cfg(), id, &hooks).map(|_| ()),
+                        Job::Import { src, .. } => pipeline::run_import(&store, &cfg(), id, src, &progress),
+                        Job::Retranscribe { .. } => pipeline::retranscribe(&store, &cfg(), id, &progress).map(|_| ()),
                     };
                     active.lock().unwrap().remove(id);
                     match result {
