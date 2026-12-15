@@ -14,9 +14,12 @@ Start a build: no issue step and no `Linear:` header. Create `…-slug-build` fr
                run it here until a plugin version honours `Tracker: none`.)
 Specs dir:     specs/
 Commit/PR division: AGENTS.md "Specs and process" (there is no CONTRIBUTING.md)
-API Modules:   none (`fofoca-core` is only consumed inside this workspace)
 Version-bump policy: AGENTS.md "Versions and releases" — only a release PR bumps, all three
                version files together; spec and fix PRs never bump.
+
+## API Modules
+
+None. `fofoca-core` is only consumed inside this workspace, so `finish` adds no API Diff.
 
 ## Build & test
 
