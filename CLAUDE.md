@@ -6,6 +6,12 @@ Tracker:       none — `specs/` and `specs/CATALOG.md` are the tracker (no Line
                Projects); specs carry no `Issue:` header
 Branch prefix: spec-only PR `moacyrricardo/spec-NNN-slug`; build on
                `moacyrricardo/spec-NNN-slug-build`, stacked on the spec PR
+Start a build: no issue step and no `Linear:` header. Create `…-slug-build` from the spec branch;
+               its FIRST commit is the `todo → doing` rename (`spec-NNN Start build (todo→doing)`)
+               with the header `Status: doing` / `Branch: <build branch>`. The rename never goes
+               to `main` and is never pushed to `main`; the build PR's base is the spec branch.
+               (spec-workflow 0.2.2's `start` still assumes Linear and a push to `main`: don't
+               run it here until a plugin version honours `Tracker: none`.)
 Specs dir:     specs/
 Commit/PR division: AGENTS.md "Specs and process" (there is no CONTRIBUTING.md)
 API Modules:   none (`fofoca-core` is only consumed inside this workspace)
