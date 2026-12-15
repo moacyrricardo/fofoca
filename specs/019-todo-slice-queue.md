@@ -209,3 +209,18 @@ warnings), and in `app/`: `npx svelte-check && npm test && npm run build`.
 - **Overlapping speech** gives two lines with close starts.
 - **Echo**, **track alignment (021)** and **live speaker separation** are out of scope.
 - The thresholds were tuned on one call; more calls may move them.
+
+## Review notes
+
+Review of #24 at `28003fe` (2026-12-01):
+- **S1 (pause rule):** one rule in `SpeechOpts` terms. Slices close at a raw gap of ≥ `pause_ms`
+  (400 ms) before padding and merging; spans inside a slice are `speech_spans`' own. The measured
+  rows used #25's detector, so this rule is unmeasured. Agreement test defined. Decisions 1–2, §1.
+- **S2 (ordering):** `transcript.jsonl` and the four sorting readers are named, matching 018
+  Decision 4, with a store test. Decision 6, §3.
+- **S3 (gate):** Decision 11 now refers to 018 Decision 6 instead of restating it; `--mixed`
+  keeps its own mix and labels. §4.
+- **S4 (`Slice`):** slices carry their speech spans; every request is packed from spans (inner
+  pauses aren't sent, and a line across a joint splits); the 28 s counts packed audio; `Request`
+  is defined. Decision 5, §1–§2.
+
