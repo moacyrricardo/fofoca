@@ -140,6 +140,10 @@ async fn separate_speakers(app: AppHandle, id: String, separate_mic: Option<bool
         if state.session.lock().unwrap().as_ref().is_some_and(|s| s.meeting.id == id) {
             return Err("this meeting is still being recorded".to_string());
         }
+        // Held from the choice through separating and writing the result: no other speakers run
+        // (e.g. after leaving and reopening the meeting) and no queued processing can read an
+        // older choice and write over this one (spec 025).
+        let _hold = state.jobs.hold(&id).map_err(err)?;
         if let Some(on) = separate_mic {
             fofoca_core::pipeline::set_separate_mic(&state.store, &id, on).map_err(err)?;
         }

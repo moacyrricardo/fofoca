@@ -85,6 +85,9 @@ let live: MeetingMeta | null = null;
 const emit = (e: SessionEvent) => listener?.(e);
 
 let jobListener: ((e: JobEvent) => void) | null = null;
+/** Meetings held by a speakers run or a processing job: mirrors `jobs::Jobs::hold` (spec 025). */
+const busy = new Set<string>();
+export const BUSY = "this meeting is already being processed — try again when it finishes";
 export function onJob(cb: (e: JobEvent) => void): () => void {
   jobListener = cb;
   return () => (jobListener = null);
@@ -140,6 +143,8 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       const m = meetings.find((x) => x.meta.id === args?.id);
       if (!m || m.meta.audio_deleted_at) throw new Error("The audio was deleted");
       if (live?.id === m.meta.id) throw new Error("This meeting is still recording");
+      if (busy.has(m.meta.id)) throw new Error(BUSY);
+      busy.add(m.meta.id);
       const w = config.config.workflow!;
       const steps: [JobEvent["step"], number][] = [["tracks", 0], ["tracks", 0.5], ["tracks", 1]];
       if (w.speakers_after) steps.push(["speakers", 0]);
@@ -147,7 +152,10 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
       steps.push(["done", 1]);
       jobListener?.({ meeting_id: m.meta.id, step: "queued", progress: 0 });
       steps.forEach(([step, progress], i) => window.setTimeout(() => {
-        if (step === "done") m.meta.steps_done = ["tracks", ...(w.speakers_after ? ["speakers"] : []), ...(w.notes_after ? ["notes"] : [])];
+        if (step === "done") {
+          m.meta.steps_done = ["tracks", ...(w.speakers_after ? ["speakers"] : []), ...(w.notes_after ? ["notes"] : [])];
+          busy.delete(m.meta.id);
+        }
         jobListener?.({ meeting_id: m.meta.id, step, progress });
       }, 600 + i * 750));
       return undefined as T;
@@ -192,6 +200,7 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     }
     case "separate_speakers": {
       const m = meetings.find((x) => x.meta.id === args?.id)!;
+      if (busy.has(m.meta.id)) throw new Error(BUSY);
       // Mirrors pipeline::set_separate_mic (spec 025): on needs the mic audio; off needs none.
       if (args?.separateMic === true && (m.meta.imported_from || m.meta.audio_deleted_at)) {
         throw new Error(`Can't separate the voices on the mic: ${m.meta.imported_from ? "an imported recording has no mic track" : "the mic audio is no longer stored"}.`);
@@ -202,8 +211,9 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
         dropMicVoices(m);
         return structuredClone(m) as T;
       }
+      busy.add(m.meta.id);
       fakeSeparate(m);
-      return new Promise((r) => setTimeout(() => r(structuredClone(m) as T), 900));
+      return new Promise((r) => setTimeout(() => { busy.delete(m.meta.id); r(structuredClone(m) as T); }, 900));
     }
     case "list_meetings": return meetings.map((m) => m.meta).filter((m) => !args?.label || m.labels?.includes(String(args.label))) as T;
     case "known_labels": {
