@@ -181,3 +181,15 @@ Findings that shape this spec:
   turn. Splitting lines at gaps in word timing is a possible follow-up.
 - **Echo without headphones** gives You lines that repeat the call, live as after the call (020).
 - **Overlapping speech** gives two lines with close starts. There's no interleaving inside a line.
+
+## Review notes
+
+Review of #35 at `c135563` (2026-12-01):
+- **S1 (live file and order):** live appends to `transcript.jsonl`; the four store readers
+  stable-sort by start on read (`read_segments`), plus a store test. Decision 4, §1, §5.
+- **S2 (layouts):** the gate now lists `swap` at Balanced and Fast, `gpu_transcript` at Balanced,
+  and CPU live Whisper at Balanced; GPU memory is unchanged. Decision 6.
+- **S3 (gate):** both runs must pass, every metric has a formula, the You turn is detected from the
+  WAVs, and the baseline is the same-sitting `--mixed` run, which keeps its own mix and labels.
+  Decision 6, §4.
+
