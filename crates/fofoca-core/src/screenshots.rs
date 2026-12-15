@@ -310,19 +310,28 @@ pub fn taken_at(path: &Path) -> Option<(DateTime<FixedOffset>, Source)> {
     taken_at_in(path, &Local)
 }
 
-/// [`taken_at`] with the zone file names are read in.
+/// [`taken_at`] with the zone file names are read in. A read error counts as "no time" here; the
+/// matching code uses [`taken_at_checked`], which tells the two apart.
 pub fn taken_at_in<Tz: TimeZone>(path: &Path, tz: &Tz) -> Option<(DateTime<FixedOffset>, Source)> {
+    taken_at_checked(path, tz).ok().flatten()
+}
+
+/// [`taken_at_in`], but an I/O error reading the header or the file's metadata is an `Err`, not
+/// "no time": a picture whose header can't be read right now must not be dated by its file dates
+/// instead, which could hand it (and its choice) to another meeting (D15). `Ok(None)` only when
+/// the file truly has no time to give.
+pub fn taken_at_checked<Tz: TimeZone>(path: &Path, tz: &Tz) -> std::io::Result<Option<(DateTime<FixedOffset>, Source)>> {
     if let Some(t) = path.file_stem().and_then(|s| name_time(&s.to_string_lossy(), tz)) {
-        return Some((t, Source::Name));
+        return Ok(Some((t, Source::Name)));
     }
-    if let Some(t) = png_creation_time(path) {
-        return Some((t, Source::Png));
+    if let Some(t) = png_creation_time_checked(path)? {
+        return Ok(Some((t, Source::Png)));
     }
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = std::fs::metadata(path)?;
     if let Ok(t) = meta.created() {
-        return Some((DateTime::<Local>::from(t).fixed_offset(), Source::Created));
+        return Ok(Some((DateTime::<Local>::from(t).fixed_offset(), Source::Created)));
     }
-    meta.modified().ok().map(|t| (DateTime::<Local>::from(t).fixed_offset(), Source::Modified))
+    Ok(meta.modified().ok().map(|t| (DateTime::<Local>::from(t).fixed_offset(), Source::Modified)))
 }
 
 /// The time in a GNOME (`Screenshot From 2026-12-10 14-09-45`) or KDE Spectacle
@@ -342,35 +351,51 @@ pub fn name_time<Tz: TimeZone>(stem: &str, tz: &Tz) -> Option<DateTime<FixedOffs
 /// The `Creation Time` of a PNG's `tEXt` chunks, reading only the header chunks before `IDAT`
 /// (never the pixels). `None` for other files, when there is none, or when it isn't a known shape.
 pub fn png_creation_time(path: &Path) -> Option<DateTime<FixedOffset>> {
-    let mut f = BufReader::new(std::fs::File::open(path).ok()?);
+    png_creation_time_checked(path).ok().flatten()
+}
+
+/// [`png_creation_time`], with I/O errors kept apart: opening or reading the file failing is an
+/// `Err`. A file that ends early (not a PNG, or truncated) has no time: `Ok(None)`.
+pub fn png_creation_time_checked(path: &Path) -> std::io::Result<Option<DateTime<FixedOffset>>> {
+    fn eof_is_none<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    let mut f = BufReader::new(std::fs::File::open(path)?);
     let mut signature = [0u8; 8];
-    f.read_exact(&mut signature).ok()?;
-    if signature != PNG_SIGNATURE {
-        return None;
+    if eof_is_none(f.read_exact(&mut signature))?.is_none() || signature != PNG_SIGNATURE {
+        return Ok(None);
     }
     for _ in 0..MAX_CHUNKS {
         let mut head = [0u8; 8];
-        f.read_exact(&mut head).ok()?;
+        if eof_is_none(f.read_exact(&mut head))?.is_none() {
+            return Ok(None);
+        }
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let kind = &head[4..8];
         if kind == b"IDAT" || kind == b"IEND" {
-            return None;
+            return Ok(None);
         }
         if kind == b"tEXt" && len <= MAX_TEXT_CHUNK {
             let mut data = vec![0u8; len];
-            f.read_exact(&mut data).ok()?;
-            f.seek_relative(4).ok()?; // CRC
+            if eof_is_none(f.read_exact(&mut data))?.is_none() {
+                return Ok(None);
+            }
+            f.seek_relative(4)?; // CRC
             let Some(nul) = data.iter().position(|b| *b == 0) else { continue };
             if &data[..nul] == b"Creation Time" {
                 // tEXt is Latin-1
                 let text: String = data[nul + 1..].iter().map(|&b| b as char).collect();
-                return parse_creation_time(&text);
+                return Ok(parse_creation_time(&text));
             }
         } else {
-            f.seek_relative(len as i64 + 4).ok()?;
+            f.seek_relative(len as i64 + 4)?;
         }
     }
-    None
+    Ok(None)
 }
 
 /// A creation time with an offset: RFC 3339, RFC 2822, or GLib's `%c` in English or Portuguese
@@ -702,24 +727,28 @@ pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMe
 }
 
 /// [`scan_in`], reusing `known` fingerprints (by `~` path) when size and mtime are unchanged, so
-/// a re-scan doesn't re-hash every picture. A matched file that can't be read whole makes the scan
-/// incomplete (D15).
+/// a re-scan doesn't re-hash every picture. A file whose time or bytes can't be read right now is
+/// **skipped**, not dated by other means: it isn't added, and if it's already listed the merge
+/// keeps its row and choice as they are (D15). The folder itself failing makes the scan incomplete.
 pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz, known: &std::collections::HashMap<String, Fingerprint>) -> Option<Vec<Item>> {
     let cands = candidates_of(meta, others, recording);
     let folder = collapse_home(&std::fs::canonicalize(dir).ok()?);
     let mut found: Vec<(DateTime<FixedOffset>, Item)> = Vec::new();
     for path in candidates(dir)? {
-        let Some((t, source)) = taken_at_in(&path, tz) else { continue };
+        let Ok(Some((t, source))) = taken_at_checked(&path, tz) else { continue };
         // D13: kept only when this meeting owns it
         if owner(t, &cands).map(|o| o.id.as_str()) != Some(meta.id.as_str()) {
             continue;
         }
         let Some(p) = meeting_time(meta, t) else { continue };
         let tilde = collapse_home(&path);
-        let m = std::fs::metadata(&path).ok()?;
+        let Ok(m) = std::fs::metadata(&path) else { continue };
         let fp = match known.get(&tilde) {
             Some(k) if k.size == m.len() && k.mtime_ns == mtime_ns(&m) => k.clone(),
-            _ => fingerprint(&path).ok()?,
+            _ => match fingerprint(&path) {
+                Ok(fp) => fp,
+                Err(_) => continue,
+            },
         };
         let item = Item { id: 0, path: tilde, folder: folder.clone(), fingerprint: Some(fp), taken_at: t.to_rfc3339(), source, at_s: p.at_s, place: p.place, added_at: now.into(), choice: None, suggestion: None, replaced_at: None };
         found.push((t, item));
@@ -908,11 +937,12 @@ pub fn refresh_live(store: &Store, settings: &dyn Fn() -> ScreenshotsConfig, id:
         // D13 by the time the file holds now when it was rewritten since it was fingerprinted
         // (size or mtime differ): a replacement under the same name can carry another time, and
         // then belongs to whichever meeting that time falls in. An untouched file keeps its saved
-        // time, and so does one that can't be read.
+        // time, and so does one whose header can't be read right now: it's never dated by its
+        // file dates instead (an I/O error isn't "no time").
         let owned = |i: &Item| {
             let path = file_of(i);
             let rewritten = std::fs::metadata(&path).ok().is_some_and(|m| i.fingerprint.as_ref().is_none_or(|f| f.size != m.len() || f.mtime_ns != mtime_ns(&m)));
-            let now_t = if rewritten { taken_at_in(&path, &Local).map(|(t, _)| t) } else { None };
+            let now_t = if rewritten { taken_at_checked(&path, &Local).ok().flatten().map(|(t, _)| t) } else { None };
             now_t.or_else(|| parse(&i.taken_at)).is_none_or(|t| owner(t, &cands).is_some_and(|o| o.id == meta.id))
         };
         let check = |i: &Item| match file_state(&file_of(i)) {
@@ -1667,6 +1697,83 @@ pub(crate) mod tests {
         assert!(l.items[1..].iter().all(held_back), "the rest wait for a choice on bytes now known");
         assert_eq!(super::kept(&l).count(), 0);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #52 S9: a picture dated only by its PNG header, left out, whose file becomes unreadable for a
+    /// while with an mtime outside the call. The header read failing must not date it by the mtime
+    /// (handing it, and its Leave out, to nobody): the row and the choice stay, and come back as
+    /// they were once the file is readable again. The same for a v1 (unfingerprinted) Leave out.
+    #[test]
+    fn an_unreadable_header_keeps_the_row_and_its_leave_out() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: as root, chmod 000 doesn't stop reads");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        for legacy in [false, true] {
+            let root = temp_dir(if legacy { "s9-v1" } else { "s9" });
+            let shots = root.join("Screenshots");
+            std::fs::create_dir_all(&shots).unwrap();
+            let store = Store::new(root.join("meetings")).unwrap();
+            let start = (Local::now().fixed_offset() - Duration::hours(1)).with_nanosecond(0).unwrap();
+            let mut m = store.create(&crate::StartInfo { started_at: Some(start.to_rfc3339()), ..Default::default() }).unwrap();
+            m.finished = true;
+            m.duration_s = 600.0;
+            m.ended_at = Some((start + Duration::seconds(600)).to_rfc3339());
+            store.save_meta(&m).unwrap();
+            let cfg = ScreenshotsConfig { enabled: true, dir: shots.clone() };
+            let now = Local::now().fixed_offset();
+            // the name says nothing; only the header dates it, 2 min into the call
+            let pic = shots.join("slide.png");
+            let created = (start + Duration::seconds(120)).to_rfc3339();
+            std::fs::write(&pic, png(&[("Creation Time", &created)], &[])).unwrap();
+            if legacy {
+                let folder = collapse_home(&std::fs::canonicalize(&shots).unwrap());
+                let v1 = format!(
+                    r#"{{"version":1,"folder":"{folder}","reviewed_at":null,"items":[{{"path":"{folder}/slide.png","taken_at":"{}","source":"png","at_s":120,"place":"during","added_at":"x","choice":"leave_out"}}]}}"#,
+                    (start + Duration::seconds(120)).to_rfc3339()
+                );
+                std::fs::write(store.dir(&m.id).join("screenshots.json"), v1).unwrap();
+            } else {
+                let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+                assert_eq!(l.items.len(), 1);
+                let (rev, id) = (l.revision, l.items[0].id);
+                store.update_screenshots(&m.id, |x| x.map(|mut x| { set_choice(&mut x, rev, id, Some(Choice::LeaveOut)).unwrap(); x })).unwrap();
+            }
+            let before = store.screenshots(&m.id).unwrap();
+            // the mtime moves far outside the call, and the contents can't be read for a while
+            let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+            std::fs::File::options().write(true).open(&pic).unwrap().set_modified(old).unwrap();
+            std::fs::set_permissions(&pic, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(taken_at_checked(&pic, &Local).is_err(), "a header that can't be read is an error, not 'no time'");
+            let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+            assert_eq!(l.items.len(), 1, "legacy={legacy}: the row stays");
+            assert_eq!((l.items[0].id, l.items[0].choice), (before.items[0].id, Some(Choice::LeaveOut)), "legacy={legacy}: same picture, still left out");
+            // readable again: the same row, still left out, not a new unreviewed picture
+            std::fs::set_permissions(&pic, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let l = refresh(&store, &cfg, &m.id, now).unwrap().unwrap();
+            assert_eq!(l.items.len(), 1, "legacy={legacy}: not added again");
+            let i = &l.items[0];
+            assert_eq!((i.id, i.choice), (before.items[0].id, Some(Choice::LeaveOut)), "legacy={legacy}: the exclusion survived");
+            assert!(i.fingerprint.is_some(), "legacy={legacy}: fingerprinted now that it can be read");
+            assert_eq!(super::kept(&l).count(), 0, "legacy={legacy}: not shown or exported");
+            assert_eq!(review_pending(&l), 0);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn png_header_errors_are_not_missing_times() {
+        let dir = temp_dir("png-checked");
+        assert!(png_creation_time_checked(&dir.join("absent.png")).is_err(), "can't open: an error");
+        std::fs::write(dir.join("short.png"), &PNG_SIGNATURE[..5]).unwrap();
+        assert_eq!(png_creation_time_checked(&dir.join("short.png")).unwrap(), None, "truncated: no time");
+        std::fs::write(dir.join("photo.jpg"), b"\xff\xd8\xff\xe0 not a png").unwrap();
+        assert_eq!(png_creation_time_checked(&dir.join("photo.jpg")).unwrap(), None);
+        std::fs::write(dir.join("plain.png"), png(&[], &[])).unwrap();
+        assert_eq!(png_creation_time_checked(&dir.join("plain.png")).unwrap(), None, "no Creation Time: no time");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
