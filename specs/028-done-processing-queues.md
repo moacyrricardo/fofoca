@@ -417,7 +417,9 @@ All three landed on `main` before this spec was built, so it takes in their afte
   - `skipped`: the steps of the current graph that were skipped. A meeting is `processed` once only
     `retention` is left and `skipped` is empty, and this holds across a restart.
   - `import_source`: the imported file's full path. `imported_from` holds only the file name, and
-    a `convert` resumed after a quit needs the path.
+    a `convert` resumed after a quit needs the path. Written into D8 after the spec review (#53
+    S3). Since then it is removed once `convert` is recorded done
+    (`imports_cut_before_conversion_convert_their_own_same_named_files`).
 - **Imports are `finished` when they are queued**, so an import cut by a quit is picked up at the
   next start (D8 re-queues `finished` meetings only).
 - **Threads.** Whisper and the text model each have a worker thread that lives as long as the
