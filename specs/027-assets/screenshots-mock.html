@@ -682,7 +682,7 @@ code { font-size: 12.5px; color: var(--ink-2); }
     else if (t.dataset.back) { var b = SHOTS[+t.dataset.back]; b.ex = false; b.choice = "k"; render(); }
     else if (t.dataset.tab) { tab = t.dataset.tab; focusAt = null; render(); }
     else if (t.dataset.jump) jump(+t.dataset.jump);
-    else if (t.dataset.goto) { screen = "settings"; render(); }
+    else if (t.dataset.goto) { leaveMeeting(); screen = "settings"; render(); }
     else if (t.dataset.p) { $("fpath").textContent = t.dataset.p; $("picker").classList.remove("show"); if (state === "missing") $("state").value = state = "plain"; render(); }
     else if (t.dataset.line) seekTo(+t.dataset.line, true);
     else if (t.id === "toggleEx") { showEx = !showEx; renderGrid(); }
@@ -705,7 +705,9 @@ code { font-size: 12.5px; color: var(--ink-2); }
     if (e.key === " " && tab === "transcript" && screen === "meeting" && e.target.tagName !== "INPUT") { e.preventDefault(); setPlaying(!playing); }
   });
   $("navMeet").onclick = function(){ screen = "meeting"; render(); };
-  $("navSet").onclick = function(){ screen = "settings"; render(); };
+  // Leaving the meeting page discards the review draft (D7 A2); switching tabs inside it keeps it.
+  function leaveMeeting(){ if (screen === "meeting") { SHOTS.forEach(function(s){ delete s.draft; }); closeV(); } }
+  $("navSet").onclick = function(){ leaveMeeting(); screen = "settings"; render(); };
   $("choose").onclick = function(){ $("picker").classList.toggle("show"); };
   $("useDefault").onclick = function(){ $("fpath").textContent = "~/Pictures/Screenshots"; render(); };
   $("swOn").onchange = function(){ state = this.checked ? ($("swTriage").checked ? "triage" : "plain") : "off"; $("state").value = state; render(); };
