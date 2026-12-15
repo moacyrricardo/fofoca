@@ -325,7 +325,6 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   stay until `record_outcome` has written the merge's outcome, and a merge that finds no file for
   a track step recorded as done fails instead of publishing the other track
   (`a_merge_cut_before_its_outcome_publishes_both_tracks_on_restart`).
-
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
 1. the rename on its own;
@@ -349,7 +348,16 @@ processes anything after Stop.
   - a restart runs only the steps still queued;
   - Retry goes first.
 - I ran the scheduler tests about 400 times. One run failed and could not be reproduced in the
-  330 runs that followed.
+  330 runs that followed. **Found in the review round:** on a busy disk the runner tests failed
+  often (2 runs in 8 on the unchanged build). A backtrace at the stall showed no deadlock: one
+  `meta.json` rename (ext4 flushes a file renamed over another) took seconds while holding the
+  store's process-wide meta lock, and every step's outcome waited behind it, past the tests' 5 s
+  bound. The tests also asserted that the runner had forgotten a meeting as soon as its queue
+  was empty on disk, but the runner drops it only after that write. The tests now wait for both
+  (30 s bound), and the back-to-back test's `wait_released` is a sync point only. The 3 s bound
+  stays in the cancel test, where both cancelled steps are blocked. 0 failures in 40 runs under
+  the same disk load. Not changed: holding the meta lock across the rename. A slow disk delays
+  every meta write, including the UI's.
 - Browser preview (fake backend, headless Chromium): `#processing`, `#back-to-back`, `#failed`
   and `#list` match the mock.
 

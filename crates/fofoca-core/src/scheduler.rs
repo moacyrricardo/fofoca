@@ -920,10 +920,13 @@ mod runner_tests {
         }
     }
 
+    /// Wait for a condition the runner's threads bring about. The bound is generous: each step
+    /// outcome is a `meta.json` rename under the store's process-wide lock, and on a busy disk
+    /// one rename alone has taken seconds (ext4 flushes the data of a file renamed over another).
     fn until(what: &str, f: impl Fn() -> bool) {
         let t0 = Instant::now();
         while !f() {
-            assert!(t0.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+            assert!(t0.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -961,7 +964,8 @@ mod runner_tests {
         assert!(m.processed);
         assert_eq!(env.starts(&id).iter().filter(|s| **s == TrackCall).count(), 2, "the call track ran again");
         assert!(GRAPH.iter().all(|s| env.out(&id, *s)));
-        assert!(!s.is_pending(&id));
+        // The last outcome is on disk before the runner forgets the meeting.
+        until("forgotten", || !s.is_pending(&id));
     }
 
     #[test]
@@ -974,7 +978,9 @@ mod runner_tests {
         until("first running", || env.state(&first, TrackCall) == Some(StepStatus::Running));
         // the second recording starts while the first is being processed
         s.recording(true, &Config::default());
-        assert!(s.wait_released(Duration::from_secs(3)));
+        // Only a sync point: the 3 s bound is the cancel test's, where both steps are blocked.
+        // Here `diarize` may already be writing its outcome, which a busy disk can hold longer.
+        assert!(s.wait_released(Duration::from_secs(30)));
         env.release();
         // ... and stops: its meeting is handed over, the slot is free
         let second = env.meeting(&GRAPH, "2026-11-20T11:00:00-03:00");
@@ -982,7 +988,7 @@ mod runner_tests {
         s.enqueue(&second, Class::AfterCall).unwrap();
         until("both processed", || env.meta(&first).queued.is_empty() && env.meta(&second).queued.is_empty());
         assert!(env.meta(&first).processed && env.meta(&second).processed);
-        assert_eq!(s.pending_count(), 0);
+        until("both forgotten", || s.pending_count() == 0);
         // the older meeting's GPU steps went first
         let order: Vec<(String, Step)> = env.fake.started.lock().unwrap().iter().filter(|(_, st)| *st == TrackCall).cloned().collect();
         assert_eq!(order.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), [first.as_str(), first.as_str(), second.as_str()]);
