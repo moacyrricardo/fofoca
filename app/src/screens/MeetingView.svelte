@@ -13,7 +13,7 @@
   import { load as loadAudio, play, player, seek, skip, toggle, unload as unloadAudio } from "../lib/player.svelte";
   import { lineAt, wordAt, wordTimes } from "../lib/replay";
   import { emptyVoicesText, foundVoicesText, micNamed, micToggle, switchMic, voiceGroups, voicesOf } from "../lib/speakers";
-  import { bannerText, currentAt, draftAfterReload, draftChoose, draftEntries, draftKeepAll, kept as keptShots, label as shotLabel, lineAtOrAfter, placeInline, tabVisible, ticks, viewerList, withDraft, type Draft } from "../lib/screenshots";
+  import { bannerText, currentAt, draftAfterReload, draftChoose, draftEntries, draftKeepAll, draftSet, reloadNotice, kept as keptShots, label as shotLabel, lineAtOrAfter, placeInline, tabVisible, ticks, viewerList, withDraft, type Draft } from "../lib/screenshots";
   import { clockTime } from "../lib/format";
   import ScreenshotsTab from "./ScreenshotsTab.svelte";
   import ScreenshotViewer from "./ScreenshotViewer.svelte";
@@ -127,7 +127,10 @@
     api.meetingScreenshots(want).then((v) => {
       if (want !== id) return;
       shots = v;
-      draft = draftAfterReload(draft, v.items);
+      const r = draftAfterReload(draft, v.items);
+      draft = r.draft;
+      const note = reviewing ? reloadNotice(r.dropped) : null;
+      if (note) notify(note, true);
       if (preview && ["#review", "#shots", "#viewer"].includes(location.hash) && tab !== "shots") { // browser preview only
         openShots();
         if (location.hash === "#viewer" && v.items.length) openViewer(keptShots(v.items)[0]?.id ?? v.items[0].id, false);
@@ -156,11 +159,14 @@
     } catch (e) {
       const msg = String(e);
       if (!/stale|no_such_picture/.test(msg)) return notify(msg, true);
+      let note: string | null = null;
       try {
         shots = await api.meetingScreenshots(id);
-        draft = draftAfterReload(draft, shots.items);
+        const r = draftAfterReload(draft, shots.items);
+        draft = r.draft;
+        note = reloadNotice(r.dropped);
       } catch { /* keep what we have */ }
-      notify("The screenshots changed meanwhile — your choices are kept; press Done again.", true);
+      notify(note ?? "The screenshots changed meanwhile — your choices are kept; press Done again.", true);
     }
   }
   async function shotCall(f: () => Promise<ShotView>): Promise<boolean> {
@@ -203,11 +209,13 @@
   /** The viewer inside review edits the draft (D8), outside it acts at once. */
   const viewerItems = $derived(viewAll ? viewerList(withDraft(shotItems, draft), true) : viewerList(shotItems, false));
   function viewerExclude(item: number) {
-    if (viewAll) draft = { ...draft, [item]: "leave_out" };
+    const s = shotItems.find((x) => x.id === item);
+    if (viewAll) { if (s) draft = draftSet(draft, s, "leave_out"); }
     else void leaveOut(item);
   }
   function viewerPutBack(item: number) {
-    if (viewAll) draft = { ...draft, [item]: "keep" };
+    const s = shotItems.find((x) => x.id === item);
+    if (viewAll) { if (s) draft = draftSet(draft, s, "keep"); }
     else void choose(item, "keep");
   }
   async function showInTranscript(t: number) {

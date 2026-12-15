@@ -189,9 +189,11 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     }
     case "apply_screenshot_review": {
       const l = checkedShots(String(args?.id), Number(args?.revision));
-      const drafts = (args?.drafts as { item: number; choice: ShotChoice | null }[]) ?? [];
+      const drafts = (args?.drafts as { item: number; sha256: string; choice: ShotChoice | null }[]) ?? [];
       const missing = drafts.find((d) => !l.items.some((i) => i.id === d.item));
       if (missing) throw new Error(`no_such_picture: picture ${missing.item} isn't listed for this meeting any more`);
+      // D7: an edit made on other bytes than the picture holds now refuses the whole Done
+      if (drafts.some((d) => l.items.find((i) => i.id === d.item)!.sha256 !== d.sha256)) throw new Error(`stale: the screenshots changed meanwhile (now revision ${l.revision}); reload and try again`);
       for (const d of drafts) l.items.find((i) => i.id === d.item)!.choice = d.choice;
       l.items.forEach((i) => { i.choice ??= i.suggestion && !i.suggestion.keep ? "leave_out" : "keep"; i.replaced = false; });
       l.reviewed_at = new Date().toISOString();

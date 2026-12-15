@@ -292,18 +292,27 @@ pub fn set_choice(list: &mut ShotList, revision: u64, id: u64, choice: Option<Ch
     Ok(())
 }
 
+/// One review draft edit (D7): the picture, the sha256 of the bytes the edit was made on (empty for
+/// a row never fingerprinted), and the choice (`None` clears it).
+pub type DraftEdit = (u64, String, Option<Choice>);
+
 /// Done (D7 A2, D14): apply the whole review draft in one step. Drafted pictures take their
 /// drafted choice (`None` clears it); then every picture without a choice takes the suggestion,
-/// or Keep without one; `reviewed_at` is set. All or nothing: a stale revision or an unknown id
-/// refuses the whole draft.
-pub fn apply_review(list: &mut ShotList, revision: u64, drafts: &[(u64, Option<Choice>)], now: &str) -> std::result::Result<(), Refused> {
+/// or Keep without one; `reviewed_at` is set. All or nothing: a stale revision, an unknown id, or
+/// an edit made on other bytes than the picture holds now (a replacement since) refuses the whole
+/// draft, so an old Keep can't land on new bytes.
+pub fn apply_review(list: &mut ShotList, revision: u64, drafts: &[DraftEdit], now: &str) -> std::result::Result<(), Refused> {
     if list.revision != revision {
         return Err(Refused::Stale { current: list.revision });
     }
-    if let Some((id, _)) = drafts.iter().find(|(id, _)| list.item(*id).is_none()) {
+    if let Some((id, _, _)) = drafts.iter().find(|(id, _, _)| list.item(*id).is_none()) {
         return Err(Refused::NoSuchPicture(*id));
     }
-    for (id, choice) in drafts {
+    let listed_sha = |id: u64| list.item(id).and_then(|i| i.fingerprint.as_ref()).map_or("", |f| f.sha256.as_str());
+    if drafts.iter().any(|(id, sha, _)| listed_sha(*id) != sha) {
+        return Err(Refused::Stale { current: list.revision });
+    }
+    for (id, _, choice) in drafts {
         if let Some(i) = list.items.iter_mut().find(|i| i.id == *id) {
             i.choice = *choice;
         }
@@ -1964,7 +1973,7 @@ pub(crate) mod tests {
         assert_eq!(set_choice(&mut copy, l.revision, 9, Some(Choice::Keep)), Err(Refused::NoSuchPicture(9)));
         assert_eq!(copy, l, "a refusal changes nothing");
         // Done is all or nothing: one unknown id refuses the whole draft
-        let draft = [(1, Some(Choice::LeaveOut)), (9, Some(Choice::Keep))];
+        let draft: [DraftEdit; 2] = [(1, String::new(), Some(Choice::LeaveOut)), (9, String::new(), Some(Choice::Keep))];
         assert_eq!(apply_review(&mut copy, l.revision, &draft, "now"), Err(Refused::NoSuchPicture(9)));
         assert_eq!(copy, l);
         assert_eq!(apply_review(&mut copy, l.revision + 5, &draft[..1], "now"), Err(Refused::Stale { current: l.revision }));
@@ -1975,8 +1984,34 @@ pub(crate) mod tests {
         // Done applies the draft, then fills the untouched ones, in one write
         let mut ok = store.screenshots(&id).unwrap();
         let rev = ok.revision;
-        apply_review(&mut ok, rev, &[(2, Some(Choice::LeaveOut))], "2026-12-10T15:00:00-03:00").unwrap();
+        apply_review(&mut ok, rev, &[(2, String::new(), Some(Choice::LeaveOut))], "2026-12-10T15:00:00-03:00").unwrap();
         assert_eq!(ok.items.iter().map(|i| i.choice).collect::<Vec<_>>(), vec![Some(Choice::Keep), Some(Choice::LeaveOut), Some(Choice::Keep)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #51 S7: a draft edit is tied to the bytes it was made on. A picture replaced since (same id,
+    /// new sha256) refuses the whole Done as stale, with nothing written; the edit for an unchanged
+    /// sibling goes through once resent alone.
+    #[test]
+    fn a_draft_edit_on_replaced_bytes_refuses_done() {
+        let (root, store, id) = listed("draft-sha", 2);
+        let fp = |sha: &str| Some(Fingerprint { size: 1, mtime_ns: 1, sha256: sha.into() });
+        store.update_screenshots(&id, |x| x.map(|mut x| { x.items[0].fingerprint = fp("old"); x.items[1].fingerprint = fp("same"); x })).unwrap();
+        // the page made its edits on "old" and "same"; a re-scan then found new bytes in picture 1
+        store.update_screenshots(&id, |x| x.map(|mut x| { x.items[0].fingerprint = fp("new"); x })).unwrap();
+        let l = store.screenshots(&id).unwrap();
+        let file = store.dir(&id).join("screenshots.json");
+        let before = std::fs::read_to_string(&file).unwrap();
+        let edits: [DraftEdit; 2] = [(1, "old".into(), Some(Choice::Keep)), (2, "same".into(), Some(Choice::LeaveOut))];
+        let mut copy = l.clone();
+        assert_eq!(apply_review(&mut copy, l.revision, &edits, "now"), Err(Refused::Stale { current: l.revision }), "the old Keep can't land on new bytes");
+        assert_eq!(copy, l, "nothing applied");
+        store.update_screenshots(&id, |x| x.map(|mut x| { let u = x.clone(); if apply_review(&mut x, l.revision, &edits, "now").is_err() { u } else { x } })).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "nothing written");
+        // the reloaded draft keeps only the unchanged sibling's edit: that goes through
+        let mut ok = l.clone();
+        apply_review(&mut ok, l.revision, &edits[1..], "2026-12-10T15:00:00-03:00").unwrap();
+        assert_eq!(ok.items.iter().map(|i| i.choice).collect::<Vec<_>>(), vec![Some(Choice::Keep), Some(Choice::LeaveOut)]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

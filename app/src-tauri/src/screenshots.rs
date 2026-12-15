@@ -116,6 +116,9 @@ pub fn set_screenshot_choice(state: State<AppState>, id: String, item: u64, choi
 #[derive(serde::Deserialize)]
 pub struct DraftEntry {
     item: u64,
+    /// The sha256 of the bytes the edit was made on (D7); a replacement since refuses the Done.
+    #[serde(default)]
+    sha256: String,
     choice: Option<Choice>,
 }
 
@@ -124,7 +127,7 @@ pub struct DraftEntry {
 #[tauri::command]
 pub fn apply_screenshot_review(state: State<AppState>, id: String, revision: u64, drafts: Vec<DraftEntry>) -> CmdResult<ShotView> {
     let now = chrono::Local::now().to_rfc3339();
-    let drafts: Vec<(u64, Option<Choice>)> = drafts.into_iter().map(|d| (d.item, d.choice)).collect();
+    let drafts: Vec<screenshots::DraftEdit> = drafts.into_iter().map(|d| (d.item, d.sha256, d.choice)).collect();
     change(&state, &id, |l| screenshots::apply_review(l, revision, &drafts, &now))
 }
 
