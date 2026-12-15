@@ -88,7 +88,8 @@ comes from the user's setup**, never from code.
   | `notes` | `speakers` done (or skipped); `merge` when speakers are off | llm |
   | `retention` | every other step of the graph done or skipped | disk |
 
-  Imports add `convert` (ffmpeg, cpu heavy) before everything else; it reads `imported_from`.
+  Imports add `convert` (ffmpeg, cpu heavy) before everything else; it reads `import_source`
+  (D8).
   Steps that are off in Settings (`transcript_after`, `speakers_after`, `notes_after`), or that the
   user skipped (Stop without a summary skips `notes`), are not added. A step that is skipped
   (models missing, audio gone, too few words) counts as done for the steps after it and leaves the
@@ -168,6 +169,15 @@ comes from the user's setup**, never from code.
   app start the scheduler lists meetings with `finished = true` and a non-empty `queued` and
   queues them again; steps already in `steps_done` are not re-run. No separate job journal.
   Meetings from before this spec (no `queued`) are never re-queued on their own.
+  - **Imports are admitted before conversion.** The import command creates the meeting, then
+    writes in one `update_meta` its graph (`convert` first), `finished = true` and
+    `import_source`, the full path of the chosen file. `imported_from` stays the file name, for
+    display. Two files with the same name are two paths, so each import converts its own file.
+    `import_source` stays in `meta.json` only until `convert` is recorded done, and is then
+    removed. It is never shown, exported or logged. A quit before conversion resumes `convert`
+    from that path. If the file has moved, `convert` fails and shows Retry. A crash between
+    creating the meeting and that write leaves an empty, unfinished meeting with nothing queued,
+    because no audio was copied yet: the user imports the file again.
 
 - **D9 · Recording never waits for processing.** `start_recording` refuses only while **another
   recording is live**. At Stop, the session writes the WAVs, `finished = true`, `queued` and
@@ -300,7 +310,9 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   - `skipped`: the steps of the current graph that were skipped. A meeting is `processed` once only
     `retention` is left and `skipped` is empty, and this holds across a restart.
   - `import_source`: the imported file's full path. `imported_from` holds only the file name, and
-    a `convert` resumed after a quit needs the path.
+    a `convert` resumed after a quit needs the path. Written into D8 after the spec review (#53
+    S3). Since then it is removed once `convert` is recorded done
+    (`imports_cut_before_conversion_convert_their_own_same_named_files`).
 - **Imports are `finished` when they are queued**, so an import cut by a quit is picked up at the
   next start (D8 re-queues `finished` meetings only).
 - **Threads.** Whisper and the text model each have a worker thread that lives as long as the

@@ -194,6 +194,13 @@ pub fn record_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) ->
     if step == Step::Merge {
         tracks::remove_track_files(store, id);
     }
+    // The imported file's full path is kept only until it is converted (spec 028, D8). Best
+    // effort: the outcome is already recorded, and a path left behind is only a path.
+    if step == Step::Convert && matches!(outcome, Outcome::Done(_)) {
+        if let Ok(m) = store.update_meta(id, |m| m.import_source = None) {
+            return Ok(m);
+        }
+    }
     Ok(meta)
 }
 
@@ -687,6 +694,41 @@ mod tests {
         cancel.store(false, Ordering::SeqCst);
         assert_eq!(run_step(&store, &Config::default(), &id, Step::Convert, &ctx).unwrap(), Outcome::Done(None));
         assert!((store.load(&id).unwrap().meta.duration_s - 1.0).abs() < 0.05);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #53 review S3: two imports of files with the same name, cut by a quit before conversion,
+    /// each convert their own file on the next run; the full path goes once converted.
+    #[test]
+    fn imports_cut_before_conversion_convert_their_own_same_named_files() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            return; // ffmpeg not installed here
+        }
+        let (store, root) = temp_store("same-name");
+        let mut ids = Vec::new();
+        for (folder, seconds) in [("a", 1usize), ("b", 2)] {
+            let src = root.join(folder).join("call.wav");
+            std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+            std::fs::write(&src, audio::wav_bytes(&vec![0; 16000 * seconds])).unwrap();
+            let id = store.create(&StartInfo { imported_from: Some("call.wav".into()), ..Default::default() }).unwrap().id;
+            // What the import command writes, in one write, before anything runs.
+            queue_graph(&store, &id, &[Step::Convert], |m| {
+                m.import_source = Some(src.display().to_string());
+                m.finished = true;
+            })
+            .unwrap();
+            ids.push((id, seconds as f64));
+        }
+        // The app quit here; the next run finds both still queued.
+        for (id, seconds) in &ids {
+            let m = store.load(id).unwrap().meta;
+            assert!(m.finished && m.queued == ["convert"] && m.import_source.is_some());
+            run_queued(&store, &Config::default(), id, &Models::new(), &|_, _| {}, &mut |_, _| {}).unwrap();
+            let m = store.load(id).unwrap().meta;
+            assert!((m.duration_s - seconds).abs() < 0.05, "{id} converted its own file: {}", m.duration_s);
+            assert!(m.import_source.is_none(), "the full path is dropped once converted");
+            assert_eq!(m.imported_from.as_deref(), Some("call.wav"));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
