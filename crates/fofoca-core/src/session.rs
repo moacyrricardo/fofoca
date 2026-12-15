@@ -479,10 +479,9 @@ impl Worker {
         let t = timing_file(&self.t0_wall, &self.mic.buffer.clock(), &self.sys.buffer.clock());
         save_final_timing(&self.store, &self.meeting.id, &t)?;
         if !live || self.cfg.workflow.transcript_after {
-            (self.emit)(SessionEvent::Step { step: pipeline::STEP_TRACKS.into() });
+            (self.emit)(SessionEvent::Step { step: "tracks".into() });
             let client = self.asr.as_ref().map(|(_, client)| client);
-            let hooks = pipeline::Hooks { progress: &|_, _| {}, yield_gpu: &|| false };
-            match pipeline::transcribe_tracks(&self.store, &self.cfg, &self.meeting.id, client, &hooks) {
+            match pipeline::transcribe_tracks(&self.store, &self.cfg, &self.meeting.id, client) {
                 Ok(pipeline::TrackResult::Done(_)) => self.segments = self.store.load(&self.meeting.id)?.segments,
                 Ok(pipeline::TrackResult::Skipped(reason)) => {
                     self.post_ok = false;
