@@ -121,7 +121,7 @@ input[type="text"]:focus { outline: none; border-color: var(--teal); }
   <h4>Fidelity basis</h4>
   <ul>
     <li>Based on <code>app/src/screens/MeetingView.svelte</code> (Speakers + Transcript tabs) and the <code>app/src/app.css</code> tokens, plus the spec 025 change. The window shell is reused from the spec 023 mock.</li>
-    <li>Colours and <i>Person N</i> follow <code>speakerColor</code> / <code>speakerName</code> in <code>lib/format.ts</code>, with spec 025's numbering: call voices first, then mic voices.</li>
+    <li>Colours and <i>Person N</i> follow <code>speakerColor</code> / <code>speakerName</code> in <code>lib/format.ts</code>, with spec 025's numbering: a call voice keeps its own number, mic voices come after the highest call voice.</li>
   </ul>
   <h4>Changed or invented (spec 025)</h4>
   <ul>
@@ -187,13 +187,15 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const mmss = (t) => `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 const minutes = (s) => (s < 60 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
 
-// lib/format.ts, with spec 025's numbering: s keys first, then m keys, each by number
+// lib/format.ts, with spec 025's numbering: a call voice keeps its own number, mic voices
+// come after the highest call voice
 const COLORS = ["#f6a27f", "#c8a2f0", "#8fd694", "#f2d26b", "#7fb8f6", "#f28fb1", "#9be0d4", "#d9b38c"];
 const keyOrder = (k) => (k[0] === "s" ? 0 : 1000) + parseInt(k.slice(1), 10);
 function displayIndex(key, speakers) {
-  const keys = Object.keys(speakers).sort((a, b) => keyOrder(a) - keyOrder(b));
-  const i = keys.indexOf(key);
-  return i < 0 ? 1 : i + 1;
+  const n = Math.max(1, parseInt(key.slice(1), 10) || 1);
+  if (key[0] === "s") return n;
+  const top = Math.max(0, ...Object.keys(speakers).filter((k) => k[0] === "s").map((k) => parseInt(k.slice(1), 10) || 0));
+  return top + n;
 }
 function speakerName(seg, speakers) {
   if (seg.speaker === "you" || (!seg.speaker && seg.track === "you")) return "You";
