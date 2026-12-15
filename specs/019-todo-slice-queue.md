@@ -96,15 +96,10 @@ What this showed:
 10. **No stop drain when 020's step will run.** On Stop, if `transcript_after` is on (or the meeting
     is record-only), queued and open slices are discarded. 020's step transcribes the whole tracks
     anyway. With the step off, the queue is worked through as today.
-11. **Acceptance (shared with 018 Decision 6):** on the 10:38 call at Balanced **with a summary swap
-    every 5 min**:
-    - **Whisper busy ≤ 1.0×**, and a bounded backlog that returns below 30 s at least every 5 min;
-    - text done ≤ 30 s after the audio;
-    - a median delay at most 10 s worse than mixed in the same sitting;
-    - You lines ≥ mixed.
-
-    Each configuration runs twice. **If it doesn't fit, 018 + 019 don't ship**; the result goes
-    back to the user as a decision (see Known Gaps).
+11. **Acceptance is 018 Decision 6, not restated here.** The gated configurations, the pass rule
+    (both runs), the metric definitions, the You-turn reference and the same-sitting mixed
+    baseline are all defined there and in 018 §4. **If it doesn't fit, 018 + 019 don't ship**; the
+    result goes back to the user as a decision (see Known Gaps).
 
 ## Implementation
 
@@ -166,7 +161,9 @@ impl SliceQueue {
 - `bench-latency <call.wav> --mic <mic.wav> --queue [--updates …] [--backlog S] [--min-s S]
   [--call-min-s S] [--mixed]`, **with a simulated summary swap every 5 min at Balanced** (the
   summary model's measured load and unload time on the MX230).
-- Report the Decision 11 columns plus queue stats: slices per track, merged requests, and the
+- `--mixed` keeps its own `audio::mix` and loudness labelling (moved there from `session.rs` by
+  018 §1), so the baseline has You/Call labels.
+- Report 018 Decision 6's columns, with its metric definitions, plus queue stats: slices per track, merged requests, and the
   backlog every minute. Two runs per configuration, mixed in the same sitting.
 - Counts and timings only. No transcript text from real meetings anywhere.
 
