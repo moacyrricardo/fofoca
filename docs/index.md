@@ -127,9 +127,9 @@ Follows [`specs/CATALOG.md`](https://github.com/moacyrricardo/fofoca/blob/main/s
 - ✓ Export a meeting: transcript, notes, tasks, audio (023)
 - ☐ Live transcript per track during the call (018)
 - ☐ Auto setup: hardware probe, layout planner, first-run benchmark (002)
+- ☐ Record anytime, with processing queued in the background (028)
 - ☐ Engines bundled in the package; then Windows and macOS (006)
 - ? Local MCP server so assistants can read your meetings (008)
-- ? Record anytime, with processing queued in the background (028)
 
 ## Footer
 
