@@ -1,0 +1,353 @@
+# 028 — Processing queues tied to resources: record anytime, process in the background
+
+> **Decided: option A** of the concern this spec grew from (one queue per process, a scheduler over
+> resources), with each meeting's after-call work written as a **step graph**. Options B (one
+> prioritized queue) and C (only free the recording slot at Stop, then grow into A) were dropped.
+> The open questions were settled as D1–D12 below.
+>
+> **UI reference:** the build's first feature commit is a clickable mock,
+> `028-assets/processing-mock.html`, a facsimile of today's processing screen
+> (`app/src/screens/Processing.svelte`) and meeting list with only D10's change applied. It is the
+> source of truth for the UI from then on.
+
+## Context
+
+fo-foca does four kinds of processing, and today they run as one chain owned by the recording. The
+next meeting has to wait for that chain to finish.
+
+**What happens today** (code on `main`):
+
+- **One recording slot.** `start_recording` (`app/src-tauri/src/lib.rs`) refuses with "a recording
+  is already running" while `state.session` is set.
+- **The slot is held through the whole after-call chain.** After Stop, the session's thread runs
+  the per-track transcript (020), speaker separation (003/022), the final notes (005) and
+  retention (011), and frees the slot only when it emits `Finished` (`session.rs`). Back-to-back
+  meetings: pressing Record is **refused** while the previous meeting is still being processed.
+  The only way out is to wait, or to quit and lose the in-flight processing.
+- **The other queue is narrow.** `jobs.rs` runs `Import` and `Retranscribe` jobs first in, first
+  out, in memory, and waits for a recording to end. Nothing else is queued, and a quit loses the
+  queue.
+- **Within a recording**, live Whisper and the summary model already take turns on the GPU (spec
+  015's *swap* layout).
+
+**The four processes and what each competes for:**
+
+| Process | Engine | Main resource | Triggers |
+|---|---|---|---|
+| **Audio → text** | Whisper (`whisper-server`) | GPU (~824 MiB, large-v3-turbo) or CPU | live during recording; the after-call per-track transcript (020); re-runs; imports |
+| **Text model** | Qwen3.5-2B (`llama-server`) | GPU (~1.4 GiB at 8K) or CPU | live recap and summaries; notes (005); later screenshot triage (027 phase 2) |
+| **Diarization** | ONNX segmentation + CAM++ embeddings | CPU (several cores) | after the call; re-runs |
+| **Screenshots** (027) | file scan; later the vision model | disk (light); GPU for triage | at Stop, when a meeting is opened |
+
+**Hard constraints of the reference laptop** (4 cores, 2 GB MX230): the GPU holds one big model at
+a time (spec 015); CPU work during a recording may cost mic samples (concern 026, not explained
+yet); swapping models costs seconds.
+
+**What the user asked for:** recording never waits; the live transcript comes first; everything
+else accumulates and drains; nothing is lost across a quit or a crash; the app stays usable and
+shows what's queued, running and done. Inside one meeting, steps that don't depend on each other
+run at the same time when they use different resources, and **which resource a process uses
+comes from the user's setup**, never from code.
+
+## Decision
+
+### The scheduler
+
+- **D1 · One scheduler, one queue per process.** A new core module `scheduler.rs` replaces the
+  worker in `jobs.rs`. It holds four queues, one per process: `asr` (Whisper), `llm` (the text
+  model), `diarize`, `disk` (light file work: retention, and 027's scan when it lands). Each queued
+  item is a **step** of one meeting. The scheduler starts a step when **all its inputs exist** and
+  **its resource is free**; nothing else orders steps. It runs in the app for the app's lifetime,
+  on its own thread; each running step runs on a worker thread of its own.
+
+- **D2 · Resources and their capacity.** Three resources, read from the config **when a step
+  starts** (Settings changes apply to the next step):
+  - **`gpu`**: one model at a time, except layout `gpu_both`, where one Whisper and one text model
+    may be loaded together. A step's GPU need is its model (`whisper` or `llm`).
+  - **`cpu`**: **one heavy step at a time.** Heavy = diarization, Whisper on the CPU, the text
+    model on the CPU. Light CPU work (assigning voices to lines, a merge) isn't counted.
+  - **`disk`**: unlimited; disk steps never wait for another resource.
+
+  A process's resource is the device spec 015 gives it: after-call Whisper on the device the
+  per-track transcript uses today, the text model on `workflow.notes_device`, diarization on the
+  CPU. No new "run on" setting in this spec (D12).
+
+- **D3 · The step graph of one meeting.** After Stop, a meeting gets these steps (ids are what's
+  stored and shown):
+
+  | Step id | Needs | Process → resource |
+  |---|---|---|
+  | `track_call` | `system.wav` | asr |
+  | `track_you` | `mic.wav` (none for imports) | asr |
+  | `merge` | `track_call`, `track_you` done (or skipped) | light CPU |
+  | `diarize` | `system.wav` only | diarize → cpu (heavy) |
+  | `speakers` | `merge` (when in the graph) and `diarize` done | light CPU |
+  | `notes` | `speakers` done (or skipped); else `merge`; else nothing (live text) | llm |
+  | `retention` | every other step of the graph done or skipped | disk |
+
+  Imports add `convert` (ffmpeg, cpu heavy) before everything else; it reads `import_source`
+  (D8).
+  Steps that are off in Settings (`transcript_after`, `speakers_after`, `notes_after`), or that the
+  user skipped (Stop without a summary skips `notes`), are not added. A step that is skipped
+  (models missing, audio gone, a fallback summary) counts as done for the steps after it and
+  leaves the meeting `processed = false`, as today. "Too little was said for a summary" is not a
+  skip: `notes` is done without one (D9).
+  - **When the per-track transcript runs** (spec 020): after the call when `transcript_after` is
+    on, and always when the live transcript is off (record-only: it is that mode's only
+    transcription, 020 §6); always for Retranscribe and imports, whatever the toggle (020 §9,
+    §10). Otherwise the live transcript is the saved one and `merge` isn't in the graph.
+  - `track_call` and `track_you` each write their own result atomically
+    (`transcript.track-call.jsonl`, `transcript.track-you.jsonl`), so one track can be done while
+    the other waits, and a crash between them redoes only the missing one.
+  - **`merge` publishes the transcript, whatever speakers and notes do.** It merges the track
+    files with `merge_tracks` and writes `transcript.tracks.jsonl` and the saved transcript (the
+    live one is kept as `transcript.live.jsonl`), and drops the old notes, which cite the
+    transcript it replaced. An import has one track (Call) and merges it alone. So does a
+    record-only meeting with one WAV: its only track is published, because there is no live
+    transcript to keep (020 §8). `merge` is skipped and the live transcript stays the saved one
+    (020 §8) when the audio is gone, when a recording with a live transcript has only one track
+    stored, or when the tracks found no speech. A track step
+    recorded as done whose file is missing fails `merge` instead of publishing the other track
+    alone. The track files are removed only after `merge`'s outcome is recorded, so a `merge`
+    cut short and run again gives the same transcript.
+  - `diarize` writes the voice turns atomically to `turns.json`; `speakers` reads them. This splits
+    today's `separate_speakers` into its two halves. The Speakers tab's re-run (`separate_speakers`
+    as one call) keeps working.
+  - `notes` reads the saved transcript, whatever produced it. With speaker separation off it
+    needs `merge`. With both the per-track transcript and speakers off (live transcript on), it
+    needs no step: the saved transcript is the live one, complete at `Finished` (D9). With the
+    per-track transcript off, `diarize` still runs and `speakers` uses the live transcript, as
+    today. `speakers` without
+    `turns.json` (diarization skipped) is skipped.
+
+  What this allows, by layout:
+  - **swap (default):** at Stop, `diarize` starts on the CPU **while** Whisper transcribes the
+    tracks on the GPU.
+  - **Whisper on the GPU, text model on the CPU:** after `track_call`, `track_you` (GPU) and
+    `diarize` (CPU) run together; `notes` (CPU) waits only for `speakers` and for the CPU.
+  - **all CPU:** everything runs one heavy step at a time, in graph order.
+
+- **D4 · The live lane comes first.** The recording session keeps its live Whisper and live
+  summary model as today (018/019 later change how; this spec doesn't). While a recording is live,
+  the scheduler treats as **taken**:
+  - the devices of `cfg.live_devices()` (Whisper's, and the text model's when the live summary is
+    on); on the GPU that's the whole GPU, whatever the layout, except `gpu_both`;
+  - the **heavy CPU slot**, whatever the layout (D6).
+
+  Background steps that need a taken resource wait. Steps that don't (disk work, a GPU step when
+  the live lane is all on the CPU and `gpu_both`'s free model slot) may run.
+
+- **D5 · Preemption: cancel and requeue.** When a recording starts, every running background step
+  that holds a resource the live lane takes is **cancelled** and goes back to the front of its
+  queue. Cancelling stops its model server (`ModelServer` drop), sets a cancel flag that
+  diarization checks between windows, or kills and reaps an import's ffmpeg (`convert` holds the
+  heavy CPU slot too). The step's partial output is discarded: every step writes its result
+  atomically at the end, so there's none on disk. ffmpeg writes `system.wav.tmp`, which
+  `convert` renames to `system.wav` only on success and removes when cancelled or failed.
+  ffmpeg's diagnostics are read while it runs, keeping only the last few KiB, so a noisy decoder
+  can't stall on a full pipe and hold the CPU slot. Cancelling must finish within
+  **3 s**; the recording doesn't wait for it: capture starts at once, and the live lane's
+  model load waits for the freed resource. Live models load lazily today, so this is the same
+  wait as a cold start.
+
+- **D6 · No heavy CPU work while recording.** Until concern 026 shows how much CPU the capture
+  can lose without dropping samples, the heavy CPU slot is taken by every live recording (D4). A
+  later spec can relax this with 026's numbers; the slot is one constant.
+
+- **D7 · Order.** Inside a queue, steps run by **class**, then **age**:
+  1. steps the user asked for now (a Retry, a re-run from the Speakers tab, Retranscribe, an
+     import);
+  2. after-call steps, oldest meeting first (by `queued_at`, D8).
+
+  Ties within a meeting follow graph order. When the GPU holds a model, ready steps that use that
+  model in the same class go first, so a queue of meetings doesn't swap models between every
+  step. No ageing beyond that: class 1 only exists while the user waits for it.
+
+### Persistence, recording and quitting
+
+- **D8 · State lives in `meta.json`.** New fields, written with `update_meta` (atomic, as today):
+  - `queued: Vec<String>`: the step ids still to run, set when the graph is built (at Stop, on an
+    import or a re-run);
+  - `queued_at: Option<String>`: RFC 3339 time it was queued (D7's age);
+  - `steps_done` gains the new ids (`track_call`, `track_you`, `diarize`, `convert`,
+    `retention`). `speakers` and `notes` keep their ids.
+
+  A step moves from `queued` to `steps_done` in one `update_meta` after its output is written. At
+  app start the scheduler lists meetings with `finished = true` and a non-empty `queued` and
+  queues them again; steps already in `steps_done` are not re-run. No separate job journal.
+  Meetings from before this spec (no `queued`) are never re-queued on their own.
+  - **A new graph replaces the old run in one write.** Queueing a graph (Stop, Retranscribe, an
+    import) writes `queued` and `queued_at`, removes the graph's step ids from `steps_done`,
+    clears `skipped` and sets `processed = false` in one `update_meta`. A restart before that
+    write sees the old, completed meeting; a restart after it runs the whole new graph, because
+    none of its steps counts as done any more. The old results stay readable until the step that
+    replaces them runs: `merge` replaces the saved transcript and drops the old notes, and
+    `speakers` and `notes` rewrite theirs. An explicit request (Retranscribe, an import) also sets
+    `finished = true` in that write. A recording cut short by a crash is then resumed like any
+    other. A live recording is never queued: Retranscribe refuses it.
+  - **An explicit re-run stops when it has nothing new.** When Retranscribe's `merge` is skipped
+    (no speech found, one track left, audio gone), the rest of its graph is dropped in the same
+    write. Speakers and notes are not redone on the old text, and retention doesn't run. The
+    meeting keeps its previous results, is not `processed`, and the processing screen shows the
+    reason, as before this spec (020 §9). The graph is marked as a re-run (`rerun` in `meta.json`)
+    so the rule survives a restart. After-call graphs still go on with the live transcript.
+  - **`speakers` uses only this run's turns.** When `diarize` was skipped in this graph,
+    `speakers` is skipped too, even if an older `turns.json` is on disk.
+  - **Failures aren't stored.** A failed step stays in `queued`, and the steps after it wait. The
+    UI shows it as failed, with Retry. After a restart it runs again on its own, like an
+    interrupted step, and shows Retry again only if it fails again.
+  - **Imports are admitted before conversion.** The import command creates the meeting, then
+    writes in one `update_meta` its graph (`convert` first), `finished = true` and
+    `import_source`, the full path of the chosen file. `imported_from` stays the file name, for
+    display. Two files with the same name are two paths, so each import converts its own file.
+    `import_source` stays in `meta.json` only until `convert` is recorded done, and is then
+    removed. It is never shown, exported or logged. A quit before conversion resumes `convert`
+    from that path. If the file has moved, `convert` fails and shows Retry. A crash between
+    creating the meeting and that write leaves an empty, unfinished meeting with nothing queued,
+    because no audio was copied yet: the user imports the file again.
+
+- **D9 · Recording never waits for processing.** `start_recording` refuses only while **another
+  recording is live**. At Stop, the session writes the WAVs, `finished = true`, `queued` and
+  `queued_at`, emits `Finished`, and frees the slot. Only then is the meeting handed to the
+  scheduler, so no step of it is dispatched while the slot is held. The
+  after-call chain in `session.rs` (per-track transcript, speakers, final summary, retention)
+  moves out of the session into the steps of D3. Two recordings at once stay out of scope.
+  - **What Stop still waits for: the live tail.** The session drains the live lane itself. Capture
+    stops, and the buffered audio is appended to the WAVs and transcribed live, chunk by chunk.
+    Then the WAVs are finalized. Only then does it write `finished` and `queued`, emit
+    `Finished` and free the slot, in that order. Record is refused while the tail drains ("a
+    recording is already running"). The drain lasts as long as the live lane's backlog, as it
+    did before this spec. Handing the tail to a background step is 018/019's per-track live
+    worker (D11).
+  - The scheduler receives the meeting only after `Finished`. No step of it starts earlier, so
+    its steps read finalized WAVs and a complete live transcript. Other meetings' steps keep
+    running during the drain. The live lane's resources stay taken until the slot is freed.
+  - A recording that failed to save (a WAV write or its finalization) still gets its graph, with
+    the failure recorded as skipped, so it is never `processed` and its audio is kept. If the
+    Stop write itself fails, nothing is queued and "quit after save" doesn't quit.
+  - **Quitting** doesn't wait for background work: running steps are abandoned (no partial output,
+    D5) and resume on the next start (D8). The existing "quit after save" waits only for the stop
+    write, not for processing. The quit dialog says how many meetings are still being processed
+    and that they continue next time.
+  - **Retention (011)** is the graph's last step (`retention`). It needs every other step done or
+    skipped, so a failed step holds it, and the audio, until a Retry succeeds. The policy is then
+    applied once, after the final outcome. `processed` follows spec 011. It is settled in the
+    write that records the last step before `retention`, so the policy check sees it: true when
+    every other step is done. A skipped step (models missing, audio gone, a fallback summary, a
+    recording that failed to save, a live transcript that lost speech with no per-track
+    transcript to replace it) leaves it false, so `after_processing` keeps the audio for a
+    re-run.
+    "Too little was said for a summary" is not a skip: `notes` is done without a summary, as 011's
+    Implementation Notes say. Sweeps outside the graph (app start, a Settings change, the `days`
+    policy) never delete the audio of a meeting that still has a step other than `retention`
+    queued. Once its graph is done, `days` applies by age as before.
+
+### What the user sees
+
+- **D10 · Processing screen and meeting list** (from the mock):
+  - **Processing screen:** after Stop it shows this meeting's steps with their state
+    (waiting / running / done / skipped / failed), progress when known, and the resource chip
+    (`GPU`, `CPU`, `disk`). Several steps can be running at once. Two buttons, both enabled at
+    once: **New recording** and **Back to meetings**. Processing goes on either way.
+  - **Meeting list:** a meeting being processed shows "Queued" or the running steps, as imports do
+    today. A failed step shows **Retry** (D7 class 1).
+  - **Events:** the `job` event becomes `ProcessingEvent { meeting_id, steps: [{ id, state,
+    progress, resource }], error? }`, emitted on every state change. The fake backend mirrors it
+    and plays a back-to-back meeting: a second recording started while the first is processing.
+
+### Settled from the concern's open questions
+
+- **D11 · Out of scope here:** the live lane's own lag UI and 018/019's per-track live worker
+  (the live lane stays inside the session); two recordings at once; a header activity view
+  across all meetings (the list and the processing screen cover it); "the open meeting first"
+  ordering.
+- **D12 · Resources come from 015's settings as they are.** No per-process "run on" setting yet;
+  diarization is CPU-only (no ONNX GPU provider). A later spec can add per-process choices; the
+  scheduler reads the mapping from one function (`resources_for(step, cfg)`), so that spec changes
+  one place.
+
+### When 025 and 027 land
+
+They aren't on `main` yet. Whichever of the three merges second adds the steps: 025's mic
+diarization (`diarize_mic`, needs `mic.wav`, cpu heavy; `speakers` then also needs it) and 027's
+stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `resources_for` arm.
+
+## Implementation
+
+### Core (`fofoca-core`)
+
+- `scheduler.rs`:
+  - pure planning: `fn next(steps: &[StepState], busy: &Busy, live: Option<LiveLane>, cfg) ->
+    Vec<StepRef>` decides which ready steps start now. All of D2–D7 lives here, tested without
+    threads;
+  - the runner: a thread that owns the queues, calls `next` on every change, spawns a worker per
+    started step, cancels on recording start (D5), and emits events;
+  - `resources_for(step, cfg)` (D12);
+  - `Scheduler::recording(on, cfg)` replaces `Jobs::set_recording`.
+- `pipeline.rs` / `pipeline/tracks.rs`: one function per step id (`run_step(store, cfg, id, step,
+  cancel)`), each writing its output atomically and then moving the step from `queued` to
+  `steps_done`. `separate_speakers`, `retranscribe` and `run_import` stay as entry points that
+  build a graph; the CLI runs a graph **inline**, in dependency order, without the scheduler, so
+  `fofoca-cli retranscribe`, `import` and `record` behave as today.
+- `session.rs`: the after-call chain leaves; Stop writes `queued` and emits `Finished`. The app
+  frees the slot and only then hands the meeting to the scheduler.
+- `jobs.rs`: removed, its import and retranscribe entry points move onto the scheduler.
+- `model.rs`: `queued`, `queued_at` on `MeetingMeta` (`#[serde(default)]`).
+
+### Tauri (`app/src-tauri`)
+
+- `start_recording` checks only for a live recording (D9).
+- The scheduler starts with the app, re-queues persisted work (D8), and is told when a recording
+  starts and stops.
+- A `retry_step(id, step)` command (D10); the quit dialog's count of meetings in processing.
+
+### UI (`app/src`)
+
+- The mock first (`specs/028-assets/processing-mock.html`), then `Processing.svelte`, the meeting
+  list row, the `ProcessingEvent` type, its fake. Logic (step states → labels, what's enabled) in
+  `app/src/lib/*.ts` with tests.
+
+### Tests
+
+- **Planning (pure):**
+  - at Stop in `swap`: `track_call` and `diarize` start together; `notes` waits for `speakers`;
+  - GPU Whisper + CPU text model: after `track_call`, `track_you` and `diarize` together; `notes`
+    waits for the CPU;
+  - all CPU: one heavy step at a time;
+  - recording live: no heavy CPU step starts; GPU steps wait except where D4 allows;
+    `gpu_both`'s free slot;
+  - order: class 1 before class 2; oldest meeting first; the loaded model's steps first.
+- **Runner:**
+  - a recording start cancels a running GPU step and a running diarization within 3 s, nothing
+    partial is left, and both rerun after the recording;
+  - a cancelled `convert` leaves neither `system.wav` nor its `.tmp`, and runs again; a
+    converter that writes a lot to stderr still finishes, fails or is cancelled in time;
+  - two meetings back to back: the second recording starts while the first is processing, and both
+    end processed;
+  - restart: a scheduler dropped mid-graph and started again on the same store runs only the
+    steps still `queued`;
+  - a failed step leaves the rest of the graph waiting on it; Retry runs it first.
+- **Steps:** each step's output is atomic (a failing write leaves none of it, the test pattern of a
+  directory at `<file>.tmp`), and a step re-run gives the same result.
+- **Session:** Stop frees the slot before any processing step runs; a failed save is never
+  `processed`.
+- **UI logic and fake:** step states, buttons enabled while processing, the back-to-back flow.
+- Real-model checks stay `#[ignore]` with env-var inputs. The **live check** on the reference
+  laptop: two meetings back to back with the default layout, then a quit during processing and a
+  restart. Record the timings in the implementation notes.
+
+## Known Gaps
+
+- **The app and the CLI can process the same meeting at once** (no cross-process step lock). The
+  CLI runs graphs only when asked; a lock can follow the `meta.json` cross-process lock already
+  noted after spec 025.
+- **Stop still waits for the live tail, against "recording never waits".** The session
+  transcribes the buffered audio left at Stop before it frees the slot (D9), so Record is refused
+  for that moment ("a recording is already running"). The wait is as long as the live lane's
+  backlog, as before this spec. Accepted for now (review of #53, S7). It goes away when the tail
+  moves to a background step with 018/019's per-track live worker.
+- **No test of a slow last chunk at Stop.** Neither a delayed last live chunk nor a Record
+  pressed during the drain (with a ready disk step) is tested. That needs a fake Whisper server
+  in the session test harness (review of #53, S7).
+- **Heavy CPU work is simply off during recordings** (D6) until 026 is explained, so on an all-CPU
+  setup nothing after-call runs during a long day of back-to-back calls.
