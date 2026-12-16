@@ -215,8 +215,10 @@ impl SliceQueue {
 ### 4. Benchmark (`fofoca-cli bench-latency`)
 
 - `bench-latency <call.wav> --mic <mic.wav> --queue [--updates …] [--backlog S] [--min-s S]
-  [--call-min-s S] [--mixed]`, **with a simulated summary swap every 5 min at Balanced** (the
-  summary model's measured load and unload time on the MX230).
+  [--call-min-s S] [--mixed] [--row <name>]`, with the live summary run **as the row's config
+  runs it**: 018 Decision 6 names the rows, and 018 §4 fixes the summary timing, the swap cost
+  (only where `live_swaps()`, using the summary model's measured load and unload time on the
+  MX230) and the check that each row's resolved devices and pace match.
 - `--mixed` keeps its own `audio::mix` and loudness labelling (moved there from `session.rs` by
   018 §1), so the baseline has You/Call labels.
 - Report 018 Decision 6's columns, with its metric definitions, plus queue stats: slices per track, merged requests, and the
@@ -267,4 +269,6 @@ Re-review of #24 at `ea0e465` (2026-12-16):
   (`base_s`), returns the first window and keeps the rest as pending requests served first, with
   `part`; slices retire when packed and `queued_s` counts pending windows. Tests for a full Light
   slice, a long Custom slice and a merged gap. §1–§2.
+- **018's S2 (bench rows):** §4 no longer says "a swap every 5 min at Balanced"; it follows 018
+  Decision 6's named rows and 018 §4's summary timing and swap cost. §4.
 
