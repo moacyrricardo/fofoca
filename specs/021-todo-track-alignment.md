@@ -105,11 +105,25 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - **First anchor:** at the first appended sample.
   - **Periodic anchor:** every ~10 s.
   - **Jump anchors:** define `lag = meeting_time - kept_samples / 16000`, taken when a read
-    completes. When a kept read's `lag` differs from the last anchor's by more than **0.25 s**,
-    the read's `n` samples go *after* the jump, ending at the read's arrival time `t`. Three
-    anchors record it: the previous read `(t_prev, S)`, the gap's end `(t - n / 16000, S)` and
-    this read `(t, S + n)`. Example: the previous read at 60.0 s with 960 000 samples, then a read
-    of 1 600 samples arriving at 63.1 s, gives `[60.0, 960000], [63.0, 960000], [63.1, 961600]`.
+    completes. The **reference** is the lowest `lag` since the last anchor, so reads that catch
+    up after a delay lower it. Only a **rise** counts: when a kept read's `lag` is more than
+    **0.25 s** above the reference, the read's `n` samples go *after* the jump, ending at the
+    read's arrival time `t`. Three anchors record it: the previous read `(t_prev, S)`, the gap's
+    end `(t - n / 16000, S)` and this read `(t, S + n)`. Example: the previous read at 60.0 s
+    with 960 000 samples, then a read of 1 600 samples arriving at 63.1 s, gives
+    `[60.0, 960000], [63.0, 960000], [63.1, 961600]`.
+  - **A rise is confirmed before it's recorded.** A late read can be buffered audio that arrives
+    in a burst, not a loss: reads at 10.51, 10.52 and 10.53 s after a delayed one at 10.50 s bring
+    `lag` back down by 0.27 s. So a rise is held as a candidate for 1 s of further reads. If `lag`
+    comes back within 0.25 s of the reference in that time, nothing was lost and no gap is
+    recorded. If it doesn't, the three anchors are written from the candidate read's saved
+    `(t_prev, S)` and `(t, S + n)`.
+  - **Anchors are monotone:** each anchor's meeting time is ≥ the previous one's and its sample
+    count is ≥ the previous one's. The gap's end is `max(t - n / 16000, t_prev)`, and a gap of
+    zero length isn't recorded. A falling `lag` never writes an anchor earlier than the last one,
+    so the map can't go backwards. `TimeMap::from_anchors` also clamps any anchor earlier than
+    its predecessor to the predecessor's time (with a warning), so an old or damaged file can't
+    reverse it either.
   - **Pause anchors:** pause and resume are explicit, not detected. On pause, the clock records the
     last kept read `(t, S)`. Reads discarded during the pause don't run the lag rule, so they add
     no anchors. The first kept read after resume records `(t - n / 16000, S)` and `(t, S + n)`, the
@@ -271,7 +285,12 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - steady reads give only periodic anchors;
   - a 2 s stall gives the three-anchor gap edge, with the stalled read's samples after the gap;
   - a 30 s pause of discarded 100 ms reads gives exactly one gap of 30 s (within one read), with
-    no anchors inside it.
+    no anchors inside it;
+  - **catch-up can't reverse the map:** a 1 600-sample read delayed to 10.50 s, then three of the
+    same size buffered at 10.51, 10.52 and 10.53 s, give no gap and no anchor earlier than its
+    predecessor, and `to_meeting` is non-decreasing over every file position; a real 2 s stall
+    right after the catch-up is still one gap, measured from the lowered reference;
+  - `from_anchors` given a backward anchor clamps it, and the map stays non-decreasing.
 - **Combined case (unit):** a call track starting 85 ms after the mic, a mic that loses 3 s at
   minute 2 and 7 s at minute 9, a mic clock **0.13 % slow** (15 979.2 samples per meeting second)
   throughout, and two pauses (minute 4 for 30 s, minute 12 for 60 s), all in one synthetic
@@ -384,3 +403,9 @@ Re-review of #27 at `261fce1` (2026-12-16):
   edge before any re-sync. If it did, the clock goes to the other track at the gap's start and
   comes back at its end. A test plays across a call gap without skipping the mic's speech. §3, §6.
 
+Re-review of #27 at `c9d2a47` (2026-12-16):
+- **S1 (monotone map):** only a rise in `lag` above the lowest lag since the last anchor makes a
+  gap, and only once it holds for 1 s, so catch-up reads after a delay record nothing. Anchors are
+  monotone in both coordinates (the gap end is clamped to the previous read), and `from_anchors`
+  clamps a backward anchor. Test: catch-up gives no backward edge, a real stall after it is still
+  a gap. §1, §6.
