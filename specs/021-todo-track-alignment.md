@@ -225,9 +225,14 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
 
 - **`fofoca-cli timing <meeting-id>`:** from `timing.json`, print per track:
   - the start offset;
-  - the rate (samples per meeting second) and its deviation from 16 000;
+  - the rate: samples per meeting second, the slope fitted through the anchors with the gaps taken
+    out, and its deviation from 16 000;
+  - the fit's residual: the largest distance, in seconds, of any anchor from the fitted line;
   - every gap (start, length);
   - the total lost time.
+
+  Drift and jumps are reported apart: a steady clock-rate error shows in the rate, a loss in the
+  gaps.
 
   Numbers only. This is the instrument for [026](026-concern-mic-sample-loss.md).
 - **`fofoca-cli timing-probe --minutes N`:** start both captures as a session does (audio
@@ -253,8 +258,12 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - a 30 s pause of discarded 100 ms reads gives exactly one gap of 30 s (within one read), with
     no anchors inside it.
 - **Combined case (unit):** a call track starting 85 ms after the mic, a mic that loses 3 s at
-  minute 2 and 7 s at minute 9, and two pauses (minute 4 for 30 s, minute 12 for 60 s), all in one
-  synthetic recording. Each `to_file`/`to_meeting` lands within 0.1 s of the truth. Lines from both
+  minute 2 and 7 s at minute 9, a mic clock **0.13 % slow** (15 979.2 samples per meeting second)
+  throughout, and two pauses (minute 4 for 30 s, minute 12 for 60 s), all in one synthetic
+  recording of 20 minutes. Drift and losses are in together, with each sample's true meeting time
+  known. Each `to_file`/`to_meeting` lands within 0.1 s of the truth (without the map, the drift
+  alone would be 1.56 s off by the end). The report's rate is within 0.01 % of the true one, and
+  its gaps are the two drops and the two pauses. Lines from both
   tracks merge in true order across both pauses and both drops. `duration_s` equals recorded time
   without the pauses. Replay's targets put both tracks within 0.08 s of each other, except inside
   the mic's drops, where the mic is paused.
@@ -284,14 +293,18 @@ lag is absorbed by the first anchor.
 - **Synthetic (unit tests, §6):** all `TimeMap` cases and the combined case pass; the combined case
   keeps every mapped time within **0.1 s**, and replay targets within **0.08 s** outside gaps.
 - **Probe:** `fofoca-cli timing-probe --minutes 10`, run 3 times on the reference laptop. For each
-  run and track, the report's samples ÷ 16 000 + the sum of its gaps equals the track's wall span
-  within **0.3 s**.
+  run and track, using the report's fitted rate, not 16 000: samples ÷ rate + the sum of its gaps
+  equals the track's wall span within **0.3 s**, and the fit's residual is under **0.1 s**. The
+  rate's deviation is recorded, not limited: a steady skew like the 0.13 % seen is drift, which
+  the map absorbs. Over 600 s that skew alone is 0.78 s, so samples ÷ 16 000 would fail a correct
+  map.
 - **Real meeting:** one call of **≥ 20 minutes** recorded with this build (the user records it;
   numbers only). The report:
   - **identity check:** `timing.json` exists, and each track's `samples` equals the WAV's sample
     count;
-  - **gap check:** each gap the report lists is ≥ 0.25 s, and their total plus the mic WAV's length
-    equals the mic's wall span within 0.3 s;
+  - **gap check:** each gap the report lists is ≥ 0.25 s; for each track, its WAV's samples ÷ the
+    fitted rate, plus its gaps, equals its wall span within 0.3 s, with a fit residual under 0.1 s;
+  - **drift:** each track's rate deviation is recorded in Implementation Notes;
   - **sync check (by ear):** at the start, middle and end, You and Call lines are in turn order,
     and replay's highlight follows each track's audio within about 0.3 s.
 
@@ -342,4 +355,8 @@ Re-review of #27 at `261fce1` (2026-12-16):
 - **S2 (call-side gap in live cues):** the mixed live chunk is a meeting-time interval that both
   tracks fill through their maps, with zeros in either track's gaps; no track sets it. Starts,
   ends and words are `a +` their chunk offset. Tests for a call-side gap and a mic tail. §2.
+- **S4 (drift in acceptance):** the report fits a rate through the anchors outside gaps, so a steady
+  clock-rate error is reported as drift and a loss as gaps. Probe and real-meeting checks use the
+  fitted rate and a residual, not 16 000. The combined test adds a 0.13 % slow mic over 20
+  minutes, together with the drops and pauses. §5, §6, Acceptance.
 
