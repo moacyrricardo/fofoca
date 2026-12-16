@@ -203,11 +203,26 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - The master element is the call track, unless the call has a gap at the current time or there
     is no call track; then the mic is master.
   - `player.time = masterMap.toMeeting(master.currentTime)`.
-  - When **both** tracks are in a gap (a pause), the player jumps to the gap's end. Pauses aren't
-    replayed as silence.
-- **Re-sync:** `resync(target, follower.currentTime)` with `target = followerMap.toFile(player.time)`,
-  same 0.08 s tolerance. When the follower is in a gap (`null`), it's paused, which plays silence.
-  It resumes at the mapped position once meeting time leaves the gap.
+  - **Crossing a gap in the master:** a gap has no length in the file, so the master element plays
+    straight across it. If the call loses meeting 10–15 s, two ticks at call file 9.99 and 10.01
+    map to meeting 9.99 and 15.01; neither is inside the gap, so a check for "in a gap" never
+    fires, and re-syncing the mic to 15.01 would skip five seconds of its speech. So every tick
+    first checks whether the master's file position crossed a gap edge since the last tick
+    (`prev < edge <= now`). If it did:
+    - `player.time` is set to the gap's start, and the master is paused at the edge;
+    - the other track becomes master from its own position for the gap's start, without a seek
+      when it's already within 0.08 s of it;
+    - when `player.time` reaches the gap's end, the first track resumes at the edge and takes the
+      clock back.
+  - When **both** tracks are in a gap (a pause), the player jumps to the later gap end. Pauses
+    aren't replayed as silence.
+- **Re-sync:** runs after the crossing check, in the same step, so it never acts on a gap that was
+  crossed and not yet handled. `resync(target, follower.currentTime)` with
+  `target = followerMap.toFile(player.time)`, same 0.08 s tolerance. When the follower is in a gap
+  (`null`), it's paused, which plays silence. It resumes at the mapped position once meeting time
+  leaves the gap.
+- **Pure logic in `lib/replay.ts`:** `crossedGap(map, prevFile, nowFile)` returns the gap whose edge
+  lies in `(prevFile, nowFile]`, or `null`. The player only applies its result.
 - **`seek(t)`:** sets each element to `toFile(t)`. An element inside a gap waits as above.
 - **Duration:** `player.duration` is the meeting time of the last anchor, falling back to today's
   rule when there's no timing.
@@ -274,6 +289,12 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
 - **`lib/timemap.ts` and `lib/replay.ts` (`npm test`):**
   - the boundary-ownership cases above, mirrored in `lib/timemap.ts`;
   - master switching when the call is in a gap;
+  - **uninterrupted playback across a call gap:** the call loses meeting 10–15 s and the mic has
+    speech there. Master ticks at call file 9.99 and 10.01 hand the clock to the mic at meeting
+    10.0; the mic is never re-synced past its speech; `player.time` rises with no step larger
+    than one tick through 10–15 s; at 15.0 the call resumes at its edge (file 10.0) and is master
+    again;
+  - `crossedGap` at an edge exactly on a tick, and with no gap crossed;
   - the follower's target and pause inside a gap;
   - jumping over a pause where both tracks are in a gap;
   - `seek` into a gap;
@@ -359,4 +380,7 @@ Re-review of #27 at `261fce1` (2026-12-16):
   clock-rate error is reported as drift and a loss as gaps. Probe and real-meeting checks use the
   fitted rate and a residual, not 16 000. The combined test adds a 0.13 % slow mic over 20
   minutes, together with the drops and pauses. §5, §6, Acceptance.
+- **S5 (replay across a gap):** each tick checks whether the master's file position crossed a gap
+  edge before any re-sync. If it did, the clock goes to the other track at the gap's start and
+  comes back at its end. A test plays across a call gap without skipping the mic's speech. §3, §6.
 
