@@ -83,11 +83,20 @@ Findings that shape this spec:
    ships, not here.
 6. **Acceptance: the live cost must fit on the MX230, in every layout and pace it applies to.**
    Decision 1 removes the mixed path everywhere, so the gate covers the configurations users run,
-   not one. These must each pass, on the MX230:
-   - layout `swap` at Balanced and at Fast;
-   - layout `gpu_transcript` at Balanced (Whisper on the GPU, notes on the CPU);
-   - live Whisper on the CPU (`live_device = cpu`, as in layout `cpu` or `gpu_summary`) at
-     Balanced.
+   not one. These four rows must each pass, on the MX230, with `live_transcript` and
+   `live_summary` on. With the live summary on, the **layout** sets the devices and
+   `live_device` is ignored (`Config::live_devices`), so the rows are named by layout:
+
+   | Row | `layout` | `updates` | Whisper / summary | Summary every | Whisper swapped out |
+   |---|---|---|---|---|---|
+   | `swap-balanced` | `swap` | Balanced | GPU / GPU | 300 s | yes |
+   | `swap-fast` | `swap` | Fast | GPU / GPU | 180 s | yes |
+   | `gpu_transcript-balanced` | `gpu_transcript` | Balanced | GPU / CPU | 300 s | no, stays loaded |
+   | `gpu_summary-balanced` | `gpu_summary` | Balanced | CPU / GPU | 300 s | no (not on the GPU) |
+
+   The bench builds each row's `Config`, takes devices, pace and swapping **from it**
+   (`live_devices()`, `pace()`, `live_swaps()`), and **fails the row** if they differ from the
+   table, so a row can't pass on the wrong workload.
 
    Light sends fewer, longer requests than Balanced and isn't gated separately.
    **GPU memory is unchanged:** live per-track uses the same single Whisper server and model as
@@ -138,9 +147,20 @@ Findings that shape this spec:
 ### 4. Measurement
 
 - `fofoca-cli bench-latency <call.wav> --mic <mic.wav>` gains the per-track live mode (019 defines
-  the queue options) and **a summary swap every 5 min** (Balanced), which the dropped builds didn't
-  simulate. Report the Decision 6 numbers for mixed against per-track in the same sitting. Run each
-  configuration **twice**; both runs must pass, and the bench prints both and their spread.
+  the queue options) and **the live summary as the row's config runs it**, which the dropped builds
+  didn't simulate. `--row <name>` selects a Decision 6 row; the bench prints its resolved devices,
+  `pace()` and `live_swaps()` and stops if they differ from the table.
+  - **Summary timing** follows the session loop: a summary is due when `summary_every_s` (300 s
+    Balanced, 180 s Fast) has passed since the last one **and** the transcript has
+    `MIN_WORDS_TO_SUMMARIZE` words; it runs before the next request (019 Decision 8). The bench
+    reports how many summaries each run made.
+  - **Swap cost** is charged only when `live_swaps()` is true: Whisper is unloaded for the summary
+    and its reload counts as busy time. `gpu_transcript` keeps Whisper loaded, and the summary runs
+    on the CPU alongside it; `gpu_summary` runs Whisper on the CPU, so its request times are the
+    CPU's, measured, not scaled.
+  - Report the Decision 6 numbers for mixed against per-track in the same sitting, the mixed run
+    with the same row's config. Run each row **twice**; both runs must pass, and the bench prints
+    both and their spread.
 - **Metric definitions** (simulated real time; `T` = the longer track's audio length):
   - **Whisper busy** = (sum of request durations, from send to response + time spent reloading
     Whisper after each summary swap) ÷ `T`. Time Whisper is unloaded for the summary isn't busy
@@ -193,3 +213,8 @@ Review of #35 at `c135563` (2026-12-01):
   WAVs, and the baseline is the same-sitting `--mixed` run, which keeps its own mix and labels.
   Decision 6, §4.
 
+Re-review of #35 at `7ccca33` (2026-12-16):
+- **S2 (benchmark workload):** the gate names four rows by layout (with the live summary on,
+  `live_device` is ignored), and the bench resolves each row's devices, pace and swapping from its
+  `Config` and fails a row that doesn't match. Summary timing follows the session's eligibility
+  (interval and minimum words), swap cost only where `live_swaps()`. Decision 6, §4.
