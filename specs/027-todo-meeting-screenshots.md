@@ -236,7 +236,7 @@ read, plus the PNG header's text keys; no picture was opened.
       meetings' records and the recording probe (D17). That needs no folder.
     - **Per picture:** in both cases a picture is exported only if all of these hold:
       - the arbiter gives **this** meeting for its saved time **now**;
-      - it's kept (not left out and not held back, D16);
+      - it's kept (not left out, not held back and fingerprinted, D16);
       - its bytes verify (D16).
     - **Ownership can't be established** (a meeting's record can't be read, or the scan is
       incomplete): **only the screenshots part is skipped.** The export writes everything else
@@ -383,9 +383,10 @@ read, plus the PNG header's text keys; no picture was opened.
   - `apply_review(list, revision, drafts: {id → choice}, now) -> Result<(), Stale|NoSuchPicture>`:
     D7 A2 in one step.
   - `set_choice(list, revision, id, choice)`: the same errors.
-  - `kept(list)`: items not left out **and not held back** (D16: `choice` unset with `replaced_at`
-    set). A brand-new unreviewed picture counts as kept (A2); a replaced one doesn't. The
-    transcript, the replay panel, the ticks and export all use this one predicate (the UI's
+  - `kept(list)`: items not left out, **not held back** (D16: `choice` unset with `replaced_at`
+    set) **and fingerprinted** (a row with `fingerprint: null` has no bytes a choice covers yet,
+    whatever its choice). A brand-new unreviewed picture counts as kept (A2); a replaced one
+    doesn't. The transcript, the replay panel, the ticks and export all use this one predicate (the UI's
     `kept()` mirrors it). Only the review grid and its viewer list held-back items.
   - `read_verified(item) -> Result<Vec<u8>, Refused>`: D16, used by both media and export.
 - **`screenshots.json`** (meeting folder):
@@ -432,9 +433,11 @@ read, plus the PNG header's text keys; no picture was opened.
   `flock` comes from `libc`, already a dependency.
 - **`config.rs`**: `[screenshots] enabled = true`, `dir = "~/Pictures/Screenshots"`, written with
   `toml_edit` like `[audio]`. Phase 2 adds `suggest = false`.
-- **`media.rs`**: `/<token>/<meeting>/shot/<item id>` serves the item with that id through
-  `read_verified` (D16), with `Content-Type` from the extension (`image/png|jpeg|webp`). Unknown
-  ids and refused files give a 404. Leave-out items are served too (the review grid and Put back
+- **`media.rs`**: `/<token>/<meeting>/shot/<item id>/<sha256>` serves the item with that id
+  through `read_verified` (D16), only while `<sha256>` is its listed fingerprint, with
+  `Content-Type` from the extension (`image/png|jpeg|webp`). Unknown ids, another sha256 (an
+  older URL after a replacement), a row never fingerprinted and refused files give a 404.
+  Leave-out items are served too (the review grid and Put back
   need them); the UI decides what to show.
 - **`export.rs`** (023): the `screenshots` part (D11). It re-scans first (D5) and copies the
   verified bytes. A refused picture is skipped and reported. `PartsAvailability` gets
@@ -451,6 +454,9 @@ read, plus the PNG header's text keys; no picture was opened.
     grid and its viewer, which label it "Changed since your review".
   - `url` names the listed bytes (it ends in their sha256), so an older view can't load replacement
     bytes. `sha256` is the same value, for the draft (D7).
+  - A row never fingerprinted (`fingerprint: null`) has `sha256: ""` and a URL that serves
+    nothing. It's never kept, so the UI shows it only in the review grid. Without a choice it
+    counts in `pending` like any other unreviewed picture.
   - It re-scans and merges first (D5), only when the setting (read now) is on and the meeting isn't
     recording.
   - Errors are typed: `stale` and `no_such_picture` (D14).
@@ -510,7 +516,8 @@ read, plus the PNG header's text keys; no picture was opened.
   - **D16:** a replaced file goes back to review. A symlink escaping the folder is refused.
     Media and export refuse changed bytes;
   - **D17:** a held lock makes a meeting a candidate; a released one (crash) doesn't;
-  - media serves listed shots by id only (an unknown or another meeting's id gives 404);
+  - media serves listed shots by id and current sha256 only (an unknown or another meeting's id,
+    or an older URL after a replacement, gives 404);
   - an export with screenshots (names, collisions, md links).
 - **UI tests:** `screenshots.test.ts` for placement, `currentAt`, ticks, the review summary and
   the draft (nothing hidden before Done; the draft kept across a reload for ids still present).
