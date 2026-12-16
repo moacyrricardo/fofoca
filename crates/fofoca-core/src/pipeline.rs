@@ -194,6 +194,7 @@ pub fn queue_graph(store: &Store, id: &str, steps: &[Step], also: impl FnOnce(&m
         m.queued = ids;
         m.queued_at = Some(now);
         m.processed = false;
+        m.rerun = false;
         also(m);
         settle(m);
     })
@@ -234,6 +235,11 @@ fn write_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Resu
                 m.steps_done.retain(|q| *q != sid);
                 if !m.skipped.contains(&sid) {
                     m.skipped.push(sid.clone());
+                }
+                // A Retranscribe whose transcript has nothing new stops here (020 §9): speakers
+                // and notes aren't redone on the old text, and retention doesn't run.
+                if step == Step::Merge && m.rerun {
+                    m.queued.clear();
                 }
             }
         }
@@ -391,6 +397,10 @@ fn diarize_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<
 /// kept by key. With the mic off, the mic voices aren't on the new lines, so the roster drops
 /// them and their names.
 fn speakers_step(store: &Store, id: &str) -> Result<Outcome> {
+    // An older `turns.json` isn't this run's: diarization was skipped now.
+    if store.load(id)?.meta.skipped.iter().any(|s| s == Step::Diarize.id()) {
+        return Ok(Outcome::Skipped("Speaker separation skipped: no voice turns were found.".into()));
+    }
     let Some(turns) = read_turns(store, id)? else {
         return Ok(Outcome::Skipped("Speaker separation skipped: no voice turns were found.".into()));
     };
@@ -448,6 +458,10 @@ fn retention_step(store: &Store, cfg: &Config, id: &str) -> Result<Outcome> {
 pub fn run_queued(store: &Store, cfg: &Config, id: &str, models: &Models, progress: &dyn Fn(Step, f64), on_step: &mut dyn FnMut(Step, &Outcome)) -> Result<()> {
     let cancel = AtomicBool::new(false);
     for step in queued_steps(&store.load(id)?.meta) {
+        // A step's outcome can drop the rest of the graph (a re-run with nothing new).
+        if !store.load(id)?.meta.queued.iter().any(|q| q == step.id()) {
+            continue;
+        }
         let p = |f: f64| progress(step, f);
         let ctx = StepCtx { cancel: &cancel, progress: &p, models };
         let result = run_step(store, cfg, id, step, &ctx).and_then(|o| record_outcome(store, id, step, &o).map(|_| o));
@@ -636,7 +650,10 @@ impl Report {
 /// after a restart like any other (028 review S4). The caller refuses a live recording.
 pub fn queue_rerun(store: &Store, cfg: &Config, id: &str) -> Result<MeetingMeta> {
     let imported = store.load(id)?.meta.imported_from.is_some();
-    queue_graph(store, id, &rerun_graph(cfg, imported, false), |m| m.finished = true)
+    queue_graph(store, id, &rerun_graph(cfg, imported, false), |m| {
+        m.finished = true;
+        m.rerun = true;
+    })
 }
 
 /// Retranscribe a stored meeting on this thread (the CLI): the re-run graph, inline.
@@ -1021,6 +1038,30 @@ mod tests {
         assert_eq!(voice_counts(2, Some(3)), "2 voices on the call, 3 on the mic");
         assert_eq!(voice_counts(0, Some(1)), "0 voices on the call, 1 on the mic");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #53 re-review S5: a skipped `merge` ends an explicit re-run in the same write, but not an
+    /// after-call graph (it goes on with the live transcript); a new graph forgets the marker.
+    /// `speakers` ignores an older `turns.json` when this run's `diarize` was skipped.
+    #[test]
+    fn a_skipped_merge_stops_a_rerun_and_speakers_ignore_old_turns() {
+        let (store, root) = temp_store("rerun-merge");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        let skip = Outcome::Skipped("no speech".into());
+        let m = queue_rerun(&store, &Config::default(), &id).unwrap();
+        assert!(m.rerun && m.finished);
+        let m = record_outcome(&store, &id, Step::Merge, &skip).unwrap();
+        assert!(m.queued.is_empty() && !m.processed && m.queued_at.is_none(), "{:?}", m.queued);
+
+        let m = queue_graph(&store, &id, &[Step::Merge, Step::Notes, Step::Retention], |m| m.finished = true).unwrap();
+        assert!(!m.rerun, "an after-call graph");
+        assert_eq!(record_outcome(&store, &id, Step::Merge, &skip).unwrap().queued, ["notes", "retention"]);
+
+        store.write_atomic(&id, TURNS_FILE, b"[]").unwrap(); // an older run's turns
+        queue_graph(&store, &id, &[Step::Diarize, Step::Speakers], |_| {}).unwrap();
+        record_outcome(&store, &id, Step::Diarize, &Outcome::Skipped("models missing".into())).unwrap();
+        assert!(matches!(speakers_step(&store, &id).unwrap(), Outcome::Skipped(_)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
