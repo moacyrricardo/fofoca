@@ -242,9 +242,12 @@ fn diarize_flags(args: &[String]) -> Option<(Option<bool>, Vec<&str>)> {
 }
 
 /// What a finished `diarize` prints: stdout is the transcript (0.2.0's contract); stderr is the
-/// voice counts and time, then the note, if any, on why the mic wasn't separated.
+/// voice counts and time, then the note, if any, on why the mic wasn't separated. The counts keep
+/// 0.2.0's literal `N voices on the call` for every N, 1 included (unlike `pipeline::voice_counts`,
+/// which the app's report uses), so a parser of 0.2.0's line still matches.
 fn diarize_report(transcript: String, call: usize, mic: Option<usize>, took_s: f64, note: Option<&str>) -> (String, Vec<String>) {
-    let mut err = vec![format!("{}, {took_s:.1}s", pipeline::voice_counts(call, mic))];
+    let mic = mic.map(|n| format!(", {n} on the mic")).unwrap_or_default();
+    let mut err = vec![format!("{call} voices on the call{mic}, {took_s:.1}s")];
     err.extend(note.map(|n| format!("Note: {n}.")));
     (transcript, err)
 }
@@ -768,7 +771,11 @@ mod tests {
         // call track only, with the note on why the mic wasn't separated: still stderr only
         let (out, err) = diarize_report(transcript, 1, None, 0.5, Some("the mic audio is no longer stored"));
         assert!(!out.contains("voice") && !out.contains("Note"));
-        assert_eq!(err, ["1 voice on the call, 0.5s", "Note: the mic audio is no longer stored."]);
+        assert_eq!(err, ["1 voices on the call, 0.5s", "Note: the mic audio is no longer stored."]);
+
+        // one call voice, no mic, no note: 0.2.0's line exactly, plural included
+        let (_, err) = diarize_report(String::new(), 1, None, 4.21, None);
+        assert_eq!(err, ["1 voices on the call, 4.2s"]);
     }
 
     #[test]

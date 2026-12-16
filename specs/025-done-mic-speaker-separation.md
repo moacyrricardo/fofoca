@@ -389,7 +389,9 @@ found three more, all reproduced and fixed with a test each:
   `N voices on the call, Xs` to stderr, and ignored extra arguments. Changing that needs a major
   version, so 0.3.1 restores it. stdout is the transcript again, exactly as 0.2.0 printed it
   (`prompts::transcript_text`), and it names mic voices when the option is on. The counts line and
-  the `Note:` go to stderr (`2 voices on the call, 3 on the mic, 4.2s`). The privacy concern behind
+  the `Note:` go to stderr (`2 voices on the call, 3 on the mic, 4.2s`). The counts keep 0.2.0's
+  literal plural for every number (`1 voices on the call`), unlike the app's report, so a parser
+  of the 0.2.0 line still matches. The privacy concern behind
   "never text" doesn't apply here: the user runs this command on their own meeting, in their own
   terminal. The privacy rule is about what goes into the repo and specs, and the acceptance runs
   still report counts only.
