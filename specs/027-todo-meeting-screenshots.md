@@ -553,6 +553,12 @@ read, plus the PNG header's text keys; no picture was opened.
   picture in another meeting's margin that B would win can then be exported with that meeting.
   It takes a Stop inside a window of milliseconds, with a picture in both meetings' windows.
   Re-reading an unfinished record after a free probe would close it.
+- **A CLI export reads the config file again while it waits for the meeting's lock** (D5). If the
+  file is deleted in that wait, it's recreated with the defaults, so matching is on with the
+  default folder, and pictures from that folder can be copied. If matching was off when the export
+  started and is turned on during the wait, the read under the lock is skipped: the saved pictures
+  are exported without a re-scan. The app is not affected: it reads the live setting. Reading the existing file
+  without creating it, a failed read counting as off, would close it.
 - **A review draft** lives only while the meeting page is open (D7). Leaving the page discards it.
 - **Imports (012) aren't matched.** A manual "Find screenshots from <date, time>" is open.
 - **Timezone changes** (travel) between meeting and screenshot: name times are off by the
