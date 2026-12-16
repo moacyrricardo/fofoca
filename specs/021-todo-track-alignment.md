@@ -112,12 +112,6 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
     end `(t - n / 16000, S)` and this read `(t, S + n)`. Example: the previous read at 60.0 s
     with 960 000 samples, then a read of 1 600 samples arriving at 63.1 s, gives
     `[60.0, 960000], [63.0, 960000], [63.1, 961600]`.
-  - **A rise is confirmed before it's recorded.** A late read can be buffered audio that arrives
-    in a burst, not a loss: reads at 10.51, 10.52 and 10.53 s after a delayed one at 10.50 s bring
-    `lag` back down by 0.27 s. So a rise is held as a candidate for 1 s of further reads. If `lag`
-    comes back within 0.25 s of the reference in that time, nothing was lost and no gap is
-    recorded. If it doesn't, the three anchors are written from the candidate read's saved
-    `(t_prev, S)` and `(t, S + n)`.
   - **Anchors are monotone:** each anchor's meeting time is ≥ the previous one's and its sample
     count is ≥ the previous one's. The gap's end is `max(t - n / 16000, t_prev)`, and a gap of
     zero length isn't recorded. A falling `lag` never writes an anchor earlier than the last one,
@@ -291,9 +285,9 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - a 30 s pause of discarded 100 ms reads gives exactly one gap of 30 s (within one read), with
     no anchors inside it;
   - **catch-up can't reverse the map:** a 1 600-sample read delayed to 10.50 s, then three of the
-    same size buffered at 10.51, 10.52 and 10.53 s, give no gap and no anchor earlier than its
-    predecessor, and `to_meeting` is non-decreasing over every file position; a real 2 s stall
-    right after the catch-up is still one gap, measured from the lowered reference;
+    same size buffered at 10.51, 10.52 and 10.53 s, give no anchor earlier than its predecessor,
+    and `to_meeting` is non-decreasing over every file position; a real 2 s stall right after the
+    catch-up is still one gap, measured from the lowered reference;
   - `from_anchors` given a backward anchor clamps it, and the map stays non-decreasing.
 - **Combined case (unit):** a call track starting 85 ms after the mic, a mic that loses 3 s at
   minute 2 and 7 s at minute 9, a mic clock **0.13 % slow** (15 979.2 samples per meeting second)
@@ -363,6 +357,12 @@ lag is absorbed by the first anchor.
 
 ## Known Gaps
 
+- **A buffered delay can be recorded as a short gap.** A read that arrives more than 0.25 s late
+  with no audio lost (pw-record buffered it, and the next reads catch up in a burst) still makes a
+  gap edge, though nothing was lost. The map stays monotone, and the error is at most that delay
+  (about 0.25–0.3 s), only on the samples between that edge and the next anchor (≤ 10 s), not
+  cumulative. Telling buffering from loss would need a new mechanism (hold a rise and confirm it
+  later), so it isn't specified here.
 - **Past meetings** have no anchors, so they keep the identity map and today's drift. A map
   estimated from turn-taking alone (as in the survey) is too noisy to ship.
 - **Accuracy is about 0.1–0.25 s.** Anchors use arrival time at the reader (blocks of 0.1 s behind
@@ -414,10 +414,11 @@ Re-review of #27 at `261fce1` (2026-12-16):
 
 Re-review of #27 at `c9d2a47` (2026-12-16):
 - **S1 (monotone map):** only a rise in `lag` above the lowest lag since the last anchor makes a
-  gap, and only once it holds for 1 s, so catch-up reads after a delay record nothing. Anchors are
-  monotone in both coordinates (the gap end is clamped to the previous read), and `from_anchors`
-  clamps a backward anchor. Test: catch-up gives no backward edge, a real stall after it is still
-  a gap. §1, §6.
+  gap, so catch-up reads after a delay can't write a backward edge. Anchors are monotone in both
+  coordinates (the gap end is clamped to the previous read), and `from_anchors` clamps a backward
+  anchor. Test: catch-up gives no backward edge, a real stall after it is still a gap. §1, §6.
+  A delay over 0.25 s that is only buffering (no loss) is still recorded as a gap: a Known Gap,
+  since telling the two apart needs a new confirm-later mechanism.
 - **S5 (overlapping gaps):** when both tracks are in a gap, the player skips only the shared part,
   to the earlier gap end, and the track available there takes the clock. Tests cover both end
   orders. §3, §6.
