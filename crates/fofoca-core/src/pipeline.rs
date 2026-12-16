@@ -199,13 +199,6 @@ pub fn record_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) ->
     if step == Step::Merge {
         tracks::remove_track_files(store, id);
     }
-    // The imported file's full path is kept only until it is converted (spec 028, D8). Best
-    // effort: the outcome is already recorded, and a path left behind is only a path.
-    if step == Step::Convert && matches!(outcome, Outcome::Done(_)) {
-        if let Ok(m) = store.update_meta(id, |m| m.import_source = None) {
-            return Ok(m);
-        }
-    }
     Ok(meta)
 }
 
@@ -215,6 +208,11 @@ fn write_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Resu
         m.queued.retain(|q| *q != sid);
         match outcome {
             Outcome::Done(_) => {
+                // The imported file's full path is kept only until it is converted (spec 028,
+                // D8), and goes in the same write as the outcome: no interruption leaves it.
+                if step == Step::Convert {
+                    m.import_source = None;
+                }
                 m.skipped.retain(|q| *q != sid);
                 if !m.steps_done.contains(&sid) {
                     m.steps_done.push(sid.clone());
@@ -733,7 +731,14 @@ mod tests {
         for (id, seconds) in &ids {
             let m = store.load(id).unwrap().meta;
             assert!(m.finished && m.queued == ["convert"] && m.import_source.is_some());
-            run_queued(&store, &Config::default(), id, &Models::new(), &|_, _| {}, &mut |_, _| {}).unwrap();
+            // The boundary: the convert outcome's own write drops the path.
+            let models = Models::new();
+            let cancel = AtomicBool::new(false);
+            let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+            let outcome = run_step(&store, &Config::default(), id, Step::Convert, &ctx).unwrap();
+            assert!(store.load(id).unwrap().meta.import_source.is_some(), "kept until the outcome is written");
+            let written = write_outcome(&store, id, Step::Convert, &outcome).unwrap();
+            assert!(written.import_source.is_none() && written.queued.is_empty(), "one write");
             let m = store.load(id).unwrap().meta;
             assert!((m.duration_s - seconds).abs() < 0.05, "{id} converted its own file: {}", m.duration_s);
             assert!(m.import_source.is_none(), "the full path is dropped once converted");

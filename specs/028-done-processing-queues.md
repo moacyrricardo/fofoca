@@ -358,7 +358,7 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
     `retention` is left and `skipped` is empty, and this holds across a restart.
   - `import_source`: the imported file's full path. `imported_from` holds only the file name, and
     a `convert` resumed after a quit needs the path. Written into D8 after the spec review (#53
-    S3). Since then it is removed once `convert` is recorded done
+    S3). Since then it is removed in the same write that records `convert` done
     (`imports_cut_before_conversion_convert_their_own_same_named_files`).
 - **Imports are `finished` when they are queued**, so an import cut by a quit is picked up at the
   next start (D8 re-queues `finished` meetings only).
@@ -437,6 +437,12 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   the hand-off records `live_transcript` in `skipped`, so the meeting is never `processed` and
   keeps its audio. A call that really was short is still processed
   (`a_failed_live_transcript_without_a_replacement_keeps_the_audio`).
+- **#54 re-review S7, a failed import showed its path.** A file moved away before conversion
+  failed with an error naming its full path and ffmpeg's text, which the processing screen
+  showed, against D8. The error now names neither and says to Retry once the file is back
+  (`a_failed_conversion_shows_no_path`). ffmpeg's stderr is still drained, but no longer kept.
+  `import_source` was cleared in a second write after `convert`'s outcome, so an interruption
+  between the two kept the path. It is now cleared in the outcome's own write.
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:

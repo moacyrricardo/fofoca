@@ -51,42 +51,25 @@ pub fn convert_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Resul
         .arg(dst);
     run_cancellable(cmd, cancel).map_err(|e| match e {
         Stop::Cancelled => anyhow::anyhow!("cancelled"),
-        Stop::Failed(err) => anyhow::anyhow!("ffmpeg couldn't convert {}: {}", src.display(), err.trim()),
+        // No path and no decoder text: this is shown in the app and kept nowhere (spec 028, D8).
+        Stop::Failed => anyhow::anyhow!("couldn't convert the imported file — check it is still where you imported it from, then Retry"),
         Stop::Io(e) => e.context("running ffmpeg (is it installed?)"),
     })
 }
 
-/// The most of a converter's stderr kept for the error message: its end, where the reason is.
-const STDERR_TAIL: usize = 4096;
-
 enum Stop {
     Cancelled,
-    /// The program failed; the end of what it wrote to stderr.
-    Failed(String),
+    Failed,
     Io(anyhow::Error),
 }
 
 /// Run `cmd` until it exits or `cancel` is set (then it is killed and reaped). Its stderr is
-/// read while it runs, keeping only the last [`STDERR_TAIL`] bytes, so a program that writes a
-/// lot of diagnostics never blocks on a full pipe (028 review S5).
+/// read and dropped while it runs, so a program that writes a lot of diagnostics never blocks
+/// on a full pipe (028 review S5). The diagnostics may quote the file's path: they are not kept.
 fn run_cancellable(mut cmd: Command, cancel: &AtomicBool) -> std::result::Result<(), Stop> {
     let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| Stop::Io(e.into()))?;
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    let reader = std::thread::spawn(move || {
-        let mut tail: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = std::io::Read::read(&mut stderr, &mut buf) {
-            if n == 0 {
-                break;
-            }
-            tail.extend_from_slice(&buf[..n]);
-            if tail.len() > 2 * STDERR_TAIL {
-                tail.drain(..tail.len() - STDERR_TAIL);
-            }
-        }
-        let cut = tail.len().saturating_sub(STDERR_TAIL);
-        String::from_utf8_lossy(&tail[cut..]).into_owned()
-    });
+    let reader = std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -101,10 +84,10 @@ fn run_cancellable(mut cmd: Command, cancel: &AtomicBool) -> std::result::Result
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     // The pipe closes when the program exits (or is killed), so this returns.
-    let err = reader.join().unwrap_or_default();
+    let _ = reader.join();
     match status? {
         s if s.success() => Ok(()),
-        _ => Err(Stop::Failed(err)),
+        _ => Err(Stop::Failed),
     }
 }
 
@@ -138,7 +121,7 @@ mod tests {
     }
 
     /// 028 review S5: a converter that writes far more than a pipe holds to stderr still
-    /// finishes, its failure keeps only the end of the message, and cancelling it is quick.
+    /// finishes, fails or is cancelled quickly.
     #[test]
     fn a_noisy_converter_neither_stalls_nor_floods_the_error() {
         let noisy = |then: &str| {
@@ -150,12 +133,7 @@ mod tests {
         let never = AtomicBool::new(false);
         let t0 = std::time::Instant::now();
         assert!(run_cancellable(noisy("exit 0"), &never).is_ok());
-        match run_cancellable(noisy("exit 1"), &never) {
-            Err(Stop::Failed(err)) => {
-                assert!(err.len() <= STDERR_TAIL && err.trim_end().ends_with("the reason"), "{}", err.len());
-            }
-            _ => panic!("expected a failure"),
-        }
+        assert!(matches!(run_cancellable(noisy("exit 1"), &never), Err(Stop::Failed)));
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "no stall on a full pipe");
 
         // Cancelled while it is still writing (and then would sleep): killed and reaped at once.
@@ -168,6 +146,18 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(matches!(run_cancellable(noisy("exec sleep 60"), &cancel), Err(Stop::Cancelled)));
         assert!(t0.elapsed() < std::time::Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+
+    /// #54 re-review S7: a failed conversion names neither the file's path nor ffmpeg's text.
+    #[test]
+    fn a_failed_conversion_shows_no_path() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return; // ffmpeg not installed here
+        }
+        let dir = std::env::temp_dir().join(format!("fofoca-import-gone-{}", std::process::id()));
+        let src = dir.join("private-folder").join("moved-away.m4a");
+        let err = convert_cancellable(&src, &dir.join("out.wav"), &AtomicBool::new(false)).unwrap_err().to_string();
+        assert!(!err.contains("private-folder") && !err.contains("moved-away") && err.contains("Retry"), "{err}");
     }
 
     #[test]
