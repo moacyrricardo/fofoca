@@ -134,9 +134,10 @@ steps.
 
 1. Install the system pieces (Debian/Ubuntu names):
    ```bash
-   sudo apt install pipewire-bin mesa-vulkan-drivers libwebkit2gtk-4.1-0
+   sudo apt install pipewire-bin mesa-vulkan-drivers libwebkit2gtk-4.1-0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
    ```
-   With an NVIDIA GPU, use the NVIDIA driver, which includes Vulkan.
+   With an NVIDIA GPU, use the NVIDIA driver, which includes Vulkan. The GStreamer plugins play
+   meetings back (replay); the AppImage bundles them, the .deb and a plain build use the system's.
 2. Download the models and engines with [`scripts/fofoca-setup.sh`](scripts/fofoca-setup.sh)
    (also attached to each release):
    ```bash
@@ -164,6 +165,8 @@ Requirements (Linux): Rust, Node 20+, the [Tauri prerequisites](https://tauri.ap
 `llama-server` (llama.cpp) build with their models. Bundling those is [spec 006](specs/006-todo-packaging-model-servers.md);
 until then, run [`scripts/fofoca-setup.sh`](scripts/fofoca-setup.sh) or point
 `~/.config/fofoca/config.toml` (created on first run) at your own builds.
+Building the AppImage (`cargo tauri build`) also needs `patchelf`, and it bundles the build
+machine's GStreamer plugins, so install `gstreamer1.0-plugins-base`, `-good` and `-bad` there.
 
 ```bash
 cd app && npm install && cargo tauri dev     # desktop app

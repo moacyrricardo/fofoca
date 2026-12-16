@@ -80,9 +80,9 @@ Settings shows the GPU memory each layout needs.
 Linux x86-64, test builds. Takes a few minutes plus the model download (~1.9 GB).
 
 1. **Install the system pieces** (Debian / Ubuntu names). With an NVIDIA GPU, use the NVIDIA
-   driver, which includes Vulkan.
+   driver, which includes Vulkan. The GStreamer plugins play meetings back (replay).
    ```bash
-   sudo apt install pipewire-bin mesa-vulkan-drivers libwebkit2gtk-4.1-0
+   sudo apt install pipewire-bin mesa-vulkan-drivers libwebkit2gtk-4.1-0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
    ```
 2. **Download the models and engines** with `fofoca-setup.sh` from the release. Everything goes
    to `~/.local/share/fofoca/`, where the default config looks. Variants (a switch on the page):

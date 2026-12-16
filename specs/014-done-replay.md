@@ -108,3 +108,48 @@ transcript timeline; imports (012) have only a call track.
   track only) — needs `cargo tauri dev` with a real meeting.
 - Known gap added: dragging the scrollbar while Follow is on doesn't pause auto-scroll; the next
   line change scrolls back.
+
+### Fix: replay in the AppImage (2026-12-15)
+
+- **Symptom:** replay in the 0.2.0 AppImage logged `GStreamer element appsink not found` and
+  `autoaudiosink not found`, though the system had both.
+- **Cause:** the AppImage bundled the 10 core `libgst*` libraries but no plugins, and linuxdeploy's
+  path rewrite had mangled the plugin directory compiled into the bundled `libgstreamer`
+  (`/usr/lib/x86_64-86_64-linux-gnu`). The bundled GStreamer found **no plugins at all**: the
+  system's `gst-inspect-1.0` with the bundled library reports no `appsink`. In a WebKitGTK harness
+  with the plugin path emptied the same way, both elements are "not found" and the web process
+  terminates.
+- **Fix:** `bundle.linux.appimage.bundleMediaFramework: true`. linuxdeploy's GStreamer plugin now
+  copies the build machine's plugins and `gst-plugin-scanner` into the AppDir, and its hook
+  sets `GST_PLUGIN_SYSTEM_PATH_1_0`, `GST_PLUGIN_PATH_1_0` and `GST_PLUGIN_SCANNER_1_0` to them.
+  The bundle step needs `patchelf` on the build machine.
+- **Size:** 98.3 MiB → 169.0 MiB with base, good, ugly and libav (121 plugins) → 194.6 MiB once
+  the build machine also had plugins-bad (274 plugins). The plugin copies every installed plugin,
+  with their libraries. A curated `GSTREAMER_PLUGINS_DIR` could shrink it; not done.
+- **plugins-bad:** WebKitGTK asks for `fakevideosink` (plugins-bad) on every media element, and
+  logs "not found" when it's missing. Its package lists plugins-bad only as *Suggests*.
+  - In the harness, two `<audio>` elements played, seeked, changed rate and paused correctly
+    without it: about 15 runs on the system stack and 3 on the AppImage's own WebKit and
+    GStreamer.
+  - It's **recommended**, not required: the `.deb` now *recommends* `gstreamer1.0-plugins-bad`;
+    README Install, `docs/` and `fofoca-setup.sh` (a non-fatal check) list it.
+  - The AppImage bundles it only if the build machine has it installed. The rebuild of
+    2026-12-16 had it: `fakevideosink` (`libgstdebugutilsbad.so`) and `webvttenc`
+    (`libgstsubenc.so`) resolve from the bundle with the hook's variables.
+- **Not reproduced:** the plain binary's `free(): corrupted unsorted chunks` crash after
+  `fakevideosink not found`. No harness run crashed. Whether plugins-bad avoids it is **not
+  verified**.
+- **Verified:**
+  - the bundled GStreamer resolves `appsink`, `autoaudiosink`, `pulsesink`, `pipewiresink`,
+    `playbin`, `wavparse` and `audioconvert` with the hook's variables;
+  - the harness plays two invented tracks with the AppImage's own WebKit and GStreamer, run from
+    `$APPDIR/usr` with the hook's variables;
+  - the rebuilt AppImage starts cleanly against a temporary data folder holding one invented
+    meeting.
+- **Test setup trap:** the first test meeting was marked processed, so with the default
+  `keep = "after_processing"` retention deleted its audio on startup and the meeting had nothing
+  to play. The relaunch keeps the audio (`keep = "always"` in the temporary config).
+- **Verified by ear (2026-12-16):** the user pressed Play in the rebuilt AppImage (plugins-bad
+  bundled) on the invented meeting in the temporary data folder. Both tracks played, and seeking
+  worked.
+

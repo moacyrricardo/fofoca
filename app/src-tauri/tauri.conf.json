@@ -34,6 +34,14 @@
       "appimage",
       "deb"
     ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      },
+      "deb": {
+        "recommends": ["gstreamer1.0-plugins-bad"]
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
