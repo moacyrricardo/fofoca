@@ -200,6 +200,11 @@ comes from the user's setup**, never from code.
     is written under the run's number (`turns.<n>.json`) and becomes `turns.json` in the
     outcome's own write. A dropped or replaced run therefore leaves the results that were
     published before it, and its leftover file is removed.
+  - **A dropped run is let go once it has stopped.** When a re-run stops, its waiting and failed
+    steps are dropped with it, and a running step (diarization next to the GPU transcript) is
+    cancelled. It is never put back in a queue, re-run after a recording, or offered for Retry.
+    The meeting stays "being processed", and a new Retranscribe is refused, only until that step
+    has stopped. A restart finds nothing queued and runs nothing.
   - **Failures aren't stored.** A failed step stays in `queued`, and the steps after it wait. The
     UI shows it as failed, with Retry. After a restart it runs again on its own, like an
     interrupted step, and shows Retry again only if it fails again.
