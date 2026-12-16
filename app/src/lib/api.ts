@@ -23,7 +23,8 @@ export const api = {
   tasks: () => call<TaskItem[]>("list_tasks"),
   renameSpeaker: (id: string, speaker: string, name: string) => call<Meeting>("rename_speaker", { id, speaker, name }),
   retranscribe: (id: string) => call<void>("retranscribe", { id }),
-  separateSpeakers: (id: string) => call<Meeting>("separate_speakers", { id }),
+  /** `separateMic` saves whether the mic track is separated too (spec 025); omitted, the stored choice is used. */
+  separateSpeakers: (id: string, separateMic?: boolean) => call<Meeting>("separate_speakers", { id, separateMic: separateMic ?? null }),
   writeNotes: (id: string) => call<Meeting>("write_notes", { id }),
   setKeepAudio: (id: string, keep: boolean) => call<Meeting>("set_keep_audio", { id, keep }),
   deleteAudio: (id: string) => call<Meeting>("delete_audio", { id }),

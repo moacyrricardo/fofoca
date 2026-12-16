@@ -27,6 +27,9 @@ pub struct JobEvent {
 
 pub type JobSink = Arc<dyn Fn(JobEvent) + Send + Sync>;
 
+/// Why a job or a direct run on a meeting is refused: something else holds it.
+pub const BUSY: &str = "this meeting is already being processed — try again when it finishes";
+
 enum Job {
     Import { id: String, src: PathBuf },
     Retranscribe { id: String },
@@ -82,7 +85,7 @@ impl Jobs {
     fn enqueue(&self, job: Job) -> anyhow::Result<()> {
         let id = job.id().to_owned();
         let mut pending = self.pending.lock().unwrap();
-        anyhow::ensure!(pending.insert(id.clone()), "processing already queued for this meeting");
+        anyhow::ensure!(pending.insert(id.clone()), BUSY);
         (self.emit)(JobEvent { meeting_id: id.clone(), step: "queued".into(), progress: 0., error: None });
         if self.tx.send(job).is_err() {
             pending.remove(&id);
@@ -99,7 +102,16 @@ impl Jobs {
         self.enqueue(Job::Retranscribe { id })
     }
 
-    /// A job for this meeting is queued or running.
+    /// Hold a meeting for a run outside the queue, such as separating its speakers again
+    /// (spec 025). A held meeting counts as pending: no job is queued for it and no other run can
+    /// hold it until the [`Hold`] is dropped, and a meeting with a queued or running job can't be
+    /// held. So two runs never read a meeting's choices and write their results over each other.
+    pub fn hold(&self, id: &str) -> anyhow::Result<Hold> {
+        anyhow::ensure!(self.pending.lock().unwrap().insert(id.to_owned()), BUSY);
+        Ok(Hold { pending: Arc::clone(&self.pending), id: id.to_owned() })
+    }
+
+    /// A job for this meeting is queued or running, or a run holds it.
     pub fn is_pending(&self, id: &str) -> bool {
         self.pending.lock().unwrap().contains(id)
     }
@@ -107,6 +119,18 @@ impl Jobs {
     /// A live recording needs the GPU: jobs stop their model servers until it ends.
     pub fn set_recording(&self, on: bool) {
         self.recording.store(on, Ordering::SeqCst);
+    }
+}
+
+/// A meeting held by [`Jobs::hold`]; released when dropped, also when the run fails or panics.
+pub struct Hold {
+    pending: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
     }
 }
 
@@ -141,6 +165,33 @@ mod tests {
             assert!(e.error.unwrap().contains("audio is no longer stored"));
             assert!(!jobs.is_pending(id), "no longer pending once finished");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Spec 025 review (S5): a second speakers run on a meeting, from reopening it while the
+    /// first still runs, or a queued job, must not overlap the first and write over its result.
+    #[test]
+    fn a_held_meeting_takes_no_second_run_and_no_job_until_released() {
+        let root = std::env::temp_dir().join(format!("fofoca-job-hold-{}", std::process::id()));
+        let store = Store::new(&root).unwrap();
+        let held = store.create(&StartInfo::default()).unwrap().id;
+        let queued = store.create(&StartInfo::default()).unwrap().id;
+        let jobs = Jobs::start(store, Arc::new(Config::default), Arc::new(|_| {}));
+        jobs.set_recording(true); // keeps the queued job waiting, so it stays pending
+
+        let hold = jobs.hold(&held).unwrap();
+        assert!(jobs.is_pending(&held));
+        let second = jobs.hold(&held).err().expect("a second run on a held meeting is refused");
+        assert_eq!(second.to_string(), BUSY);
+        assert!(jobs.retranscribe(held.clone()).is_err(), "no job is queued for a held meeting");
+
+        jobs.retranscribe(queued.clone()).unwrap();
+        assert!(jobs.hold(&queued).is_err(), "a meeting with a queued job can't be held");
+
+        drop(hold);
+        assert!(!jobs.is_pending(&held), "released when the run ends");
+        drop(jobs.hold(&held).unwrap()); // and can be held again
+        jobs.retranscribe(held.clone()).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

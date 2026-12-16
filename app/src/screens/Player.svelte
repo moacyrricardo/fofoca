@@ -14,7 +14,7 @@
     const seen = new Map<string, { name: string; color: string }>();
     for (const s of segments) {
       const key = s.speaker ?? s.track;
-      if (!seen.has(key)) seen.set(key, { name: speakerName(s, speakers), color: speakerColor(s) });
+      if (!seen.has(key)) seen.set(key, { name: speakerName(s, speakers), color: speakerColor(s, speakers) });
     }
     return [...seen.values()];
   });
@@ -54,7 +54,7 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="track" class:dragging bind:this={track} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onpointerleave={() => (hover = null)}>
       <div class="lane">
-        {#each blocks as b (b.seg)}<div class="seg" style="left:{b.left}%;width:{b.width}%;background:{speakerColor(segments[b.seg])}"></div>{/each}
+        {#each blocks as b (b.seg)}<div class="seg" style="left:{b.left}%;width:{b.width}%;background:{speakerColor(segments[b.seg], speakers)}"></div>{/each}
         <div class="played" style="width:{pct}%"></div>
       </div>
       {#each pauses as p}{#if player.duration > 0 && p <= player.duration}<div class="pausetick" style="left:{(p / player.duration) * 100}%" title="paused at {mmss(p)}"></div>{/if}{/each}

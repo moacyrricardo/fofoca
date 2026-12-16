@@ -82,6 +82,7 @@ mod tests {
             keep_audio: keep,
             audio_deleted_at: None,
             imported_from: None,
+            separate_mic: false,
         }
     }
 

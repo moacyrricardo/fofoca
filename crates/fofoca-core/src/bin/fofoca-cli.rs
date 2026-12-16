@@ -10,7 +10,10 @@
 //! fofoca-cli transcript <id> show live|tracks|saved [--counts] | use live|tracks
 //! fofoca-cli retranscribe <id>             rebuild transcript and enabled downstream steps
 //! fofoca-cli summarize <meeting-id>         write a final summary for a stored meeting
-//! fofoca-cli diarize <meeting-id>           (re-)run speaker separation on the call track
+//! fofoca-cli diarize <meeting-id> [--mic | --no-mic]
+//!                                           (re-)run speaker separation on the call track; --mic
+//!                                           separates the mic track too from now on, --no-mic
+//!                                           stops (spec 025); prints counts and time only
 //! fofoca-cli notes <meeting-id>             (re-)write grounded notes for a stored meeting
 //! fofoca-cli eval-notes <file.wav> <facts.json>
 //!                                           compare free-text summary vs grounded notes
@@ -76,7 +79,7 @@ fn run() -> Result<()> {
         Some("diarize-score") => diarize_score(&cfg, &args[1..]),
         Some("notes") => write_notes(&cfg, &store, args.get(1).context("usage: notes <meeting-id>")?),
         Some("eval-notes") => eval_notes(&cfg, &args[1..]),
-        Some("diarize") => diarize_meeting(&cfg, &store, args.get(1).context("usage: diarize <meeting-id>")?),
+        Some("diarize") => diarize_meeting(&cfg, &store, &args[1..]),
         Some("record") => record(cfg, store, &args[1..]),
         Some("summarize") => summarize(&cfg, &store, args.get(1).context("usage: summarize <meeting-id>")?),
         Some("calendar") => calendar(&args[1..]),
@@ -187,15 +190,29 @@ fn transcribe(cfg: &Config, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// (Re-)run speaker separation for a stored meeting and print the named transcript.
-fn diarize_meeting(cfg: &Config, store: &Store, id: &str) -> Result<()> {
-    match fofoca_core::pipeline::separate_speakers(store, cfg, id)? {
-        fofoca_core::pipeline::StepResult::Done { speakers, took_s } => {
-            let m = store.load(id)?;
-            println!("{}", prompts::transcript_text(&m.segments, &m.speakers, &cfg.language));
-            eprintln!("{speakers} voices on the call, {took_s:.1}s");
+/// (Re-)run speaker separation for a stored meeting. `--mic` / `--no-mic` first save whether the
+/// mic track is separated too (spec 025); with neither, the stored choice is used. Prints counts
+/// and time, never transcript text.
+fn diarize_meeting(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
+    const USAGE: &str = "usage: diarize <meeting-id> [--mic | --no-mic]";
+    let id = args.first().filter(|a| !a.starts_with("--")).context(USAGE)?;
+    let mic = match &args[1..] {
+        [] => None,
+        [flag] if flag == "--mic" => Some(true),
+        [flag] if flag == "--no-mic" => Some(false),
+        _ => bail!(USAGE),
+    };
+    if let Some(on) = mic {
+        pipeline::set_separate_mic(store, id, on)?;
+    }
+    match pipeline::separate_speakers(store, cfg, id)? {
+        pipeline::StepResult::Done { call, mic, took_s, note } => {
+            println!("{}, {took_s:.1}s", pipeline::voice_counts(call, mic));
+            if let Some(note) = note {
+                eprintln!("Note: {note}.");
+            }
         }
-        fofoca_core::pipeline::StepResult::Skipped(msg) => eprintln!("{msg}"),
+        pipeline::StepResult::Skipped(msg) => eprintln!("{msg}"),
     }
     Ok(())
 }
@@ -491,6 +508,7 @@ fn eval_notes(cfg: &Config, args: &[String]) -> Result<()> {
         keep_audio: None,
         audio_deleted_at: None,
         imported_from: None,
+        separate_mic: false,
     };
     let speakers = Default::default();
     let transcript = prompts::transcript_text(&segments, &speakers, &cfg.language);

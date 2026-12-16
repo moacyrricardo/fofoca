@@ -94,6 +94,7 @@ impl Store {
             keep_audio: None,
             audio_deleted_at: None,
             imported_from: info.imported_from.clone(),
+            separate_mic: false,
         };
         self.save_meta(&meta)?;
         Ok(meta)
@@ -346,6 +347,26 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 mod tests {
     use super::*;
     use crate::model::{SummaryKind, Track};
+
+    #[test]
+    fn separate_mic_round_trips_and_old_meta_reads_as_off() {
+        let root = std::env::temp_dir().join(format!("fofoca-store-micflag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let meta = store.create(&StartInfo::default()).unwrap();
+        let path = store.dir(&meta.id).join("meta.json");
+        // off is not written, so a meeting that never turns it on keeps its meta.json as before
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("separate_mic"));
+        store.update_meta(&meta.id, |m| m.separate_mic = true).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"separate_mic\": true"));
+        assert!(store.load(&meta.id).unwrap().meta.separate_mic);
+        store.update_meta(&meta.id, |m| m.separate_mic = false).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("separate_mic"));
+        // a meta.json written before spec 025
+        let old: MeetingMeta = serde_json::from_str(r#"{"id":"a","title":"t","started_at":"2026-01-01T10:00:00-03:00"}"#).unwrap();
+        assert!(!old.separate_mic);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn create_append_load_list() {

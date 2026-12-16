@@ -1,3 +1,6 @@
+Status: done
+Branch: moacyrricardo/spec-025-mic-speaker-separation-build
+
 # 025 — Speaker separation on the mic track too
 
 > **Design reference:** [`025-assets/mic-speakers-mock.html`](025-assets/mic-speakers-mock.html), the
@@ -224,3 +227,175 @@ Speakers tab's grouping and checkbox state.
   through, so it is recorded here rather than specified further.
 - **The notes prompt** loses the "You" labels when the option is on. Notes see names, or
   *Person N*, as for call voices.
+
+## Implementation Notes
+
+Built as specified, in the two steps as separate commits (core + CLI, then UI), each with its
+tests. Where the build differed:
+
+- **Skip order.** `separate_speakers` now checks the audio files (`system.wav`, then `mic.wav` when
+  the flag is on) before the models. The "no `mic.wav`" skip is then testable without models. A
+  missing-audio message now wins over a missing-models one.
+- **`CALL_PREFIX`** (`"s"`) sits next to the spec's `MIC_PREFIX`, so the per-track counts and the
+  display order don't hard-code the letters. `pipeline::voice_counts(call, mic)` builds the
+  counts text ("2 voices on the call, 3 on the mic") for the CLI and the chain report.
+- **`display_index` for a key not in the roster** counts it as if it were there (the spec was
+  silent). Rust `speakers::display_index` and TS `format.displayIndex` do the same. Because
+  *Person N* is now a position, a call-only meeting whose voices are e.g. `s2, s3` now shows
+  *Person 1, 2* (was *Person 2, 3*).
+- **The CLI no longer prints the named transcript** after `diarize`, only counts and time, per
+  the spec. A skipped run still goes to stderr with exit 0, as before. Any arguments other than
+  one `--mic` or `--no-mic` are a usage error.
+- **UI.** The checkbox is hidden when the meeting has no mic track: an import, or the audio-tracks
+  call reports no mic. It is disabled like *Separate again* and while the inline question is open.
+  *Separate again* gains the mock's spinner. If a run with a changed choice fails or is skipped
+  (the choice is already saved), the tab reloads the meeting so the checkbox shows what is stored.
+  The logic is in the new `app/src/lib/speakers.ts`. The replay lane and legend (`Player.svelte`)
+  use the new colour order too.
+- **Fake backend.** `separate_speakers` stores `separate_mic`. When it's on, the You lines
+  alternate between `m1` and `m2`. Names are kept by key, and keys that disappear lose them.
+
+### Measured (reference laptop, i7-10510U, release build; counts only)
+
+The 022 mixes were built from real meetings and can't be reused, so the synthetic runs use
+pyannote-rs's public `6_speakers.wav` (40.7 s, 6 speakers). They ran in a scratch meetings folder
+under a temp dir, with invented lines.
+
+| Run | Voices | Time |
+|---|---|---|
+| Ignored test, call track only | 4 on the call | 3.5 s |
+| Ignored test, same WAV also as `mic.wav`, flag on | 4 on the call, 4 on the mic | 5.1 s |
+| Acceptance 1, in-room: WAV as `mic.wav`, silent `system.wav`, `diarize --mic` | 0 on the call, 4 on the mic | 1.3 s |
+| Acceptance 2, room + call: first half on the mic, second half on the call | 2 on the call, 3 on the mic | 1.8 s |
+| Acceptance 5, `retranscribe` of the in-room meeting (Whisper on the GPU) | You 19, Call 0 lines → 0 on the call, 4 on the mic | tracks 19.2 s |
+
+Acceptance 4 (on/off): `--mic` keeps the call voice's name, `--mic` twice keeps the mic voice's
+name, and `--no-mic` leaves only `s` keys, keeps the call name, turns 5/5 mic lines back into
+You and doesn't write `separate_mic` to `meta.json`. Turning it on again brings the mic voices
+back unnamed.
+
+Acceptance 6 (UI) ran in the **browser preview only** (fake backend, headless Chromium). The
+checkbox separates the mic, the 🎧 / 🎙 groups and *Person 1–4* appear, and the toast names both
+counts. Unticking with a named mic voice asks inline: *Cancel* keeps it on, *Stop* turns it off.
+The transcript shows You again.
+
+### Review fixes (2026-12-09)
+
+The Dec 4 review of #47/#48 (S1, S2, numbering) was checked against the code; all three held.
+
+- **S2, the flag lifecycle.** `set_separate_mic(true)` refused nothing and the flag was saved
+  before the run. With the flag on and no `mic.wav` the whole step was skipped, call track
+  included, so `processed` stayed false and retention never ran; `--no-mic` couldn't undo it
+  without audio. Now: turning on is refused without the mic audio (nothing saved); turning off
+  drops the mic voices at once, no audio needed (the Tauri command returns the meeting even when
+  the re-run that follows is skipped); a run that finds the mic audio gone separates the call,
+  turns the option off and reports it in `Done.note` (CLI prints it, the chain report appends it).
+  The models check now comes before that, so the option is only turned off on a run that really
+  separates. This replaces the "skip order" note above.
+- **Numbering.** *Person N* as a position renumbered existing meetings (`s2, s3` showed *Person
+  1, 2*). Notes are written with these display names (`notes.rs`), so earlier notes, tasks and
+  exports no longer matched the transcript. Call voices now keep their own number; mic voices
+  follow the highest call voice (Decision 4). Rust and TS changed together.
+- **S1.** When the audio is deleted the checkbox stays visible but disabled, with the reason and a
+  pointer to Settings → Storage; it can still be unticked. The "in a room?" hint is hidden once
+  the audio is gone. The retention default itself is changed in #50 (Known Gaps).
+- **Measured:** `cargo test -p fofoca-core` 95 passed (5 ignored); the 3 ignored real-model speaker
+  tests pass on pyannote-rs's public `6_speakers.wav`, including the new
+  `speakers_step_when_the_mic_audio_is_gone`; `npm test` 32 passed; clippy clean; build OK.
+
+### Re-review fixes (2026-12-11)
+
+The re-review of #48 (`bd447b0`) confirmed the deleted-audio reason and the call numbering, and
+found three more, all reproduced and fixed with a test each:
+
+- **S2, mic names left behind:** turning the mic off returned early when no line carried a mic key
+  any more (e.g. after `transcript use live`), so a named mic voice stayed in `speakers.json`.
+  `drop_mic_voices` now always removes the `m` entries (call entries kept) and is safe to repeat.
+- **S3, lines out of time order:** splitting a mic line into voices could leave its later pieces
+  after earlier-starting call lines when the tracks overlap (starts 0, 4, 2), so replay picked the
+  wrong line. `speakers::assign` now sorts its output by start (stable). This one predates the
+  review fixes (original build commit).
+- **S4, a failed fallback erased names:** with the mic audio gone, the option was turned off and
+  the mic names dropped before the call was separated, so a failed run had already changed them.
+  The call is now separated first; transcript, speaker list and, last, the flag are written only
+  after it succeeds.
+- **Measured:** `cargo test -p fofoca-core` 98 passed (5 ignored); the 3 ignored real-model speaker
+  tests pass on the public `6_speakers.wav`; clippy clean; `npm test` 32 passed; build OK.
+
+### Second re-review fix (2026-12-12)
+
+- **S4, a failed write after the call is separated:** each file is replaced atomically, but the
+  three writes (transcript, speaker list, choice) aren't one transaction. The order now makes any
+  failure recoverable: the choice is turned off first; only then are the transcript and speaker
+  list replaced (dropping the mic voices and names); the step mark comes last. A failure leaves
+  either nothing changed or the mic off with the names intact, and the next run (mic off) finishes
+  the same way. `set_separate_mic(false)` follows the same order. Tests break each write in turn
+  (its temp path made a directory) and retry. 100 tests pass (5 ignored).
+- **Concurrency:** superseded by the third re-review fix below. This note said a speakers run
+  can't run twice on a meeting in the app; the command only refused while the meeting recorded.
+
+### Third re-review fix (2026-12-15)
+
+- **S5, two speakers runs on one meeting:** leaving the meeting and opening it again while a run
+  was still out re-enabled the tab's buttons, and the command had no per-meeting guard. Each run
+  reads the mic choice before inference and writes after, so an older call-only run could write
+  over a newer mic result with the choice still on; a queued `Retranscribe` job could overlap a run
+  the same way. The reviewer reproduced it in the browser preview; here it was confirmed in the
+  code, and `fake.test.ts` sends the second request while the first is out. Now `Jobs::hold` reserves the meeting in the queue's own pending set:
+  the command holds it from the choice through the writes, a second run or a queued job is refused
+  with "this meeting is already being processed", and a held meeting can't be queued. The hold is
+  released when the run ends, also on failure. Export, which already refuses a pending meeting,
+  now also waits for a speakers run. The fake backend mirrors the hold. Tests:
+  `jobs::a_held_meeting_takes_no_second_run_and_no_job_until_released` and the app's
+  `fake.test.ts`. The tab doesn't learn about a run started before it was reopened; the second
+  click gets the refusal as an error toast. A CLI run at the same time as the app is still the
+  cross-process gap in Known Gaps.
+- **Measured:** `cargo test -p fofoca-core` 101 passed (5 ignored); clippy clean; `npm run check`
+  clean; `npm test` 33 passed; build OK.
+
+### Spec review follow-up (#47 S1, 2026-12-15)
+
+- **The deleted-audio state, written down and in the mock.** The Dec 9 fixes built it (disabled
+  checkbox, reason, no "in a room?" hint) but the spec described it only in Known Gaps. Step 2 UI
+  now describes it, the mock has an "audio already deleted" scenario, and acceptance 7 runs under
+  the default retention.
+- **Acceptance 7, measured:** in a scratch data folder with no config file (default `[audio]`,
+  `AfterProcessing`), a finished, processed meeting with invented lines and placeholder audio:
+  `fofoca-cli retention` deleted both tracks; `diarize <id> --mic` exited 1 with "the mic audio is
+  no longer stored" and left `meta.json` without `separate_mic`. In the browser preview (fake
+  backend), *Delete audio now* then the Speakers tab: checkbox shown and disabled, the reason shown,
+  the "in a room?" hint hidden.
+- The mock's new scenario was only syntax-checked; it wasn't rendered.
+
+### Fourth re-review fix (2026-12-16)
+
+- **S6, a refused mic switch stayed ticked:** the checkbox is bound one way from the stored
+  choice, and Svelte skips writing a value that didn't change. When a click was refused (the
+  meeting busy, S5), the stored choice was still off, so the box stayed ticked over a choice that
+  was never saved. Confirmed in Svelte's `set_checked`, which returns early when the value is
+  unchanged. `speakers::switchMic` now takes the requested value from the click, puts the box back
+  to the saved choice at once, and shows the stored choice once the run ends: the result after
+  success, the reloaded meeting after an error. Test: `fake.test.ts` "a refused mic switch stays
+  off and one retry turns it on" (fails with the old handler).
+- **Measured:** `cargo test -p fofoca-core` 101 passed (5 ignored); clippy clean; `npm run check`
+  clean; `npm test` 34 passed; build OK.
+
+### Not verified yet
+
+- **Acceptance 1's speech-correct %**: it needs `diarize-mix` built from single-speaker WAVs
+  that aren't real meeting audio. Only voice counts were measured, and the public file finds 4
+  of its 6 speakers (the call-track-only run finds the same 4).
+- **Acceptance 3, a real in-room recording**: it needs the user to name one, so it wasn't run.
+  The 0.4 threshold on distant, reverberant room voices is still unmeasured (Known Gaps).
+- **The UI in the real desktop app** (`cargo tauri dev`): only the browser preview was driven.
+  The Tauri command's new `separate_mic` argument compiles and passes clippy but wasn't called
+  from the native window. The review fixes' UI states (reason text, unticking after deletion)
+  were checked by tests only, not driven in the preview.
+
+### Change division
+
+There is no `CONTRIBUTING.md`, so I followed AGENTS.md "Specs and process". The build PR is
+stacked on the spec PR (#47). The commits are: the `todo → doing` rename alone, then core + CLI
+(step 1, with Rust tests), then UI (step 2, with TS tests), then one eval fix (stale doc comments
+on the speaker keys), then this close-out. Every commit passed all five checks before its push.
+No version bump, per "Versions and releases". No API Diff: CLAUDE.md lists no API modules.
