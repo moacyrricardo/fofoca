@@ -253,11 +253,13 @@ comes from the user's setup**, never from code.
   - **Retention (011)** is the graph's last step (`retention`). It needs every other step done or
     skipped, so a failed step holds it, and the audio, until a Retry succeeds. The policy is then
     applied once, after the final outcome. `processed` follows spec 011. It is settled in the
-    write that records the last step before `retention`, so the policy check sees it: true when
-    every other step is done. A skipped step (models missing, audio gone, a fallback summary, a
-    recording that failed to save, a live transcript that lost speech with no per-track
-    transcript to replace it) leaves it false, so `after_processing` keeps the audio for a
-    re-run.
+    write that leaves only `retention` queued, so the policy check sees it: true when every
+    other step is done. When `retention` is the whole graph (live transcript on; per-track
+    transcript, speakers and notes off), that write is the Stop write itself, so a restart
+    before `retention` runs still finds the meeting `processed` and applies the policy. A
+    skipped step (models missing, audio gone, a fallback summary, a recording that failed to
+    save, a live transcript that lost speech with no per-track transcript to replace it) leaves
+    it false, so `after_processing` keeps the audio for a re-run.
     "Too little was said for a summary" is not a skip: `notes` is done without a summary, as 011's
     Implementation Notes say. Sweeps outside the graph (app start, a Settings change, the `days`
     policy) never delete the audio of a meeting that still has a step other than `retention`
@@ -377,7 +379,8 @@ All three landed on `main` before this spec was built, so it takes in their afte
 - **Steps:** each step's output is atomic (a failing write leaves none of it, the test pattern of a
   directory at `<file>.tmp`), and a step re-run gives the same result.
 - **Session:** Stop frees the slot before any processing step runs; a failed save is never
-  `processed`.
+  `processed`; with only `retention` queued, a restart before it runs deletes the audio of a
+  successful call and keeps that of a failed save or of a live transcript that lost speech.
 - **UI logic and fake:** step states, buttons enabled while processing, the back-to-back flow.
 - Real-model checks stay `#[ignore]` with env-var inputs. The **live check** on the reference
   laptop: two meetings back to back with the default layout, then a quit during processing and a
@@ -525,6 +528,12 @@ All three landed on `main` before this spec was built, so it takes in their afte
   reading an older `turns.json`. Tests: `a_skipped_merge_stops_a_rerun_and_speakers_ignore_old_turns`,
   `a_rerun_with_nothing_new_stops_after_merge`. Not changed: the list's toast still says the
   meeting "is ready" when such a re-run ends. The processing screen shows the reason.
+- **#53 re-review S4 (round 3), checked: a graph of only `retention` is settled at Stop.**
+  `queue_graph` runs `settle` in the Stop write, so with the live transcript on and the other
+  after-call steps off, the meeting is `processed` before `retention` runs. A restart in
+  between still deletes the audio of a successful call, and keeps it after lost speech or a
+  failed save (`retention_alone_is_settled_at_stop_and_survives_a_restart`). Spec text and
+  test only.
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:

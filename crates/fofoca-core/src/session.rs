@@ -1116,6 +1116,46 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// #53 re-review S4: with only `retention` in the graph, `processed` is settled in the Stop
+    /// write itself. A restart before `retention` runs (a fresh store over the same folder)
+    /// deletes a successful call's audio by the default policy and keeps it after lost speech
+    /// or a failed save.
+    #[test]
+    fn retention_alone_is_settled_at_stop_and_survives_a_restart() {
+        use pipeline::Step;
+        let root = std::env::temp_dir().join(format!("fofoca-session-retention-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = Config::default();
+        cfg.workflow.live_transcript = true;
+        (cfg.workflow.transcript_after, cfg.workflow.speakers_after, cfg.workflow.notes_after) = (false, false, false);
+        cfg.audio.keep = crate::config::KeepAudio::AfterProcessing; // the policy under test (011)
+        let stopped: Vec<(String, bool)> = [(false, false, true), (false, true, false), (true, false, false)]
+            .into_iter()
+            .map(|(capture_failed, live_failed, processed)| {
+                let store = Store::new(&root).unwrap();
+                let id = store.create(&StartInfo::default()).unwrap().id;
+                std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[300; 1600])).unwrap();
+                let m = hand_off(&store, &cfg, &id, &stopped(1.0, true, capture_failed, live_failed)).unwrap();
+                assert_eq!(m.queued, ["retention"]);
+                assert_eq!(m.processed, processed, "settled in the Stop write");
+                (id, processed)
+            })
+            .collect();
+        // The app quit before retention ran; this is the next start.
+        let store = Store::new(&root).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let models = pipeline::Models::new();
+        let ctx = pipeline::StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+        for (id, success) in stopped {
+            let m = store.load(&id).unwrap().meta;
+            assert_eq!((m.finished, m.queued.clone()), (true, vec!["retention".to_string()]));
+            let o = pipeline::run_step(&store, &cfg, &id, Step::Retention, &ctx).unwrap();
+            pipeline::record_outcome(&store, &id, Step::Retention, &o).unwrap();
+            assert_eq!(store.dir(&id).join("system.wav").exists(), !success, "only a successful call loses its audio");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn events_serialize_with_type_tag() {
         let e = SessionEvent::Step { step: "saving".into() };
