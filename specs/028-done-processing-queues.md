@@ -543,6 +543,14 @@ All three landed on `main` before this spec was built, so it takes in their afte
   its `speakers` outcome's write, and a dropped run's file is removed. The CLI and the Speakers
   tab run outside graphs and still write `turns.json` directly
   (`a_dropped_rerun_never_publishes_or_records_late`).
+- **#54 re-review S8, a dropped re-run could still block the meeting.** Only waiting steps were
+  retired when `merge` dropped the graph. A `diarize` that had failed kept the meeting
+  "processing", which blocked Retranscribe, and its Retry ran discarded work. A running one was
+  put back in its queue by a recording and ran again after it. Now a failed or waiting step of
+  the dropped graph is retired at once. A running one is cancelled and marked dropped, so
+  whatever it returns, it ends skipped, never requeued or retried. The meeting is let go once
+  it has stopped (`a_dropped_rerun_retires_failed_and_running_steps`: both orders, a recording
+  in between, and a restart).
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:

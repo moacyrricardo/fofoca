@@ -294,6 +294,9 @@ struct Slot {
     cancel: Option<Arc<AtomicBool>>,
     /// While running: what it holds.
     need: Option<Need>,
+    /// Dropped with its re-run while running (cancelled): whatever it returns, it ends skipped,
+    /// never back in a queue or offered for Retry (spec 028, D8).
+    dropped: bool,
 }
 
 struct Work {
@@ -461,7 +464,7 @@ impl Scheduler {
                 } else {
                     return None;
                 };
-                Some(Slot { step, status, progress: if status == StepStatus::Waiting { 0.0 } else { 1.0 }, message: None, cancel: None, need: None })
+                Some(Slot { step, status, progress: if status == StepStatus::Waiting { 0.0 } else { 1.0 }, message: None, cancel: None, need: None, dropped: false })
             })
             .collect();
         let work = Work { id: id.into(), class, queued_at: meta.queued_at.unwrap_or_default(), graph: meta.graph, slots };
@@ -717,9 +720,9 @@ impl Inner {
         s.cancel = None;
         s.need = None;
         let still_queued = result.as_ref().ok().and_then(|(_, q)| q.clone());
-        let over = matches!(result, Ok((_, None)));
+        let over = s.dropped || matches!(result, Ok((_, None)));
         match result.map(|(o, _)| o) {
-            Ok(_) if over => {
+            _ if over => {
                 s.status = StepStatus::Skipped;
                 s.progress = 1.0;
                 s.message = Some(DROPPED.into());
@@ -744,11 +747,24 @@ impl Inner {
                 s.message = Some(format!("{e:#}"));
             }
         }
+        // The outcome dropped the rest of the graph (a re-run with nothing new): its waiting and
+        // failed steps go with it, and a running one is cancelled and retired when it returns.
         if let Some(queued) = still_queued {
-            for s in w.slots.iter_mut().filter(|s| s.status == StepStatus::Waiting && !queued.iter().any(|q| q == s.step.id())) {
-                s.status = StepStatus::Skipped;
-                s.progress = 1.0;
-                s.message = Some(DROPPED.into());
+            for s in w.slots.iter_mut().filter(|s| !queued.iter().any(|q| q == s.step.id())) {
+                match s.status {
+                    StepStatus::Waiting | StepStatus::Failed => {
+                        s.status = StepStatus::Skipped;
+                        s.progress = 1.0;
+                        s.message = Some(DROPPED.into());
+                    }
+                    StepStatus::Running => {
+                        s.dropped = true;
+                        if let Some(c) = &s.cancel {
+                            c.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let view = w.view(&cfg);
@@ -1114,6 +1130,53 @@ mod runner_tests {
         assert_eq!(env.state(&id, Notes), Some(StepStatus::Skipped));
         assert_eq!(std::fs::read(env.store.dir(&id).join("notes.out")).unwrap(), b"earlier notes");
         assert!(!env.meta(&id).processed);
+    }
+
+    /// #54 re-review S8: a re-run dropped by its `merge` lets the meeting go, whether its
+    /// `diarize` had failed (retired, no Retry) or was still running (cancelled, never requeued,
+    /// not even by a recording), and a restart runs nothing of it.
+    #[test]
+    fn a_dropped_rerun_retires_failed_and_running_steps() {
+        // `diarize` failed before the skip.
+        let env = Env::new("drop-failed");
+        let id = env.store.create(&StartInfo::default()).unwrap().id;
+        pipeline::queue_rerun(&env.store, &Config::default(), &id).unwrap();
+        env.fake.fail_once.lock().unwrap().insert((id.clone(), Diarize));
+        env.fake.skip.lock().unwrap().insert((id.clone(), Merge));
+        env.block(&[TrackCall]);
+        let s = env.start();
+        until("diarize failed", || env.state(&id, Diarize) == Some(StepStatus::Failed));
+        env.release();
+        until("let go", || !s.is_pending(&id));
+        assert_eq!(env.state(&id, Diarize), Some(StepStatus::Skipped));
+        assert!(s.retry(&id, Diarize).is_err(), "nothing to retry");
+        assert_eq!(env.starts(&id).iter().filter(|s| **s == Diarize).count(), 1);
+        drop(s);
+
+        // `diarize` still running at the skip; a recording starts and stops meanwhile.
+        let env = Env::new("drop-running");
+        let id = env.store.create(&StartInfo::default()).unwrap().id;
+        pipeline::queue_rerun(&env.store, &Config::default(), &id).unwrap();
+        env.fake.skip.lock().unwrap().insert((id.clone(), Merge));
+        env.block(&[Diarize]);
+        let s = env.start();
+        until("merge skipped", || env.state(&id, Merge) == Some(StepStatus::Skipped));
+        s.recording(true, &Config::default());
+        until("let go", || !s.is_pending(&id));
+        s.recording(false, &Config::default());
+        env.release();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(env.starts(&id).iter().filter(|s| **s == Diarize).count(), 1, "never run again");
+        assert_eq!(env.state(&id, Diarize), Some(StepStatus::Skipped));
+        let m = env.meta(&id);
+        assert!(m.queued.is_empty() && !m.steps_done.iter().any(|s| s == "diarize") && !env.out(&id, Diarize));
+        drop(s);
+
+        // A restart finds nothing queued and runs nothing.
+        env.fake.started.lock().unwrap().clear();
+        let s = env.start();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!s.is_pending(&id) && env.starts(&id).is_empty());
     }
 
     /// 028 review S4: Retranscribe on a recording a crash left unfinished is resumed after a
