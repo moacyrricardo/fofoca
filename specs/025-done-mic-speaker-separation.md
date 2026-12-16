@@ -395,11 +395,14 @@ found three more, all reproduced and fixed with a test each:
   "never text" doesn't apply here: the user runs this command on their own meeting, in their own
   terminal. The privacy rule is about what goes into the repo and specs, and the acceptance runs
   still report counts only.
-- **`--mic` / `--no-mic` stay** as additive flags. **Unknown arguments are ignored again**, with a
-  `warning: ignoring unknown argument …` line on stderr. A 0.2.0 invocation with extra arguments
-  must still run in 0.3.x, and the warning means a typo such as `--mics` isn't silent. Only
-  `--mic` with `--no-mic` is still a usage error. Neither flag existed in 0.2.0, so no old
-  invocation can hit it.
+- **`--mic` / `--no-mic` stay** as additive flags. **Other unknown arguments are ignored again**,
+  with a `warning: ignoring unknown argument …` line on stderr. A 0.2.0 invocation with extra
+  arguments must still run in 0.3.x, and the warning means a typo such as `--mics` isn't silent.
+- **The exception: `--mic` and `--no-mic` are now reserved.** 0.2.0 ignored every extra argument,
+  these two included. So on 0.3.x, an old invocation that happened to pass `--mic` or `--no-mic`
+  now saves the mic choice, and one that passed both is a usage error. Reserving them is the
+  feature spec 025 adds, so this is accepted as the one deliberate difference from 0.2.0's
+  argument handling.
 - **Test:** the CLI has no harness that runs the binary, so the bin's unit tests cover the two pure
   parts, with invented lines: `diarize_report` (transcript only on stdout, counts and note on
   stderr) and `diarize_flags`.
