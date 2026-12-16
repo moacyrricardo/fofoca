@@ -539,9 +539,8 @@ mod tests {
 
     #[test]
     fn saving_the_audio_policy_keeps_the_rest_of_the_file() {
-        let dir = std::env::temp_dir().join(format!("fofoca-cfg-audio-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         Config::load_or_create_at(&path).unwrap();
         let text = format!("# my notes about this machine\n{}", std::fs::read_to_string(&path).unwrap());
         std::fs::write(&path, text).unwrap();
@@ -550,7 +549,6 @@ mod tests {
         assert!(saved.starts_with("# my notes about this machine"), "{saved}");
         let cfg = Config::load_or_create_at(&path).unwrap();
         assert_eq!(cfg.audio, AudioConfig { keep: KeepAudio::Days, keep_days: 7 });
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -603,12 +601,11 @@ mod tests {
     fn new_installs_keep_audio_a_week_and_existing_files_keep_their_policy() {
         assert_eq!(Config::default().audio, AudioConfig { keep: KeepAudio::Days, keep_days: 7 });
         // a new install: no file yet, so it's written with the 7-day default and reads back the same
-        let dir = std::env::temp_dir().join(format!("fofoca-cfg-audio-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("config.toml");
+        // its own folder: tests run in parallel, and a shared one lets them delete each other's file
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         assert_eq!(Config::load_or_create_at(&path).unwrap().audio, AudioConfig::default());
         assert_eq!(Config::load_or_create_at(&path).unwrap().audio, AudioConfig::default());
-        std::fs::remove_dir_all(&dir).unwrap();
         // a file from before spec 011 has no [audio] table: it keeps the policy it ran with
         let mut doc: toml_edit::DocumentMut = toml::to_string_pretty(&Config::default()).unwrap().parse().unwrap();
         doc.remove("audio");

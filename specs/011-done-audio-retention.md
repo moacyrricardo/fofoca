@@ -83,3 +83,6 @@ a choice, not the default by accident.
 - **S2, a test that expired:** `apply_deletes_only_audio` used the default policy, counted from
   the meeting's real creation time, against a fixed date, so it failed from 2026-12-13 15:00 UTC.
   It now names an after-processing policy.
+- **S3, two tests shared a folder (re-review):** the S1 config test used the same temp folder
+  name as `saving_the_audio_policy_keeps_the_rest_of_the_file`; run in parallel, one deleted the
+  other's file (10 of 10 runs failed). Both now take their own `tempfile::tempdir()` (0 of 10).
