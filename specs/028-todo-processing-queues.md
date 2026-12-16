@@ -208,7 +208,8 @@ comes from the user's setup**, never from code.
 
 - **D9 · Recording never waits for processing.** `start_recording` refuses only while **another
   recording is live**. At Stop, the session writes the WAVs, `finished = true`, `queued` and
-  `queued_at`, hands the meeting to the scheduler, emits `Finished`, and frees the slot. The
+  `queued_at`, emits `Finished`, and frees the slot. Only then is the meeting handed to the
+  scheduler, so no step of it is dispatched while the slot is held. The
   after-call chain in `session.rs` (per-track transcript, speakers, final summary, retention)
   moves out of the session into the steps of D3. Two recordings at once stay out of scope.
   - **What Stop still waits for: the live tail.** The session drains the live lane itself. Capture
@@ -288,7 +289,8 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   `steps_done`. `separate_speakers`, `retranscribe` and `run_import` stay as entry points that
   build a graph; the CLI runs a graph **inline**, in dependency order, without the scheduler, so
   `fofoca-cli retranscribe`, `import` and `record` behave as today.
-- `session.rs`: the after-call chain leaves; Stop writes `queued` and hands the meeting over.
+- `session.rs`: the after-call chain leaves; Stop writes `queued` and emits `Finished`. The app
+  frees the slot and only then hands the meeting to the scheduler.
 - `jobs.rs`: removed, its import and retranscribe entry points move onto the scheduler.
 - `model.rs`: `queued`, `queued_at` on `MeetingMeta` (`#[serde(default)]`).
 
