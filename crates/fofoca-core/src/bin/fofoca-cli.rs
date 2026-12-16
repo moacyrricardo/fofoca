@@ -614,6 +614,7 @@ fn eval_notes(cfg: &Config, args: &[String]) -> Result<()> {
         queued: vec![],
         queued_at: None,
         rerun: false,
+        graph: 0,
         skipped: vec![],
     };
     let speakers = Default::default();

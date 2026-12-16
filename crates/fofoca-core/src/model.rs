@@ -139,6 +139,10 @@ pub struct MeetingMeta {
     /// of it is dropped instead of redoing speakers and notes on the old text (spec 028, D8).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rerun: bool,
+    /// The current graph's number, raised by each new graph: a step records its outcome only for
+    /// the graph it was started for (spec 028, D8).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub graph: u64,
     /// Steps of the current graph that were skipped (models missing, audio gone, too few words…).
     /// They count as done for the steps after them, but the meeting is not `processed`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -181,4 +185,8 @@ pub struct Meeting {
     /// Grounded notes (spec 005), when the final step produced them.
     #[serde(default)]
     pub notes: Option<crate::grounding::Notes>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }

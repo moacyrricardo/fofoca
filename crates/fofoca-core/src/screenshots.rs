@@ -1207,6 +1207,7 @@ pub(crate) mod tests {
             queued: vec![],
             queued_at: None,
             rerun: false,
+            graph: 0,
             skipped: vec![],
         }
     }

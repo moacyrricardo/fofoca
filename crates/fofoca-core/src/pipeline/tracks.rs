@@ -227,7 +227,7 @@ pub fn transcribe_tracks(store: &Store, cfg: &Config, id: &str, client: Option<&
     let result = (|| -> Result<TrackResult> {
         let cancel = AtomicBool::new(false);
         let models = super::Models::new();
-        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
         let imported = store.load(id)?.meta.imported_from.is_some();
         let files = store.audio_tracks(id)?;
         for (track, path, name) in [(Track::You, files.mic.filter(|_| !imported), TRACK_YOU_FILE), (Track::Call, files.call, TRACK_CALL_FILE)] {

@@ -1097,7 +1097,7 @@ mod tests {
             assert_eq!(m.queued, ["notes", "retention"]);
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let models = pipeline::Models::new();
-            let ctx = pipeline::StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+            let ctx = pipeline::StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
             for step in [Step::Notes, Step::Retention] {
                 let o = pipeline::run_step(&store, &cfg, &id, step, &ctx).unwrap();
                 pipeline::record_outcome(&store, &id, step, &o).unwrap();
@@ -1145,7 +1145,7 @@ mod tests {
         let store = Store::new(&root).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let models = pipeline::Models::new();
-        let ctx = pipeline::StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+        let ctx = pipeline::StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
         for (id, success) in stopped {
             let m = store.load(&id).unwrap().meta;
             assert_eq!((m.finished, m.queued.clone()), (true, vec!["retention".to_string()]));

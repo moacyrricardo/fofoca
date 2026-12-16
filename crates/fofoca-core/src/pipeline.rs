@@ -43,6 +43,13 @@ pub struct Turns {
     pub mic_off: Option<String>,
 }
 
+/// Where a graph's `diarize` leaves its turns for its own `speakers`: under the run's number, so
+/// a dropped or replaced run never touches the published `turns.json` (spec 028, D8). Outside a
+/// graph (the Speakers tab, the CLI) the turns go straight to `turns.json`.
+fn turns_file(graph: Option<u64>) -> String {
+    graph.map_or_else(|| TURNS_FILE.to_string(), |g| format!("turns.{g}.json"))
+}
+
 /// One step of a meeting's processing graph (spec 028, D3). The order of [`Step::ALL`] is a
 /// valid running order: every step comes after the steps it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -195,6 +202,7 @@ pub fn queue_graph(store: &Store, id: &str, steps: &[Step], also: impl FnOnce(&m
         m.queued_at = Some(now);
         m.processed = false;
         m.rerun = false;
+        m.graph += 1;
         also(m);
         settle(m);
     })
@@ -215,9 +223,52 @@ pub fn record_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) ->
     Ok(meta)
 }
 
-fn write_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Result<MeetingMeta> {
-    let sid = step.id().to_string();
+/// [`record_outcome`] for a step started for graph `graph` (the scheduler). `None` when that run
+/// is over: the graph was replaced or dropped, or the step is no longer queued. Then nothing is
+/// recorded and the run's own turns file is removed. When `speakers` is recorded, its run's
+/// turns become `turns.json` in the same write.
+pub fn record_run_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome, graph: u64) -> Result<Option<MeetingMeta>> {
+    let run_turns = store.dir(id).join(turns_file(Some(graph)));
+    let mut current = false;
+    let mut publish: Result<()> = Ok(());
     store.update_meta(id, |m| {
+        current = m.graph == graph && m.queued.iter().any(|q| q == step.id());
+        if !current {
+            return;
+        }
+        if step == Step::Speakers && matches!(outcome, Outcome::Done(_)) && run_turns.exists() {
+            publish = std::fs::rename(&run_turns, store.dir(id).join(TURNS_FILE)).context("publishing turns.json");
+            if publish.is_err() {
+                return;
+            }
+        }
+        apply_outcome(m, step, outcome);
+    })?;
+    publish?;
+    if !current {
+        if step == Step::Diarize {
+            let _ = std::fs::remove_file(&run_turns);
+        }
+        return Ok(None);
+    }
+    let meta = store.load(id)?.meta;
+    if step == Step::Merge {
+        tracks::remove_track_files(store, id);
+        // A re-run that stopped here: its turns are never published.
+        if meta.queued.is_empty() {
+            let _ = std::fs::remove_file(&run_turns);
+        }
+    }
+    Ok(Some(meta))
+}
+
+fn write_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Result<MeetingMeta> {
+    store.update_meta(id, |m| apply_outcome(m, step, outcome))
+}
+
+fn apply_outcome(m: &mut MeetingMeta, step: Step, outcome: &Outcome) {
+    let sid = step.id().to_string();
+    {
         m.queued.retain(|q| *q != sid);
         match outcome {
             Outcome::Done(_) => {
@@ -244,7 +295,7 @@ fn write_outcome(store: &Store, id: &str, step: Step, outcome: &Outcome) -> Resu
             }
         }
         settle(m);
-    })
+    }
 }
 
 /// Drop what is left of a graph (the CLI gives up after a failed step, as it always did).
@@ -310,6 +361,8 @@ pub struct StepCtx<'a> {
     /// Fraction done, 0..=1, when the step knows it.
     pub progress: &'a dyn Fn(f64),
     pub models: &'a Models,
+    /// The graph this step was started for, when the scheduler runs it (spec 028, D8).
+    pub graph: Option<u64>,
 }
 
 impl StepCtx<'_> {
@@ -331,7 +384,7 @@ pub fn run_step(store: &Store, cfg: &Config, id: &str, step: Step, ctx: &StepCtx
         Step::TrackYou => run_track(store, cfg, id, crate::model::Track::You, ctx),
         Step::Merge => run_merge(store, id),
         Step::Diarize => diarize_step(store, cfg, id, ctx),
-        Step::Speakers => speakers_step(store, id),
+        Step::Speakers => speakers_step(store, id, ctx.graph),
         Step::Notes => notes_step(store, cfg, id, ctx),
         Step::Retention => retention_step(store, cfg, id),
     }
@@ -388,7 +441,7 @@ fn diarize_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<
     turns.call = turns_to_meeting(turns_of(&call_wav)?, &maps.call);
     // Each track on its own: they hold different people, so no voice is matched across them.
     turns.mic = mic_wav.as_deref().map(turns_of).transpose()?.map(|t| turns_to_meeting(t, &maps.mic));
-    store.write_atomic(id, TURNS_FILE, &serde_json::to_vec(&turns)?)?;
+    store.write_atomic(id, &turns_file(ctx.graph), &serde_json::to_vec(&turns)?)?;
     Ok(Outcome::Done(None))
 }
 
@@ -396,12 +449,12 @@ fn diarize_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<
 /// starts again from the selected base transcript; names already given to `s1`, `m1`, … are
 /// kept by key. With the mic off, the mic voices aren't on the new lines, so the roster drops
 /// them and their names.
-fn speakers_step(store: &Store, id: &str) -> Result<Outcome> {
+fn speakers_step(store: &Store, id: &str, graph: Option<u64>) -> Result<Outcome> {
     // An older `turns.json` isn't this run's: diarization was skipped now.
     if store.load(id)?.meta.skipped.iter().any(|s| s == Step::Diarize.id()) {
         return Ok(Outcome::Skipped("Speaker separation skipped: no voice turns were found.".into()));
     }
-    let Some(turns) = read_turns(store, id)? else {
+    let Some(turns) = read_turns(store, id, graph)? else {
         return Ok(Outcome::Skipped("Speaker separation skipped: no voice turns were found.".into()));
     };
     let segments = speakers::assign(&store.base_transcript(id)?, &turns.call, turns.mic.as_deref());
@@ -410,8 +463,8 @@ fn speakers_step(store: &Store, id: &str) -> Result<Outcome> {
     Ok(Outcome::Done(turns.mic_off.map(|why| format!("Mic not separated: {why}."))))
 }
 
-fn read_turns(store: &Store, id: &str) -> Result<Option<Turns>> {
-    let path = store.dir(id).join(TURNS_FILE);
+fn read_turns(store: &Store, id: &str, graph: Option<u64>) -> Result<Option<Turns>> {
+    let path = store.dir(id).join(turns_file(graph));
     if !path.is_file() {
         return Ok(None);
     }
@@ -463,7 +516,7 @@ pub fn run_queued(store: &Store, cfg: &Config, id: &str, models: &Models, progre
             continue;
         }
         let p = |f: f64| progress(step, f);
-        let ctx = StepCtx { cancel: &cancel, progress: &p, models };
+        let ctx = StepCtx { cancel: &cancel, progress: &p, models, graph: None };
         let result = run_step(store, cfg, id, step, &ctx).and_then(|o| record_outcome(store, id, step, &o).map(|_| o));
         match result {
             Ok(outcome) => on_step(step, &outcome),
@@ -589,13 +642,13 @@ pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepRe
     let t0 = Instant::now();
     let cancel = AtomicBool::new(false);
     let models = Models::new();
-    let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+    let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
     let mut note = None;
     for step in [Step::Diarize, Step::Speakers] {
         match run_step(store, cfg, id, step, &ctx)? {
             Outcome::Skipped(why) => return Ok(StepResult::Skipped(why)),
             Outcome::Done(_) if step == Step::Diarize => {
-                note = read_turns(store, id)?.and_then(|t| t.mic_off).map(|why| format!("mic not separated: {why}"));
+                note = read_turns(store, id, None)?.and_then(|t| t.mic_off).map(|why| format!("mic not separated: {why}"));
                 mark_done(store, id, step.id())?
             }
             Outcome::Done(_) => mark_done(store, id, step.id())?,
@@ -672,7 +725,7 @@ fn run_report(store: &Store, cfg: &Config, id: &str, progress: &dyn Fn(Step, f64
     let mut report = Report::default();
     for step in queued_steps(&store.load(id)?.meta) {
         let p = |f: f64| progress(step, f);
-        let ctx = StepCtx { cancel: &cancel, progress: &p, models: &models };
+        let ctx = StepCtx { cancel: &cancel, progress: &p, models: &models, graph: None };
         let outcome = match run_step(store, cfg, id, step, &ctx).and_then(|o| record_outcome(store, id, step, &o).map(|_| o)) {
             Ok(o) => o,
             Err(e) => {
@@ -792,17 +845,17 @@ mod tests {
             let text = "an invented line".to_string();
             store.append_segment(&id, &Segment { start, end, words: approx_words(start, end, &text), text, track, speaker: None }).unwrap();
         }
-        assert!(matches!(speakers_step(&store, &id).unwrap(), Outcome::Skipped(_)), "no turns yet");
+        assert!(matches!(speakers_step(&store, &id, None).unwrap(), Outcome::Skipped(_)), "no turns yet");
         let turns = Turns { call: vec![diarize::Turn { start: 4.0, end: 7.0, speaker: 1 }, diarize::Turn { start: 8.0, end: 11.0, speaker: 2 }], ..Default::default() };
         // a failed write of the turns leaves no file, so speakers still has nothing to read
         std::fs::create_dir_all(store.dir(&id).join("turns.json.tmp")).unwrap();
         assert!(store.write_atomic(&id, TURNS_FILE, &serde_json::to_vec(&turns).unwrap()).is_err());
-        assert!(matches!(speakers_step(&store, &id).unwrap(), Outcome::Skipped(_)));
+        assert!(matches!(speakers_step(&store, &id, None).unwrap(), Outcome::Skipped(_)));
         std::fs::remove_dir_all(store.dir(&id).join("turns.json.tmp")).unwrap();
         store.write_atomic(&id, TURNS_FILE, &serde_json::to_vec(&turns).unwrap()).unwrap();
-        assert_eq!(speakers_step(&store, &id).unwrap(), Outcome::Done(None));
+        assert_eq!(speakers_step(&store, &id, None).unwrap(), Outcome::Done(None));
         let first = store.load(&id).unwrap();
-        assert_eq!(speakers_step(&store, &id).unwrap(), Outcome::Done(None));
+        assert_eq!(speakers_step(&store, &id, None).unwrap(), Outcome::Done(None));
         let again = store.load(&id).unwrap();
         assert_eq!(first.segments, again.segments, "a re-run gives the same transcript");
         assert_eq!(first.speakers, again.speakers);
@@ -816,7 +869,7 @@ mod tests {
         let id = store.create(&StartInfo::default()).unwrap().id;
         let cancel = AtomicBool::new(false);
         let models = Models::new();
-        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
         let cfg = Config::default();
         let few = run_step(&store, &cfg, &id, Step::Notes, &ctx).unwrap();
         assert!(matches!(few, Outcome::Done(Some(_))), "too few words is done, not skipped (spec 011)");
@@ -1060,7 +1113,53 @@ mod tests {
         store.write_atomic(&id, TURNS_FILE, b"[]").unwrap(); // an older run's turns
         queue_graph(&store, &id, &[Step::Diarize, Step::Speakers], |_| {}).unwrap();
         record_outcome(&store, &id, Step::Diarize, &Outcome::Skipped("models missing".into())).unwrap();
-        assert!(matches!(speakers_step(&store, &id).unwrap(), Outcome::Skipped(_)));
+        assert!(matches!(speakers_step(&store, &id, None).unwrap(), Outcome::Skipped(_)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #53 re-review S5: a re-run dropped by its `merge` leaves the published turns as they
+    /// were, whether its `diarize` finishes before or after the drop, and a late `diarize` of a
+    /// dropped run records nothing, even after an immediate retry queued a new graph. Only a
+    /// current run's `speakers` publishes its turns.
+    #[test]
+    fn a_dropped_rerun_never_publishes_or_records_late() {
+        let (store, root) = temp_store("run-scope");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        let dir = store.dir(&id);
+        let prior = b"[ ]";
+        store.write_atomic(&id, TURNS_FILE, prior).unwrap();
+        let skip = Outcome::Skipped("no speech".into());
+        let done = Outcome::Done(None);
+        let turns = |g| dir.join(turns_file(Some(g)));
+
+        // Diarization finishes before the skip.
+        let g1 = queue_rerun(&store, &Config::default(), &id).unwrap().graph;
+        store.write_atomic(&id, &turns_file(Some(g1)), b"[]").unwrap();
+        assert!(record_run_outcome(&store, &id, Step::Diarize, &done, g1).unwrap().is_some());
+        assert!(record_run_outcome(&store, &id, Step::Merge, &skip, g1).unwrap().unwrap().queued.is_empty());
+        assert_eq!(std::fs::read(dir.join(TURNS_FILE)).unwrap(), prior);
+        assert!(!turns(g1).exists(), "the dropped run's turns are removed");
+
+        // Diarization finishes after the skip, and after an immediate retry.
+        let g2 = queue_rerun(&store, &Config::default(), &id).unwrap().graph;
+        assert!(g2 > g1);
+        record_run_outcome(&store, &id, Step::Merge, &skip, g2).unwrap();
+        let g3 = queue_rerun(&store, &Config::default(), &id).unwrap().graph;
+        store.write_atomic(&id, &turns_file(Some(g2)), b"[]").unwrap();
+        assert!(record_run_outcome(&store, &id, Step::Diarize, &done, g2).unwrap().is_none(), "a late outcome is not recorded");
+        let m = store.load(&id).unwrap().meta;
+        assert!(m.queued.iter().any(|q| q == "diarize") && !m.steps_done.iter().any(|s| s == "diarize"), "the retry's diarize is untouched");
+        assert_eq!(std::fs::read(dir.join(TURNS_FILE)).unwrap(), prior);
+        assert!(!turns(g2).exists());
+
+        // The current run publishes its turns with its `speakers` outcome.
+        store.write_atomic(&id, &turns_file(Some(g3)), b"[]").unwrap();
+        record_run_outcome(&store, &id, Step::Diarize, &done, g3).unwrap().unwrap();
+        record_run_outcome(&store, &id, Step::Merge, &done, g3).unwrap().unwrap();
+        assert_eq!(std::fs::read(dir.join(TURNS_FILE)).unwrap(), prior, "not before speakers");
+        record_run_outcome(&store, &id, Step::Speakers, &done, g3).unwrap().unwrap();
+        assert_eq!(std::fs::read(dir.join(TURNS_FILE)).unwrap(), b"[]");
+        assert!(!turns(g3).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1089,7 +1188,7 @@ mod tests {
         store.update_meta(&id, |m| m.import_source = Some(src.display().to_string())).unwrap();
         let cancel = AtomicBool::new(true);
         let models = Models::new();
-        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
         assert!(run_step(&store, &Config::default(), &id, Step::Convert, &ctx).is_err());
         assert!(!store.dir(&id).join("system.wav").exists() && !store.dir(&id).join("system.wav.tmp").exists());
         cancel.store(false, Ordering::SeqCst);
@@ -1127,7 +1226,7 @@ mod tests {
             // The boundary: the convert outcome's own write drops the path.
             let models = Models::new();
             let cancel = AtomicBool::new(false);
-            let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models };
+            let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
             let outcome = run_step(&store, &Config::default(), id, Step::Convert, &ctx).unwrap();
             assert!(store.load(id).unwrap().meta.import_source.is_some(), "kept until the outcome is written");
             let written = write_outcome(&store, id, Step::Convert, &outcome).unwrap();

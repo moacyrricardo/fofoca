@@ -534,6 +534,15 @@ All three landed on `main` before this spec was built, so it takes in their afte
   between still deletes the audio of a successful call, and keeps it after lost speech or a
   failed save (`retention_alone_is_settled_at_stop_and_survives_a_restart`). Spec text and
   test only.
+- **#53 re-review S5 (round 3), a dropped re-run could still write.** A Retranscribe runs
+  `diarize` next to the GPU transcript. When `merge` dropped the graph, a late `diarize` could
+  still replace `turns.json` and record itself done, also into an immediate retry's graph. Each
+  graph now has a number (`graph`, raised by `queue_graph`). The scheduler records an outcome
+  with `record_run_outcome`, which checks under the meta lock that its graph is current and the
+  step still queued. A graph's `diarize` writes `turns.<n>.json`, which becomes `turns.json` in
+  its `speakers` outcome's write, and a dropped run's file is removed. The CLI and the Speakers
+  tab run outside graphs and still write `turns.json` directly
+  (`a_dropped_rerun_never_publishes_or_records_late`).
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:

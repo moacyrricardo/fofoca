@@ -130,6 +130,7 @@ impl Store {
             queued: Vec::new(),
             queued_at: None,
             rerun: false,
+            graph: 0,
             skipped: Vec::new(),
         };
         self.save_meta(&meta)?;

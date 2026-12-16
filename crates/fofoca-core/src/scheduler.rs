@@ -278,6 +278,9 @@ impl ProcessingEvent {
     }
 }
 
+/// Shown on a step dropped with its re-run (spec 028, D8).
+const DROPPED: &str = "Not run: the new transcript had nothing new, so the earlier results are kept.";
+
 pub type ProcessingSink = Arc<dyn Fn(ProcessingEvent) + Send + Sync>;
 /// Read when a step starts, so Settings changes apply to the next step (D2).
 pub type ConfigSource = Arc<dyn Fn() -> Config + Send + Sync>;
@@ -297,6 +300,8 @@ struct Work {
     id: String,
     class: Class,
     queued_at: String,
+    /// The graph its steps were started for: an outcome for another one is not recorded.
+    graph: u64,
     slots: Vec<Slot>,
 }
 
@@ -459,7 +464,7 @@ impl Scheduler {
                 Some(Slot { step, status, progress: if status == StepStatus::Waiting { 0.0 } else { 1.0 }, message: None, cancel: None, need: None })
             })
             .collect();
-        let work = Work { id: id.into(), class, queued_at: meta.queued_at.unwrap_or_default(), slots };
+        let work = Work { id: id.into(), class, queued_at: meta.queued_at.unwrap_or_default(), graph: meta.graph, slots };
         (self.inner.emit)(work.view(&cfg));
         st.work.push(work);
         self.inner.changed.notify_all();
@@ -648,7 +653,8 @@ impl Inner {
             slot.need = Some(need);
             slot.cancel = Some(cancel.clone());
             (self.emit)(w.view(cfg));
-            self.dispatch(pick, cancel, cfg.clone());
+            let graph = w.graph;
+            self.dispatch(pick, graph, cancel, cfg.clone());
         }
         // A model nobody is going to use stays loaded no longer.
         for (q, l) in [(Queue::Asr, &self.asr), (Queue::Llm, &self.llm)] {
@@ -660,13 +666,13 @@ impl Inner {
         (st, stopped)
     }
 
-    fn dispatch(self: &Arc<Self>, pick: StepRef, cancel: Arc<AtomicBool>, cfg: Config) {
+    fn dispatch(self: &Arc<Self>, pick: StepRef, graph: u64, cancel: Arc<AtomicBool>, cfg: Config) {
         let inner = self.clone();
         let job: Job = Box::new(move |models: &Models| {
             let (id, step) = (pick.meeting, pick.step);
             let progress = |f: f64| inner.progress(&id, step, f);
-            let ctx = StepCtx { cancel: &cancel, progress: &progress, models };
-            let result = inner.exec.run(&inner.store, &cfg, &id, step, &ctx).and_then(|o| pipeline::record_outcome(&inner.store, &id, step, &o).map(|m| (o, m.queued)));
+            let ctx = StepCtx { cancel: &cancel, progress: &progress, models, graph: Some(graph) };
+            let result = inner.exec.run(&inner.store, &cfg, &id, step, &ctx).and_then(|o| pipeline::record_run_outcome(&inner.store, &id, step, &o, graph).map(|m| (o, m.map(|m| m.queued))));
             inner.finish(&id, step, &cancel, result);
         });
         match Queue::of(pick.step) {
@@ -700,7 +706,9 @@ impl Inner {
 
     /// `result` carries, on success, the meeting's `queued` after the outcome was written: a
     /// waiting step no longer in it was dropped (a re-run with nothing new) and is shown skipped.
-    fn finish(&self, id: &str, step: Step, cancel: &AtomicBool, result: Result<(Outcome, Vec<String>)>) {
+    /// `None` in place of `queued`: the step's run is over (dropped or replaced), so its outcome
+    /// wasn't recorded and it is shown skipped.
+    fn finish(&self, id: &str, step: Step, cancel: &AtomicBool, result: Result<(Outcome, Option<Vec<String>>)>) {
         let cfg = (self.cfg)();
         let mut st = self.state.lock().unwrap();
         let Some(wi) = st.work.iter().position(|w| w.id == id) else { return };
@@ -708,8 +716,14 @@ impl Inner {
         let Some(s) = w.slots.iter_mut().find(|s| s.step == step) else { return };
         s.cancel = None;
         s.need = None;
-        let still_queued = result.as_ref().ok().map(|(_, q)| q.clone());
+        let still_queued = result.as_ref().ok().and_then(|(_, q)| q.clone());
+        let over = matches!(result, Ok((_, None)));
         match result.map(|(o, _)| o) {
+            Ok(_) if over => {
+                s.status = StepStatus::Skipped;
+                s.progress = 1.0;
+                s.message = Some(DROPPED.into());
+            }
             Ok(Outcome::Done(message)) => {
                 s.status = StepStatus::Done;
                 s.progress = 1.0;
@@ -734,7 +748,7 @@ impl Inner {
             for s in w.slots.iter_mut().filter(|s| s.status == StepStatus::Waiting && !queued.iter().any(|q| q == s.step.id())) {
                 s.status = StepStatus::Skipped;
                 s.progress = 1.0;
-                s.message = Some("Not run: the new transcript had nothing new, so the earlier results are kept.".into());
+                s.message = Some(DROPPED.into());
             }
         }
         let view = w.view(&cfg);
