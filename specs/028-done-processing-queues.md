@@ -188,6 +188,14 @@ comes from the user's setup**, never from code.
     `speakers` and `notes` rewrite theirs. An explicit request (Retranscribe, an import) also sets
     `finished = true` in that write. A recording cut short by a crash is then resumed like any
     other. A live recording is never queued: Retranscribe refuses it.
+  - **An explicit re-run stops when it has nothing new.** When Retranscribe's `merge` is skipped
+    (no speech found, one track left, audio gone), the rest of its graph is dropped in the same
+    write. Speakers and notes are not redone on the old text, and retention doesn't run. The
+    meeting keeps its previous results, is not `processed`, and the processing screen shows the
+    reason, as before this spec (020 §9). The graph is marked as a re-run (`rerun` in `meta.json`)
+    so the rule survives a restart. After-call graphs still go on with the live transcript.
+  - **`speakers` uses only this run's turns.** When `diarize` was skipped in this graph,
+    `speakers` is skipped too, even if an older `turns.json` is on disk.
   - **Failures aren't stored.** A failed step stays in `queued`, and the steps after it wait. The
     UI shows it as failed, with Retry. After a restart it runs again on its own, like an
     interrupted step, and shows Retry again only if it fails again.
@@ -462,6 +470,15 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   `a_failed_live_transcript_without_a_replacement_keeps_the_audio` (short success and failure,
   through retention) cover both cases. Only the spec text changed: D3 no longer calls too few
   words a skip.
+- **#53 re-review S5, an app Retranscribe with nothing new redid speakers and notes on the old
+  text.** The CLI already stopped there; the app went on. `queue_rerun` now marks the graph
+  `rerun` (reset by any other graph). A skipped `merge` in such a graph clears the rest of
+  `queued` in the same write. The scheduler shows the dropped steps as skipped and lets the
+  meeting go, the earlier results stay, and the meeting isn't `processed`. `run_queued` re-reads
+  the queue before each step. `speakers` is skipped when this run's `diarize` was, instead of
+  reading an older `turns.json`. Tests: `a_skipped_merge_stops_a_rerun_and_speakers_ignore_old_turns`,
+  `a_rerun_with_nothing_new_stops_after_merge`. Not changed: the list's toast still says the
+  meeting "is ready" when such a re-run ends. The processing screen shows the reason.
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:

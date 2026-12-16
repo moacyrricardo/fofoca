@@ -97,6 +97,7 @@ impl Store {
             import_source: None,
             queued: Vec::new(),
             queued_at: None,
+            rerun: false,
             skipped: Vec::new(),
         };
         self.save_meta(&meta)?;

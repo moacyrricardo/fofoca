@@ -125,6 +125,10 @@ pub struct MeetingMeta {
     /// RFC 3339 time the steps were queued: oldest meeting first (spec 028, D7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<String>,
+    /// The current graph is an explicit Retranscribe: when its `merge` finds nothing new, the rest
+    /// of it is dropped instead of redoing speakers and notes on the old text (spec 028, D8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rerun: bool,
     /// Steps of the current graph that were skipped (models missing, audio gone, too few words…).
     /// They count as done for the steps after them, but the meeting is not `processed`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

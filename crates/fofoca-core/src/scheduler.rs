@@ -636,7 +636,7 @@ impl Inner {
             let (id, step) = (pick.meeting, pick.step);
             let progress = |f: f64| inner.progress(&id, step, f);
             let ctx = StepCtx { cancel: &cancel, progress: &progress, models };
-            let result = inner.exec.run(&inner.store, &cfg, &id, step, &ctx).and_then(|o| pipeline::record_outcome(&inner.store, &id, step, &o).map(|_| o));
+            let result = inner.exec.run(&inner.store, &cfg, &id, step, &ctx).and_then(|o| pipeline::record_outcome(&inner.store, &id, step, &o).map(|m| (o, m.queued)));
             inner.finish(&id, step, &cancel, result);
         });
         match Queue::of(pick.step) {
@@ -668,7 +668,9 @@ impl Inner {
         }
     }
 
-    fn finish(&self, id: &str, step: Step, cancel: &AtomicBool, result: Result<Outcome>) {
+    /// `result` carries, on success, the meeting's `queued` after the outcome was written: a
+    /// waiting step no longer in it was dropped (a re-run with nothing new) and is shown skipped.
+    fn finish(&self, id: &str, step: Step, cancel: &AtomicBool, result: Result<(Outcome, Vec<String>)>) {
         let cfg = (self.cfg)();
         let mut st = self.state.lock().unwrap();
         let Some(wi) = st.work.iter().position(|w| w.id == id) else { return };
@@ -676,7 +678,8 @@ impl Inner {
         let Some(s) = w.slots.iter_mut().find(|s| s.step == step) else { return };
         s.cancel = None;
         s.need = None;
-        match result {
+        let still_queued = result.as_ref().ok().map(|(_, q)| q.clone());
+        match result.map(|(o, _)| o) {
             Ok(Outcome::Done(message)) => {
                 s.status = StepStatus::Done;
                 s.progress = 1.0;
@@ -695,6 +698,13 @@ impl Inner {
             Err(e) => {
                 s.status = StepStatus::Failed;
                 s.message = Some(format!("{e:#}"));
+            }
+        }
+        if let Some(queued) = still_queued {
+            for s in w.slots.iter_mut().filter(|s| s.status == StepStatus::Waiting && !queued.iter().any(|q| q == s.step.id())) {
+                s.status = StepStatus::Skipped;
+                s.progress = 1.0;
+                s.message = Some("Not run: the new transcript had nothing new, so the earlier results are kept.".into());
             }
         }
         let view = w.view(&cfg);
@@ -852,6 +862,7 @@ mod runner_tests {
         started: Mutex<Vec<(String, Step)>>,
         blocked: Mutex<HashSet<Step>>,
         fail_once: Mutex<HashSet<(String, Step)>>,
+        skip: Mutex<HashSet<(String, Step)>>,
     }
 
     impl Executor for Fake {
@@ -859,6 +870,9 @@ mod runner_tests {
             self.started.lock().unwrap().push((id.into(), step));
             if self.fail_once.lock().unwrap().remove(&(id.to_string(), step)) {
                 anyhow::bail!("an invented failure");
+            }
+            if self.skip.lock().unwrap().contains(&(id.to_string(), step)) {
+                return Ok(Outcome::Skipped("an invented skip".into()));
             }
             while self.blocked.lock().unwrap().contains(&step) {
                 anyhow::ensure!(!ctx.cancelled(), "cancelled");
@@ -1038,6 +1052,24 @@ mod runner_tests {
         until("processed", || env.meta(&id).queued.is_empty());
         assert_eq!(env.starts(&id), [Notes, Retention]);
         assert!(env.meta(&id).processed);
+    }
+
+    /// #53 re-review S5: a Retranscribe whose transcript has nothing new stops there. Speakers,
+    /// notes and retention are not run, the earlier notes stay, and the meeting is let go.
+    #[test]
+    fn a_rerun_with_nothing_new_stops_after_merge() {
+        let env = Env::new("rerun-stop");
+        let id = env.store.create(&StartInfo::default()).unwrap().id;
+        env.store.write_atomic(&id, "notes.out", b"earlier notes").unwrap();
+        pipeline::queue_rerun(&env.store, &Config::default(), &id).unwrap();
+        env.fake.skip.lock().unwrap().insert((id.clone(), Merge));
+        let s = env.start();
+        until("let go", || env.meta(&id).queued.is_empty() && !s.is_pending(&id));
+        let starts = env.starts(&id);
+        assert!(starts.contains(&Merge) && !starts.iter().any(|s| matches!(s, Speakers | Notes | Retention)), "{starts:?}");
+        assert_eq!(env.state(&id, Notes), Some(StepStatus::Skipped));
+        assert_eq!(std::fs::read(env.store.dir(&id).join("notes.out")).unwrap(), b"earlier notes");
+        assert!(!env.meta(&id).processed);
     }
 
     /// 028 review S4: Retranscribe on a recording a crash left unfinished is resumed after a

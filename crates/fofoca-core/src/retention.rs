@@ -90,6 +90,7 @@ mod tests {
             import_source: None,
             queued: vec![],
             queued_at: None,
+            rerun: false,
             skipped: vec![],
         }
     }
