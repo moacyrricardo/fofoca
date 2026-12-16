@@ -185,6 +185,14 @@ comes from the user's setup**, never from code.
     `speakers` and `notes` rewrite theirs. An explicit request (Retranscribe, an import) also sets
     `finished = true` in that write. A recording cut short by a crash is then resumed like any
     other. A live recording is never queued: Retranscribe refuses it.
+  - **An explicit re-run stops when it has nothing new.** When Retranscribe's `merge` is skipped
+    (no speech found, one track left, audio gone), the rest of its graph is dropped in the same
+    write. Speakers and notes are not redone on the old text, and retention doesn't run. The
+    meeting keeps its previous results, is not `processed`, and the processing screen shows the
+    reason, as before this spec (020 §9). The graph is marked as a re-run (`rerun` in `meta.json`)
+    so the rule survives a restart. After-call graphs still go on with the live transcript.
+  - **`speakers` uses only this run's turns.** When `diarize` was skipped in this graph,
+    `speakers` is skipped too, even if an older `turns.json` is on disk.
   - **Failures aren't stored.** A failed step stays in `queued`, and the steps after it wait. The
     UI shows it as failed, with Retry. After a restart it runs again on its own, like an
     interrupted step, and shows Retry again only if it fails again.
