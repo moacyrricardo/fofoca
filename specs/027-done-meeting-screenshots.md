@@ -815,6 +815,10 @@ changes from #51:
 The third round added one commit per finding (the live setting under the lock, v1 exclusions,
 replaced-picture ownership, versioned URLs), one for the flaky lock test, and this note. The fourth
 round added one commit per finding (#52 S9, S2; #51 S1, S5, S6, S7), one test-only commit for the
-two-writer test under load, and this note. #51 S8 needed no code change.
+two-writer test under load, and this note. #51 S8 needed no code change. The fifth round changed
+no code. It brought the spec text on versioned image URLs, the fingerprint in `kept` and the
+draft reload in line with the build (#51 S6, S7). It recorded two races as Known Gaps, by the
+user's decision (#52 S2; #52 S10 with #51 S1), and fixed the mock's `#settings` route (#51 S8).
+These were cherry-picked from #51, and this note was added.
 
 No version bump: versions change in their own release PR.
