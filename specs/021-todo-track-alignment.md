@@ -228,8 +228,12 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
       when it's already within 0.08 s of it;
     - when `player.time` reaches the gap's end, the first track resumes at the edge and takes the
       clock back.
-  - When **both** tracks are in a gap (a pause), the player jumps to the later gap end. Pauses
-    aren't replayed as silence.
+  - When **both** tracks are in a gap, the player skips only the time **both** lack: it jumps to
+    the **earlier** of the two gap ends, where the first track has audio again, and that track
+    takes the clock; the other stays paused until its own gap ends. With the call missing
+    [10, 15) and the mic missing [12, 18), meeting 12–15 is skipped, the call resumes at 15 as
+    master, and the mic joins at 18; nothing playable is skipped. A pause is the case where both
+    gaps end together, so it's skipped whole and isn't replayed as silence.
 - **Re-sync:** runs after the crossing check, in the same step, so it never acts on a gap that was
   crossed and not yet handled. `resync(target, follower.currentTime)` with
   `target = followerMap.toFile(player.time)`, same 0.08 s tolerance. When the follower is in a gap
@@ -316,6 +320,11 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - `crossedGap` at an edge exactly on a tick, and with no gap crossed;
   - the follower's target and pause inside a gap;
   - jumping over a pause where both tracks are in a gap;
+  - **overlapping gaps, both end orders:** call missing [10, 15) and mic missing [12, 18): the
+    player plays the mic 10–12, jumps 12 → 15, plays the call alone 15–18 with the mic paused,
+    then both; mic missing [10, 15) and call missing [12, 18): the call plays 10–12, the jump is
+    12 → 15, the mic is master 15–18, and the call takes the clock back at 18. In both, no meeting
+    time where either track has audio is skipped;
   - `seek` into a gap;
   - highlight lookups at meeting times.
 - **Real data (`#[ignore]`, env vars):** a meeting recorded with this build. `fofoca-cli timing`
@@ -409,3 +418,6 @@ Re-review of #27 at `c9d2a47` (2026-12-16):
   monotone in both coordinates (the gap end is clamped to the previous read), and `from_anchors`
   clamps a backward anchor. Test: catch-up gives no backward edge, a real stall after it is still
   a gap. §1, §6.
+- **S5 (overlapping gaps):** when both tracks are in a gap, the player skips only the shared part,
+  to the earlier gap end, and the track available there takes the clock. Tests cover both end
+  orders. §3, §6.
