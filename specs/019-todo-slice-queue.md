@@ -64,8 +64,16 @@ What this showed:
    `speech_spans`; the streaming variant keeps a rolling ~30 s floor instead of the whole buffer's.
    - **Slice boundaries** use the raw frames: a gap of ≥ `pause_ms` non-speech frames closes a
      slice. `pause_ms` is a new `SpeechOpts` field (default 400 ms, a whole number of frames).
-   - **The speech sent inside a slice** uses `speech_spans`' own rules (`pad` 300 ms, `merge_gap`
-     600 ms, `min_span`), so a slice's spans are exactly what `speech_spans` would return on it.
+   - **The speech sent inside a slice** is built from **the same rolling frame decisions** that
+     cut it, with `speech_spans`' own span rules (`pad` 300 ms, `merge_gap` 600 ms, `min_span`).
+     The floor is **never recomputed on the isolated slice**: a steady turn has almost no quiet
+     frames, so the slice's own p10 is a speech frame and the threshold would drop every frame
+     (10 s at RMS 0.05 then 400 ms at 0.001: the rolling threshold is 0.004, the slice's own would
+     be 0.2). `audio/speech.rs` splits `speech_spans` in two: the frame classification (whole-buffer
+     floor for 020, rolling floor here) and `spans_from_frames(&[bool], len, opts)`, the merge, drop
+     and pad step both share.
+   - A closed slice whose frames give **no span** (only clicks under `min_span`) is dropped, never
+     queued, so `Slice.spans` is never empty.
    - `pause_cut` (50 ms windows, 350 ms) is the old mixed loop's and isn't used by the slicer.
    - **The measured rows above used #25's detector** (`has_speech`-style 50 ms windows), which
      isn't in the base. This rule is therefore **unmeasured**; the bench re-runs it before the
@@ -146,6 +154,10 @@ impl Slicer {
   whole-buffer floors are equal) plus speech bursts, the streaming detector's spans equal
   `speech_spans`' spans, with each edge within one frame (100 ms). A gap of 3 frames doesn't close
   a slice; a gap of 4 does.
+- **Steady-turn test:** 30 s of quiet (RMS 0.001), then a 10 s turn at RMS 0.05, then 400 ms at
+  0.001. The turn gives one slice whose spans cover the whole turn (within one frame each edge),
+  though under 10% of the slice is quiet. The same test asserts that `speech_spans` on the
+  isolated slice returns no span, so it shows why spans reuse the rolling decisions.
 - Unit tests (synthetic): one 10 s turn → 1 slice; 3 turns with 1 s pauses → 3; a 40 s monologue at
   `max_s` 20 → 2–3 slices cut at quiet points; a 0.5 s "uhum" before a turn 5 s later → merged; a
   lone "uhum" → queued after `hold_s`; silence → none; `finish()` flushes; a pause closes everything.
@@ -223,4 +235,9 @@ Review of #24 at `28003fe` (2026-12-01):
 - **S4 (`Slice`):** slices carry their speech spans; every request is packed from spans (inner
   pauses aren't sent, and a line across a joint splits); the 28 s counts packed audio; `Request`
   is defined. Decision 5, §1–§2.
+
+Re-review of #24 at `ea0e465` (2026-12-16):
+- **S1 (steady turn):** a slice's spans come from the rolling frame decisions that cut it, never a
+  floor recomputed on the slice; `spans_from_frames` is shared with `speech_spans`; an empty slice
+  is dropped; steady-turn test added. Decision 2, §1.
 
