@@ -193,6 +193,13 @@ comes from the user's setup**, never from code.
     so the rule survives a restart. After-call graphs still go on with the live transcript.
   - **`speakers` uses only this run's turns.** When `diarize` was skipped in this graph,
     `speakers` is skipped too, even if an older `turns.json` is on disk.
+  - **A step's results belong to its run.** Every new graph gets a number (`graph` in
+    `meta.json`, raised by each new graph). A step started for graph *n* records its outcome only
+    if *n* is still the current graph and the step is still queued. Otherwise its outcome is
+    discarded, and nothing on disk changes. An output that later steps read (`diarize`'s turns)
+    is written under the run's number (`turns.<n>.json`) and becomes `turns.json` in the
+    outcome's own write. A dropped or replaced run therefore leaves the results that were
+    published before it, and its leftover file is removed.
   - **Failures aren't stored.** A failed step stays in `queued`, and the steps after it wait. The
     UI shows it as failed, with Retry. After a restart it runs again on its own, like an
     interrupted step, and shows Retry again only if it fails again.
