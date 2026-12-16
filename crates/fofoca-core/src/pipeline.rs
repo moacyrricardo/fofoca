@@ -165,6 +165,11 @@ fn settle(m: &mut MeetingMeta) {
 /// audio policy keeps what was saved.
 pub const CAPTURE_FAILED: &str = "capture";
 
+/// Recorded in `meta.skipped` when speech never reached the live transcript (Whisper didn't
+/// start, a chunk failed, a line wasn't saved) and no per-track transcript in the graph replaces
+/// it: "too little was said" may be that gap, so the meeting isn't `processed` and keeps its audio.
+pub const LIVE_FAILED: &str = "live_transcript";
+
 /// Write a new graph for the meeting: its steps are queued, and forgotten in `steps_done` and
 /// `skipped`. `also` changes other fields in the same write (e.g. `finished` at Stop, or
 /// [`CAPTURE_FAILED`] in `skipped`); it runs after that reset.

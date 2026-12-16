@@ -429,6 +429,14 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   for a summary, so `after_processing` never deleted its audio. Spec 011 and the base counted it
   as processed. `notes` is now done in that case, with the same notice
   (`notes_with_too_few_words_are_done_and_retention_follows_processed`).
+- **#54 re-review S6, a failed live transcript could lose the only audio.** With the live
+  transcript on, the after-call transcript and speakers off, and notes asked for, a Whisper that
+  didn't start or a failed chunk left no words. `notes` then counted "too little was said" as
+  done, the meeting was `processed`, and retention deleted the audio. The session now notes any
+  speech that missed the live transcript. When no `merge` in the graph replaces that transcript,
+  the hand-off records `live_transcript` in `skipped`, so the meeting is never `processed` and
+  keeps its audio. A call that really was short is still processed
+  (`a_failed_live_transcript_without_a_replacement_keeps_the_audio`).
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
