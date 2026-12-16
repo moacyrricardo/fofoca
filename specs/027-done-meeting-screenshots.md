@@ -552,6 +552,12 @@ read, plus the PNG header's text keys; no picture was opened.
   the user leaves them out by hand.
 - **A meeting that never stopped cleanly** (crash) matches no screenshots: its end is unknown, and
   it holds no recording lock (D17).
+- **A meeting that stops during an export's metadata walk** can lose one edge picture to its
+  neighbour. If the walk reads meeting B as unfinished, then B saves its end and releases its
+  recording lock before the probe, B looks crashed (D17) and is left out of the candidates. A
+  picture in another meeting's margin that B would win can then be exported with that meeting.
+  It takes a Stop inside a window of milliseconds, with a picture in both meetings' windows.
+  Re-reading an unfinished record after a free probe would close it.
 - **A review draft** lives only while the meeting page is open (D7). Leaving the page discards it.
 - **Imports (012) aren't matched.** A manual "Find screenshots from <date, time>" is open.
 - **Timezone changes** (travel) between meeting and screenshot: name times are off by the
