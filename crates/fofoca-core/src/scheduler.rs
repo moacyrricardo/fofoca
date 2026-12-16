@@ -1023,6 +1023,23 @@ mod runner_tests {
         assert!(!s.is_pending(&live));
     }
 
+    /// #53 re-review S2: live transcript on, per-track transcript and speakers off. `notes` needs
+    /// no step and runs at once, on the live text (no `merge` to wait for).
+    #[test]
+    fn notes_without_merge_or_speakers_run_on_the_live_text() {
+        let env = Env::new("live-notes");
+        let mut cfg = Config::default();
+        (cfg.workflow.live_transcript, cfg.workflow.transcript_after, cfg.workflow.speakers_after) = (true, false, false);
+        let graph = pipeline::after_call_graph(&cfg, true);
+        assert_eq!(graph, [Notes, Retention]);
+        let s = env.start();
+        let id = env.meeting(&graph, "2026-11-20T10:00:00-03:00");
+        s.enqueue(&id, Class::AfterCall).unwrap();
+        until("processed", || env.meta(&id).queued.is_empty());
+        assert_eq!(env.starts(&id), [Notes, Retention]);
+        assert!(env.meta(&id).processed);
+    }
+
     /// 028 review S4: Retranscribe on a recording a crash left unfinished is resumed after a
     /// restart, and ends finished and processed; an unfinished meeting nobody asked for is not.
     #[test]
