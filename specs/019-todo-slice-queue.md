@@ -127,11 +127,13 @@ pub struct Slice {
     pub samples: Vec<i16>,              // start_s..end_s, contiguous
     pub spans: Vec<Span>,               // speech spans in `samples` (Decision 2), never empty
 }
-/// What the worker sends: one track, one or more slices, packed with 020's `pack`.
+/// What the worker sends: one window of one track's packed slices (020's `pack`).
 pub struct Request {
     pub track: Track,
     pub window: Window,      // 020's packed audio (spans + joints, ≤ 28 s) and its pieces
-    pub slices: Vec<(f64, f64)>, // the (start_s, end_s) of the slices it covers, for the queue
+    pub base_s: f64,         // track time of sample 0 of the buffer the pieces' `src` index
+    pub slices: Vec<(f64, f64)>, // the (start_s, end_s) of the slices the pack covers
+    pub part: (usize, usize),    // (index, count) of this window in that pack
 }
 pub struct SlicerConfig { pub min_s: f64, pub max_s: f64, pub hold_s: f64, pub pause_ms: u32 }
 impl Slicer {
@@ -171,7 +173,23 @@ impl SliceQueue {
     pub fn queued_s(&self) -> f64;
 }
 ```
-- The worker sends one request at a time and maps lines back with 020's window mapping.
+- The worker sends one request at a time and maps lines back with 020's window mapping: a line
+  at window time `t` is at track time `base_s + window.to_source(t)`.
+- **A pack can give several windows.** `pack` aims each window at 27 s under a 28 s cap, so a full
+  28 s Light slice needs 27 s + 1 s joint + the ~1 s tail, which is over 28 s: two windows. A
+  Custom `max_s` above 28 s always gives several. `next()` handles this so no window is lost:
+  - it chooses the slice group (Decision 4), lays it out as **one buffer** from the first slice's
+    start to the last one's end, with the gaps between merged slices (≤ 3 s, never inside a span)
+    filled with zeros, shifts every span into that buffer, and calls `pack` once. `base_s` is the
+    first slice's `start_s`, so every piece's `src` maps to the original track time;
+  - it returns the first window and keeps the rest, in source order, as **pending requests** at
+    the head of the queue. The next calls return those before choosing any new slice, so one
+    pack's windows go out back to back, each with its own `part`;
+  - the slices **retire when they are packed** (they leave the queue), and `queued_s` counts the
+    pending windows' packed audio instead, so the backlog and `Status.backlog_s` stay honest
+    until the last window is sent;
+  - each window's prompt is the last 200 characters before **its** first piece (Decision 7), so
+    the second window's prompt includes the first window's lines.
 - Summary scheduling per Decision 8. Stop behaviour per Decision 10.
 - `Status.backlog_s` = audio not yet sliced + queued + open + held (the field the UI already shows).
 - Tests (Whisper as a closure): earliest-start-first; a later-finishing, earlier-starting call slice
@@ -180,6 +198,11 @@ impl SliceQueue {
   Plus: a single slice with an inner 2 s pause is sent packed (shorter than the slice), and a line
   across that joint comes back as two lines; the 28 s limit counts packed audio, so three 12 s
   slices with long gaps merge into ≤ 28 s of audio, not 36 s.
+  Plus, for several windows: a full 28 s Light slice of continuous speech gives two requests
+  (`part` 0/2 and 1/2) whose pieces cover the whole slice, each line mapped to its original
+  track time, and the queue is empty only after the second; a 45 s Custom slice (`max_s` 45)
+  gives two windows the same way; a merged pack with a zero-filled 2 s gap maps lines after the
+  gap to their real track time; `queued_s` drops only by what each window sent.
 
 ### 3. Order (`store.rs`, UI)
 
@@ -240,4 +263,8 @@ Re-review of #24 at `ea0e465` (2026-12-16):
 - **S1 (steady turn):** a slice's spans come from the rolling frame decisions that cut it, never a
   floor recomputed on the slice; `spans_from_frames` is shared with `speech_spans`; an empty slice
   is dropped; steady-turn test added. Decision 2, §1.
+- **S4 (several windows):** `next()` packs a slice group once over one track-time buffer
+  (`base_s`), returns the first window and keeps the rest as pending requests served first, with
+  `part`; slices retire when packed and `queued_s` counts pending windows. Tests for a full Light
+  slice, a long Custom slice and a merged gap. §1–§2.
 
