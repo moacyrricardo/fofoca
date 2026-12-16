@@ -149,5 +149,7 @@ transcript timeline; imports (012) have only a call track.
 - **Test setup trap:** the first test meeting was marked processed, so with the default
   `keep = "after_processing"` retention deleted its audio on startup and the meeting had nothing
   to play. The relaunch keeps the audio (`keep = "always"` in the temporary config).
-- **Not verified:** see the PR for whether replay was checked by ear in the running AppImage.
+- **Verified by ear (2026-12-16):** the user pressed Play in the rebuilt AppImage (plugins-bad
+  bundled) on the invented meeting in the temporary data folder. Both tracks played, and seeking
+  worked.
 
