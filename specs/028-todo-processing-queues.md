@@ -82,7 +82,7 @@ comes from the user's setup**, never from code.
   | `merge` | `track_call`, `track_you` done (or skipped) | light CPU |
   | `diarize` | `system.wav` only | diarize → cpu (heavy) |
   | `speakers` | `merge` (when in the graph) and `diarize` done | light CPU |
-  | `notes` | `speakers` done (or skipped); `merge` when speakers are off | llm |
+  | `notes` | `speakers` done (or skipped); else `merge`; else nothing (live text) | llm |
   | `retention` | every other step of the graph done or skipped | disk |
 
   Imports add `convert` (ffmpeg, cpu heavy) before everything else; it reads `import_source`
@@ -101,17 +101,22 @@ comes from the user's setup**, never from code.
   - **`merge` publishes the transcript, whatever speakers and notes do.** It merges the track
     files with `merge_tracks` and writes `transcript.tracks.jsonl` and the saved transcript (the
     live one is kept as `transcript.live.jsonl`), and drops the old notes, which cite the
-    transcript it replaced. An import has one track (Call) and merges it alone. `merge` is
-    skipped and the live transcript stays the saved one (020 §8) when the audio is gone, when a
-    recording has only one track stored, or when the tracks found no speech. A track step
+    transcript it replaced. An import has one track (Call) and merges it alone. So does a
+    record-only meeting with one WAV: its only track is published, because there is no live
+    transcript to keep (020 §8). `merge` is skipped and the live transcript stays the saved one
+    (020 §8) when the audio is gone, when a recording with a live transcript has only one track
+    stored, or when the tracks found no speech. A track step
     recorded as done whose file is missing fails `merge` instead of publishing the other track
     alone. The track files are removed only after `merge`'s outcome is recorded, so a `merge`
     cut short and run again gives the same transcript.
   - `diarize` writes the voice turns atomically to `turns.json`; `speakers` reads them. This splits
     today's `separate_speakers` into its two halves. The Speakers tab's re-run (`separate_speakers`
     as one call) keeps working.
-  - With speaker separation off, `notes` needs `merge`; with the per-track transcript off,
-    `diarize` still runs and `speakers` uses the live transcript, as today. `speakers` without
+  - `notes` reads the saved transcript, whatever produced it. With speaker separation off it
+    needs `merge`. With both the per-track transcript and speakers off (live transcript on), it
+    needs no step: the saved transcript is the live one, complete at `Finished` (D9). With the
+    per-track transcript off, `diarize` still runs and `speakers` uses the live transcript, as
+    today. `speakers` without
     `turns.json` (diarization skipped) is skipped.
 
   What this allows, by layout:
