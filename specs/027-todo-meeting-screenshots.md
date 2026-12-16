@@ -380,8 +380,10 @@ read, plus the PNG header's text keys; no picture was opened.
     `check` results for each existing item's path (`Present(fingerprint) | Gone | Unknown`).
   - `review_pending(list) -> usize`: items without a choice that were never reviewed, i.e. all of
     them when `reviewed_at` is unset, otherwise those added after it.
-  - `apply_review(list, revision, drafts: {id → choice}, now) -> Result<(), Stale|NoSuchPicture>`:
-    D7 A2 in one step.
+  - `apply_review(list, revision, drafts: [(id, sha256, choice)], now) ->
+    Result<(), Stale|NoSuchPicture>`: D7 A2 in one step, under the write lock. An entry whose
+    sha256 isn't the item's current fingerprint (empty for a row never fingerprinted) refuses the
+    whole draft as `Stale`.
   - `set_choice(list, revision, id, choice)`: the same errors.
   - `kept(list)`: items not left out, **not held back** (D16: `choice` unset with `replaced_at`
     set) **and fingerprinted** (a row with `fingerprint: null` has no bytes a choice covers yet,
@@ -477,8 +479,9 @@ read, plus the PNG header's text keys; no picture was opened.
   - `currentAt(items, t)`: the replay panel's picture, next, and index;
   - `ticks(items, duration)`;
   - `reviewSummary(items, draft, hasSuggestions)`;
-  - the draft helpers: `draftChoose`, `draftKeepAll`, `draftAfterReload` (keep entries for ids
-    still present), and `effectiveAfterDone(items, draft)`;
+  - the draft helpers: `draftChoose`, `draftKeepAll`, `draftAfterReload` (keep an entry only
+    while its id is still listed **with the same sha256**; the rest are dropped and counted), and
+    `effectiveAfterDone(items, draft)`;
   - `label(item)`: `09:45` / "just before" / "just after".
 - **`MeetingView.svelte`**:
   - the review banner;
@@ -520,7 +523,8 @@ read, plus the PNG header's text keys; no picture was opened.
     or an older URL after a replacement, gives 404);
   - an export with screenshots (names, collisions, md links).
 - **UI tests:** `screenshots.test.ts` for placement, `currentAt`, ticks, the review summary and
-  the draft (nothing hidden before Done; the draft kept across a reload for ids still present).
+  the draft (nothing hidden before Done; the draft kept across a reload for ids still present
+  with the same sha256, a replaced picture's entry dropped beside an unchanged sibling's).
 - **Fixtures:** generated PNGs only, written by the tests into temp dirs. No real screenshot is
   used.
 - **Checks:** `cargo test -p fofoca-core`, `cargo clippy --workspace --all-targets` (no warnings),
