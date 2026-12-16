@@ -205,6 +205,9 @@ comes from the user's setup**, never from code.
     cancelled. It is never put back in a queue, re-run after a recording, or offered for Retry.
     The meeting stays "being processed", and a new Retranscribe is refused, only until that step
     has stopped. A restart finds nothing queued and runs nothing.
+  - **A manual run reconciles its skip.** The Speakers tab and `fofoca-cli diarize` run
+    `diarize` and `speakers` outside any graph. A success there clears an earlier skip of that
+    step, so a skip left by a graph (models missing at the time) doesn't block the fresh turns.
   - **Failures aren't stored.** A failed step stays in `queued`, and the steps after it wait. The
     UI shows it as failed, with Retry. After a restart it runs again on its own, like an
     interrupted step, and shows Retry again only if it fails again.
