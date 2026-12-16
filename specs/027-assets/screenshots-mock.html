@@ -717,7 +717,7 @@ code { font-size: 12.5px; color: var(--ink-2); }
   function route(){
     var h = location.hash;
     setPlaying(false); started = false; time = 0;
-    if (h === "#settings") screen = "settings";
+    if (h === "#settings") { leaveMeeting(); screen = "settings"; } // the same exit cleanup as the Settings button
     else if (h === "#transcript") { screen = "meeting"; tab = "transcript"; }
     else if (h === "#replay") { screen = "meeting"; tab = "transcript"; time = 592; started = true; }
     else if (h === "#shots") { screen = "meeting"; tab = "shots"; reviewing = false; reviewed = true; SHOTS.forEach(function(s){ if (!s.choice) s.choice = triage() ? s.sug[0] : "k"; s.ex = s.choice === "o"; }); }
