@@ -155,23 +155,39 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
 - **Speaker separation (`pipeline::separate_speakers`, and 025's mic run):** map the diarization
   turns from file time to meeting time through the matching track's map, before
   `speakers::assign`.
-- **Live (mixed, until 018): chunks are paired by meeting time, not sample index.** Today the loop
-  takes the same number of samples from each buffer (`session.rs`, `take(n)` on both). After a mic
-  drop, the mic buffer is behind, so every later chunk mixes call audio with mic audio from a
-  different moment, and the You/Call guess (`audio::attribute`) compares the wrong seconds.
-  - The call track sets the chunk: `n` call samples covering meeting time `[a, b)` (call map).
-  - The mic contributes the samples its map places in `[a, b)`, via `to_file`. Where the mic has
-    a gap, the mix gets zeros there, in memory only; the WAV is untouched.
-  - Mic samples that fall before `a` (late arrivals) go to the previous chunk's position if it's
-    still open, otherwise they're dropped from the mix (they're still in `mic.wav` for 020).
-  - A live line's time is `a + r.start`.
+- **Live (mixed, until 018): chunks are cut on a meeting-time grid, not by sample index.** Today the
+  loop takes the same number of samples from each buffer (`session.rs`, `take(n)` on both) and
+  times lines as `offset + r.start` over that audio. After a mic drop, the mic buffer is behind, so
+  every later chunk mixes call audio with mic audio from a different moment, and the You/Call guess
+  (`audio::attribute`) compares the wrong seconds. A gap on either track also compacts the chunk:
+  for a chunk starting at 50 s with call audio missing from 60 to 65 s, a cue at offset 13 s
+  belongs at 68 s, not 63 s.
+  - **A chunk is a meeting-time interval `[a, b)`, and neither track sets it.** Each track
+    contributes the samples its own map places in `[a, b)` (via `to_file`), written at chunk
+    position `(t - a) × 16000`. Where a track has a gap, the chunk gets zeros there, in memory
+    only.
+  - So chunk position `x` is always meeting time `a + x`. A line's start and end, and every
+    word's start and end, are `a + r.start`, `a + r.end`, `a + w.start`, `a + w.end`.
+  - **Cutting:** `b` is chosen as today (`quiet_cut` / `pause_cut` on the gridded audio), once both
+    tracks' clocks have passed it or a track has stopped. A pause (both tracks in a gap) ends the
+    chunk at the pause's start, and the next chunk starts at its end, so no chunk holds a pause.
+  - **Tail:** at stop, the grid runs to the later-ending track's last sample. A track that ends
+    later (e.g. the mic, 4 s after the call) still has its tail transcribed, with zeros on the
+    other side.
+  - **WAVs:** each track's samples go to its WAV in full as they're taken; the grid only shapes the
+    mix sent to Whisper. Samples a map places before the current chunk's `a` (a read arriving
+    after the cut) are left out of the mix, and stay in the WAV for 020.
   - `offset_s` stays only to schedule partial summaries.
-  - With the pairing fixed, the remaining live error is the loudness guess itself, which 018
+  - With the placement fixed, the remaining live error is the loudness guess itself, which 018
     removes.
-- **Test (unit, live loop with synthetic buffers):** the mic loses 5 s at minute 1. With pairing by
-  meeting time, a chunk's mic and call samples come from the same meeting interval (within one
-  anchor's accuracy), and `attribute` labels a mic-only burst You. Paired by sample index (today),
-  the same input labels it from the wrong seconds.
+- **Tests (unit, live loop with synthetic buffers and a stub ASR that returns given cues):**
+  - **Mic gap:** the mic loses 5 s at minute 1. A chunk's mic and call samples come from the same
+    meeting interval (within one anchor's accuracy), and `attribute` labels a mic-only burst You.
+    Paired by sample index (today), the same input labels it from the wrong seconds.
+  - **Call gap:** a chunk starts at 50 s and the call loses 60–65 s. A call burst at meeting time
+    68 s comes back with start, end and word times at 68 s and after, not 63 s.
+  - **Mic tail:** the call stops 4 s before the mic. The last 4 s of mic speech are transcribed and
+    timed at their meeting times.
 - **018/019 (later):** each slice carries its file range, and its lines are mapped through their
   own track's map. They should state this when they're reworked.
 
@@ -296,8 +312,8 @@ lag is absorbed by the first anchor.
 - **Suspend during a recording:** the monotonic clock stops while the laptop sleeps, so the sleep
   doesn't appear as meeting time. Captures stall across it anyway; only the wall-clock display of
   later lines would be off by the sleep's length.
-- **A mixed live transcript** (record with live text and no after-call rebuild) still places mic
-  speech by the call track inside each chunk, until 018.
+- **A mixed live transcript** (record with live text and no after-call rebuild) is placed right,
+  but each line still gets one You/Call label from loudness (`audio::attribute`), until 018.
 - **Acoustic alignment** (cross-correlating the tracks on shared sound) is out of scope. It needs
   bleed between tracks, which a headphone call doesn't have.
 - **Contract:** segment times keep their field names and meaning ("seconds of meeting time");
@@ -323,4 +339,7 @@ Re-review of #27 at `261fce1` (2026-12-16):
   interpolation can't place them inside it. Gaps are anchor pairs with equal sample counts, the
   edge belongs to the time after the gap, and pause and resume record explicit edges instead of
   running the lag rule on discarded reads. Tests in both directions, in Rust and TypeScript. §1, §6.
+- **S2 (call-side gap in live cues):** the mixed live chunk is a meeting-time interval that both
+  tracks fill through their maps, with zeros in either track's gaps; no track sets it. Starts,
+  ends and words are `a +` their chunk offset. Tests for a call-side gap and a mic tail. §2.
 
