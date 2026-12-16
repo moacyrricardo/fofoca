@@ -92,8 +92,9 @@ comes from the user's setup**, never from code.
   (D8).
   Steps that are off in Settings (`transcript_after`, `speakers_after`, `notes_after`), or that the
   user skipped (Stop without a summary skips `notes`), are not added. A step that is skipped
-  (models missing, audio gone, too few words) counts as done for the steps after it and leaves the
-  meeting `processed = false`, as today.
+  (models missing, audio gone, a fallback summary) counts as done for the steps after it and
+  leaves the meeting `processed = false`, as today. "Too little was said for a summary" is not a
+  skip: `notes` is done without one (D9).
   - **When the per-track transcript runs** (spec 020): after the call when `transcript_after` is
     on, and always when the live transcript is off (record-only: it is that mode's only
     transcription, 020 §6); always for Retranscribe and imports, whatever the toggle (020 §9,
@@ -224,9 +225,12 @@ comes from the user's setup**, never from code.
     and that they continue next time.
   - **Retention (011)** is the graph's last step (`retention`). It needs every other step done or
     skipped, so a failed step holds it, and the audio, until a Retry succeeds. The policy is then
-    applied once, after the final outcome. `processed` follows spec 011: it is true when every
-    step is done. A skipped step (models missing, audio gone, a fallback summary, a recording
-    that failed to save) leaves it false, so `after_processing` keeps the audio for a re-run.
+    applied once, after the final outcome. `processed` follows spec 011. It is settled in the
+    write that records the last step before `retention`, so the policy check sees it: true when
+    every other step is done. A skipped step (models missing, audio gone, a fallback summary, a
+    recording that failed to save, a live transcript that lost speech with no per-track
+    transcript to replace it) leaves it false, so `after_processing` keeps the audio for a
+    re-run.
     "Too little was said for a summary" is not a skip: `notes` is done without a summary, as 011's
     Implementation Notes say. Sweeps outside the graph (app start, a Settings change, the `days`
     policy) never delete the audio of a meeting that still has a step other than `retention`
@@ -452,6 +456,12 @@ stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `res
   record-only publishes its one track. The build already did both. New test:
   `notes_without_merge_or_speakers_run_on_the_live_text`. The single-track case is
   `record_only_and_import_have_no_live_backup`.
+- **#53 re-review S4, checked: `processed` is already set before retention runs.** `settle` runs
+  in the write that records the last step before `retention`, so the default policy's check sees
+  it. `notes_with_too_few_words_are_done_and_retention_follows_processed` (short call) and
+  `a_failed_live_transcript_without_a_replacement_keeps_the_audio` (short success and failure,
+  through retention) cover both cases. Only the spec text changed: D3 no longer calls too few
+  words a skip.
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
