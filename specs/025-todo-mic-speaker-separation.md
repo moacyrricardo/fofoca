@@ -210,5 +210,17 @@ Speakers tab's grouping and checkbox state.
 - **The CLI and the app writing one meeting at the same moment** can overwrite each other's
   `meta.json` change: the meta lock is per process. This predates 025 and applies to every
   meeting write; nothing here makes it more likely.
+- **A failed write leaves a partial update.** Each file is replaced atomically, but a speakers
+  update writes several in turn, and nothing rolls back. What a failure at each step leaves:
+  - *turning the mic on*: the choice is saved before the run, so if the run fails the choice stays
+    on with the old voices;
+  - *the choice, when turned off*: nothing has changed;
+  - *the transcript*: the mic says off; the old lines and names stay;
+  - *the speaker list*: the new lines with the old list. Names stay by key, a voice new to the
+    list shows as *Person N*, and names of mic voices that are gone stay in the file;
+  - *the step mark*: everything is written, but the step reads as not done.
+
+  Running again finishes the update in each case. This only happens on a disk error partway
+  through, so it is recorded here rather than specified further.
 - **The notes prompt** loses the "You" labels when the option is on. Notes see names, or
   *Person N*, as for call voices.
