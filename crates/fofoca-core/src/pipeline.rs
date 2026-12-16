@@ -162,6 +162,8 @@ pub enum Outcome {
 /// Record a finished step in `meta.steps_done` (outside a graph: the Notes tab, the CLI).
 pub fn mark_done(store: &Store, id: &str, step: &str) -> Result<()> {
     store.update_meta(id, |m| {
+        // A manual success replaces an earlier skip of the same step (spec 028, D8).
+        m.skipped.retain(|s| s != step);
         if !m.steps_done.iter().any(|s| s == step) {
             m.steps_done.push(step.into());
         }
@@ -450,8 +452,9 @@ fn diarize_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<
 /// kept by key. With the mic off, the mic voices aren't on the new lines, so the roster drops
 /// them and their names.
 fn speakers_step(store: &Store, id: &str, graph: Option<u64>) -> Result<Outcome> {
-    // An older `turns.json` isn't this run's: diarization was skipped now.
-    if store.load(id)?.meta.skipped.iter().any(|s| s == Step::Diarize.id()) {
+    // In a graph, an older `turns.json` isn't this run's when its diarization was skipped. A
+    // manual run (no graph) has just written its own.
+    if graph.is_some() && store.load(id)?.meta.skipped.iter().any(|s| s == Step::Diarize.id()) {
         return Ok(Outcome::Skipped("Speaker separation skipped: no voice turns were found.".into()));
     }
     let Some(turns) = read_turns(store, id, graph)? else {
@@ -1111,9 +1114,9 @@ mod tests {
         assert_eq!(record_outcome(&store, &id, Step::Merge, &skip).unwrap().queued, ["notes", "retention"]);
 
         store.write_atomic(&id, TURNS_FILE, b"[]").unwrap(); // an older run's turns
-        queue_graph(&store, &id, &[Step::Diarize, Step::Speakers], |_| {}).unwrap();
+        let g = queue_graph(&store, &id, &[Step::Diarize, Step::Speakers], |_| {}).unwrap().graph;
         record_outcome(&store, &id, Step::Diarize, &Outcome::Skipped("models missing".into())).unwrap();
-        assert!(matches!(speakers_step(&store, &id, None).unwrap(), Outcome::Skipped(_)));
+        assert!(matches!(speakers_step(&store, &id, Some(g)).unwrap(), Outcome::Skipped(_)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1160,6 +1163,29 @@ mod tests {
         record_run_outcome(&store, &id, Step::Speakers, &done, g3).unwrap().unwrap();
         assert_eq!(std::fs::read(dir.join(TURNS_FILE)).unwrap(), b"[]");
         assert!(!turns(g3).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #54 re-review S9: diarization skipped in a graph (models missing), then the Speakers tab
+    /// or `fofoca-cli diarize` runs it by hand once the models are there. Its fresh turns are
+    /// used, and the old skip is cleared.
+    #[test]
+    fn a_manual_speaker_run_clears_the_graphs_skip() {
+        let (store, root) = temp_store("manual-speakers");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        let text = "an invented line".to_string();
+        store.append_segment(&id, &Segment { start: 0.0, end: 3.0, words: approx_words(0.0, 3.0, &text), text, track: Track::Call, speaker: None }).unwrap();
+        let g = queue_graph(&store, &id, &[Step::Diarize, Step::Speakers], |m| m.finished = true).unwrap().graph;
+        record_run_outcome(&store, &id, Step::Diarize, &Outcome::Skipped("models missing".into()), g).unwrap().unwrap();
+        assert!(matches!(speakers_step(&store, &id, Some(g)).unwrap(), Outcome::Skipped(_)), "the graph's own speakers still skip");
+
+        // What `separate_speakers` does after a successful diarization, then its speakers step.
+        let turns = Turns { call: vec![diarize::Turn { start: 0.0, end: 3.0, speaker: 1 }], ..Default::default() };
+        store.write_atomic(&id, TURNS_FILE, &serde_json::to_vec(&turns).unwrap()).unwrap();
+        mark_done(&store, &id, Step::Diarize.id()).unwrap();
+        assert!(!store.load(&id).unwrap().meta.skipped.iter().any(|s| s == "diarize"), "the skip is reconciled");
+        assert_eq!(speakers_step(&store, &id, None).unwrap(), Outcome::Done(None));
+        assert_eq!(store.speakers(&id).len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 

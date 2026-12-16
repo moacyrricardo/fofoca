@@ -551,6 +551,11 @@ All three landed on `main` before this spec was built, so it takes in their afte
   whatever it returns, it ends skipped, never requeued or retried. The meeting is let go once
   it has stopped (`a_dropped_rerun_retires_failed_and_running_steps`: both orders, a recording
   in between, and a restart).
+- **#54 re-review S9, an old skip blocked a manual speaker run.** After diarization was skipped
+  in a graph (models missing), running it by hand (the Speakers tab, `fofoca-cli diarize`) wrote
+  fresh turns. But `mark_done` left `diarize` in `skipped`, and the guard added for #53 S5 then
+  refused them. `mark_done` now clears that step's skip, and the guard applies only inside a
+  graph (`a_manual_speaker_run_clears_the_graphs_skip`). Neither path goes through the queue.
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
