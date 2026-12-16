@@ -56,7 +56,8 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
 2. **Each track keeps anchors.** Each anchor is a `(meeting time, samples so far)` pair:
    - one when the track's first sample arrives;
    - one about every 10 s;
-   - a bracketing pair whenever a block arrives later than its sample count predicts.
+   - a gap edge whenever a block arrives later than its sample count predicts, and at every pause
+     and resume.
 
    They're saved in `timing.json` next to the WAVs. It's a permanent part of a meeting, with no
    audio and no text.
@@ -67,7 +68,9 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
    - a pause is a gap, where meeting time passes with no samples;
    - drift is a slope.
 
-   No cause needs its own fix.
+   No cause needs its own fix. A gap has no length in the file, so its edge needs an owner: the
+   sample at the edge belongs to the time **after** the gap. Every real sample then maps outside
+   gaps, and each file position has exactly one meeting time.
 4. **Transcript lines are anchored to meeting time.** Each `Segment` and `Word` is stored with
    the meeting time it was spoken, mapped through its own track's map. The fields keep their
    names and their meaning, "seconds of meeting time". Only the meeting time now comes from the
@@ -101,9 +104,17 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
     as a gap.
   - **First anchor:** at the first appended sample.
   - **Periodic anchor:** every ~10 s.
-  - **Jump anchors:** define `lag = meeting_time - kept_samples / 16000`. When a read's `lag`
-    differs from the last anchor's by more than **0.25 s**, record an anchor for the previous read
-    and one for this read, bracketing the jump.
+  - **Jump anchors:** define `lag = meeting_time - kept_samples / 16000`, taken when a read
+    completes. When a kept read's `lag` differs from the last anchor's by more than **0.25 s**,
+    the read's `n` samples go *after* the jump, ending at the read's arrival time `t`. Three
+    anchors record it: the previous read `(t_prev, S)`, the gap's end `(t - n / 16000, S)` and
+    this read `(t, S + n)`. Example: the previous read at 60.0 s with 960 000 samples, then a read
+    of 1 600 samples arriving at 63.1 s, gives `[60.0, 960000], [63.0, 960000], [63.1, 961600]`.
+  - **Pause anchors:** pause and resume are explicit, not detected. On pause, the clock records the
+    last kept read `(t, S)`. Reads discarded during the pause don't run the lag rule, so they add
+    no anchors. The first kept read after resume records `(t - n / 16000, S)` and `(t, S + n)`, the
+    same shape as a jump, and becomes the lag reference. A 30 s pause is one gap, not a series of
+    0.1–0.2 s steps that each stay under the threshold.
   - **Last anchor:** when the capture stops.
   - Cost: a few anchors per minute; a 1-hour meeting is a few kB.
 - **`timing.json`:**
@@ -116,11 +127,13 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   at stop, so a crash keeps most of it. Retention (011) keeps it when it deletes the audio.
 - **`timing.rs`, `TimeMap`:**
   - `TimeMap::from_anchors(&[(f64, u64)], rate)` and `TimeMap::identity()`.
-  - `to_meeting(file_s) -> f64` interpolates between anchors and extrapolates at slope 1.0 past
-    the last one.
-  - `to_file(meeting_s) -> Option<f64>` returns `None` inside a gap, where meeting time passes
-    with no samples. A gap is an anchor pair whose meeting-time step exceeds its sample step by
-    more than 0.25 s.
+  - A **gap** is two consecutive anchors with the same sample count and a later meeting time:
+    meeting time passes with no samples. It's half-open in meeting time, `[start, end)`.
+  - `to_meeting(file_s) -> f64` interpolates between anchors whose sample counts differ, and
+    extrapolates at slope 1.0 past the last one. At a gap's file position it returns the gap's
+    **end** (the sample there is the first one after the gap).
+  - `to_file(meeting_s) -> Option<f64>` returns `None` for `start <= meeting_s < end`, and the
+    gap's file position at `end`.
   - `gaps() -> Vec<(f64, f64)>`.
   - `Store::time_maps(id) -> TrackMaps { mic, call }` reads `timing.json`, or returns identity
     maps when it's absent.
@@ -210,14 +223,19 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   - identity;
   - constant offset;
   - a dropped block (jump): `to_file` is `None` inside it, and correct on both sides;
+  - **boundary ownership,** in both directions, with the anchors `[60.0, 960000], [63.0, 960000],
+    [63.1, 961600]`: `to_meeting(60.05) = 63.05` (not 61.55, inside the gap); `to_meeting(60.0) =
+    63.0`; `to_file(61.55)` is `None`; `to_file(63.0) = 60.0`; `to_file(63.05) = 60.05`; and file
+    position 59.99 maps to 59.99;
   - a pause gap;
   - linear drift;
   - `to_meeting(to_file(t)) == t` outside gaps;
   - extrapolation past the last anchor.
 - **Anchor recording (unit, synthetic reads into `TrackClock`):**
   - steady reads give only periodic anchors;
-  - a 2 s stall gives a bracketing pair;
-  - discarded (paused) reads add no samples, so the pause is a gap.
+  - a 2 s stall gives the three-anchor gap edge, with the stalled read's samples after the gap;
+  - a 30 s pause of discarded 100 ms reads gives exactly one gap of 30 s (within one read), with
+    no anchors inside it.
 - **Combined case (unit):** a call track starting 85 ms after the mic, a mic that loses 3 s at
   minute 2 and 7 s at minute 9, and two pauses (minute 4 for 30 s, minute 12 for 60 s), all in one
   synthetic recording. Each `to_file`/`to_meeting` lands within 0.1 s of the truth. Lines from both
@@ -229,6 +247,7 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   You/Call lines by real time; before mapping, the same input misorders them. Also: speaker turns
   mapped through the call map land on the right lines.
 - **`lib/timemap.ts` and `lib/replay.ts` (`npm test`):**
+  - the boundary-ownership cases above, mirrored in `lib/timemap.ts`;
   - master switching when the call is in a gap;
   - the follower's target and pause inside a gap;
   - jumping over a pause where both tracks are in a gap;
@@ -298,4 +317,10 @@ Review of #27 at `f6e8587` (2026-12-01), against the reshape that followed it:
 - **S3 (measurement can't pick a fix):** moot after the reshape (no verdict chooses a design, no
   WAV padding, the 85 ms is absorbed, nothing waits on recorded meetings). Added afterwards: an
   Acceptance section with checkable numbers and a ≥ 20-minute real meeting.
+
+Re-review of #27 at `261fce1` (2026-12-16):
+- **S1 (rule at jumps):** a jump's samples now go after the gap, ending at their arrival time, so
+  interpolation can't place them inside it. Gaps are anchor pairs with equal sample counts, the
+  edge belongs to the time after the gap, and pause and resume record explicit edges instead of
+  running the lag rule on discarded reads. Tests in both directions, in Rust and TypeScript. §1, §6.
 
