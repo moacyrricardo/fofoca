@@ -31,15 +31,15 @@
 
 <div class="card storage">
   <h2>Storage</h2>
-  <p class="muted small">Recordings are only needed until the transcript, speakers and notes are done. Transcripts, notes and labels are never deleted.</p>
+  <p class="muted small">Keeping a meeting's audio for a while lets you replay it or transcribe it again. Transcripts, notes and labels are never deleted.</p>
   {#if view}
     {@const v = view}
     <label class="opt"><input type="radio" name="keep" checked={v.audio.keep === "after_processing"} disabled={saving} onchange={() => save({ ...v.audio, keep: "after_processing" })} />
-      <span><b>Delete audio after processing</b> <span class="faint">— recommended; kept if a step failed, so it can be retried</span></span></label>
+      <span><b>Delete audio after processing</b> <span class="faint">— kept if a step failed, so it can be retried</span></span></label>
     <label class="opt"><input type="radio" name="keep" checked={v.audio.keep === "days"} disabled={saving} onchange={() => save({ ...v.audio, keep: "days" })} />
       <span><b>Delete audio after</b>
         <input class="days" type="number" min="1" max="3650" value={v.audio.keep_days} disabled={saving || v.audio.keep !== "days"}
-          onchange={(e) => save({ ...v.audio, keep_days: Math.max(1, Number((e.target as HTMLInputElement).value) || 30) })} /> days</span></label>
+          onchange={(e) => save({ ...v.audio, keep_days: Math.max(1, Number((e.target as HTMLInputElement).value) || 7) })} /> days <span class="faint">— recommended: 7</span></span></label>
     <label class="opt"><input type="radio" name="keep" checked={v.audio.keep === "always"} disabled={saving} onchange={() => save({ ...v.audio, keep: "always" })} />
       <span><b>Keep all audio</b> <span class="faint">— about 115 MB per hour of meeting</span></span></label>
     <div class="faint small usage">{v.meetings_with_audio} meeting(s) still have audio · {mb(v.audio_bytes)}. Single meetings can be kept or cleared on their page.</div>
