@@ -60,6 +60,25 @@ export function micToggle(meta: Pick<MeetingMeta, "imported_from" | "audio_delet
   };
 }
 
+/** Runs a click on the mic checkbox (spec 025). The box goes back to the saved choice at once and
+ *  shows the requested one only after a run stores it: the checkbox is bound one way, and Svelte
+ *  doesn't rewrite a value that didn't change, so a refused run (busy, no audio) would otherwise
+ *  leave it flipped. After an error the box shows what `reload` says is stored, since the choice
+ *  may be saved even when the run failed; if that fails too, the saved choice stays. The error
+ *  is returned, not thrown. */
+export async function switchMic<M extends { meta: Pick<MeetingMeta, "separate_mic"> }>(box: { checked: boolean }, saved: boolean, run: (on: boolean) => Promise<M>, reload: () => Promise<M>): Promise<{ meeting?: M; error?: unknown }> {
+  const want = box.checked;
+  box.checked = saved;
+  let out: { meeting?: M; error?: unknown };
+  try {
+    out = { meeting: await run(want) };
+  } catch (error) {
+    out = { meeting: await reload().catch(() => undefined), error };
+  }
+  if (out.meeting) box.checked = out.meeting.meta.separate_mic === true;
+  return out;
+}
+
 /** Lines shown when there are no voices at all. The "in a room?" hint only while the mic can
  *  still be separated. */
 export function emptyVoicesText(meta: Pick<MeetingMeta, "steps_done" | "separate_mic" | "audio_deleted_at">, micShown: boolean): string[] {

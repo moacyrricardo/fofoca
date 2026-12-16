@@ -12,7 +12,7 @@
   import ExportDialog from "./ExportDialog.svelte";
   import { load as loadAudio, play, player, seek, skip, toggle, unload as unloadAudio } from "../lib/player.svelte";
   import { lineAt, wordAt, wordTimes } from "../lib/replay";
-  import { emptyVoicesText, foundVoicesText, micNamed, micToggle, voiceGroups, voicesOf } from "../lib/speakers";
+  import { emptyVoicesText, foundVoicesText, micNamed, micToggle, switchMic, voiceGroups, voicesOf } from "../lib/speakers";
 
   let { id, job, recording, onback, notify, initialTab, backLabel = "Meetings" }: {
     id: string; recording: boolean; job?: JobEvent; onback: () => void; notify: (t: string, e?: boolean) => void;
@@ -197,22 +197,20 @@
     }
   }
 
-  /** `separateMic` given: save the mic choice first (spec 025). */
-  async function separate(separateMic?: boolean) {
+  /** `separateMic` given: save the mic choice first (spec 025). `box` is the mic checkbox that
+   *  was clicked: it shows the saved choice until a run stores the new one. */
+  async function separate(separateMic?: boolean, box?: { checked: boolean }) {
     if (!meeting) return;
     const mid = meeting.meta.id;
     confirmMicOff = false;
     separating = true;
-    try {
-      meeting = await api.separateSpeakers(mid, separateMic);
-      notify(foundVoicesText(meeting));
-    } catch (e) {
-      notify(String(e), true);
-      // the choice may be saved even when the run was skipped: show what is stored
-      if (separateMic !== undefined) api.meeting(mid).then((m) => { if (meeting?.meta.id === mid) meeting = m; }).catch(() => {});
-    } finally {
-      separating = false;
-    }
+    const { meeting: m, error } = separateMic === undefined
+      ? await api.separateSpeakers(mid).then((m) => ({ meeting: m, error: undefined }), (error) => ({ meeting: undefined, error }))
+      : await switchMic(box ?? { checked: separateMic }, meeting.meta.separate_mic === true, (on) => api.separateSpeakers(mid, on), () => api.meeting(mid));
+    separating = false;
+    if (m && meeting?.meta.id === mid) meeting = m;
+    if (error !== undefined) notify(String(error), true);
+    else if (m) notify(foundVoicesText(m));
   }
 
   function toggleMic(e: Event) {
@@ -222,7 +220,7 @@
       confirmMicOff = true;
       return;
     }
-    separate(box.checked);
+    separate(box.checked, box);
   }
 
   const pauseAts = $derived(meeting?.meta.pauses?.map((p) => p.at_s) ?? []);

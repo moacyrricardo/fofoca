@@ -355,6 +355,19 @@ found three more, all reproduced and fixed with a test each:
   the "in a room?" hint hidden.
 - The mock's new scenario was only syntax-checked; it wasn't rendered.
 
+### Fourth re-review fix (2026-12-16)
+
+- **S6, a refused mic switch stayed ticked:** the checkbox is bound one way from the stored
+  choice, and Svelte skips writing a value that didn't change. When a click was refused (the
+  meeting busy, S5), the stored choice was still off, so the box stayed ticked over a choice that
+  was never saved. Confirmed in Svelte's `set_checked`, which returns early when the value is
+  unchanged. `speakers::switchMic` now takes the requested value from the click, puts the box back
+  to the saved choice at once, and shows the stored choice once the run ends: the result after
+  success, the reloaded meeting after an error. Test: `fake.test.ts` "a refused mic switch stays
+  off and one retry turns it on" (fails with the old handler).
+- **Measured:** `cargo test -p fofoca-core` 101 passed (5 ignored); clippy clean; `npm run check`
+  clean; `npm test` 34 passed; build OK.
+
 ### Not verified yet
 
 - **Acceptance 1's speech-correct %**: it needs `diarize-mix` built from single-speaker WAVs
