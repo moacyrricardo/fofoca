@@ -47,8 +47,12 @@ transcript timeline; imports (012) have only a call track.
   instead of loading into memory. New command `audio_tracks(id) -> { mic: Option<path>, call:
   Option<path> }` (only files that exist), so the UI never builds paths itself.
 - **Two `<audio>` elements, one clock** — `mic` and `call` play together; the call element is the
-  master. Every 250 ms, if `|mic.currentTime − call.currentTime| > 0.08 s`, set
-  `mic.currentTime` to the master's. Mute = `element.muted`; speed = `playbackRate` on both;
+  master. Every 250 ms, if `|mic.currentTime − call.currentTime| > 0.15 s`, set
+  `mic.currentTime` to the master's, but never while either element is seeking or buffering
+  (`seeking`, `readyState < 3`: its `currentTime` is stale) and at most once per 3 s (a user seek
+  counts). Each follower seek makes WebKitGTK re-pick which element is the desktop's MPRIS
+  "now playing" player, one D-Bus name per element. The first rule (0.08 s, no cooldown) seeked in
+  a loop under load and flapped those names, and gnome-shell's media controls got stuck at 100% CPU. Mute = `element.muted`; speed = `playbackRate` on both;
   seek sets both. (Decoding both tracks with Web Audio would cost ~460 MB of RAM per hour of
   meeting, so streaming elements are used instead.)
 - **State** in `app/src/lib/player.svelte.ts` (meeting id, time, playing, rate, muted, follow) so
