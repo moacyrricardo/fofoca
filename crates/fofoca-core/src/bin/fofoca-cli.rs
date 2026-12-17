@@ -13,7 +13,8 @@
 //! fofoca-cli diarize <meeting-id> [--mic | --no-mic]
 //!                                           (re-)run speaker separation on the call track; --mic
 //!                                           separates the mic track too from now on, --no-mic
-//!                                           stops (spec 025); prints counts and time only
+//!                                           stops (spec 025); prints the named transcript to
+//!                                           stdout, voice counts and time to stderr
 //! fofoca-cli notes <meeting-id>             (re-)write grounded notes for a stored meeting
 //! fofoca-cli eval-notes <file.wav> <facts.json>
 //!                                           compare free-text summary vs grounded notes
@@ -190,31 +191,65 @@ fn transcribe(cfg: &Config, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// (Re-)run speaker separation for a stored meeting. `--mic` / `--no-mic` first save whether the
-/// mic track is separated too (spec 025); with neither, the stored choice is used. Prints counts
-/// and time, never transcript text.
+/// (Re-)run speaker separation for a stored meeting and print the named transcript, as 0.2.0 did
+/// (the CLI's output is a contract, AGENTS.md "Versions and releases"). `--mic` / `--no-mic` first
+/// save whether the mic track is separated too (spec 025); with neither, the stored choice is used.
+/// Other arguments are ignored with a warning, as 0.2.0 ignored them.
 fn diarize_meeting(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
     const USAGE: &str = "usage: diarize <meeting-id> [--mic | --no-mic]";
     let id = args.first().filter(|a| !a.starts_with("--")).context(USAGE)?;
-    let mic = match &args[1..] {
-        [] => None,
-        [flag] if flag == "--mic" => Some(true),
-        [flag] if flag == "--no-mic" => Some(false),
-        _ => bail!(USAGE),
-    };
+    let (mic, ignored) = diarize_flags(&args[1..]).context(USAGE)?;
+    for a in ignored {
+        eprintln!("warning: ignoring unknown argument {a}");
+    }
     if let Some(on) = mic {
         pipeline::set_separate_mic(store, id, on)?;
     }
     match pipeline::separate_speakers(store, cfg, id)? {
         pipeline::StepResult::Done { call, mic, took_s, note } => {
-            println!("{}, {took_s:.1}s", pipeline::voice_counts(call, mic));
-            if let Some(note) = note {
-                eprintln!("Note: {note}.");
+            let m = store.load(id)?;
+            let transcript = prompts::transcript_text(&m.segments, &m.speakers, &cfg.language);
+            let (out, err) = diarize_report(transcript, call, mic, took_s, note.as_deref());
+            println!("{out}");
+            for line in err {
+                eprintln!("{line}");
             }
         }
         pipeline::StepResult::Skipped(msg) => eprintln!("{msg}"),
     }
     Ok(())
+}
+
+/// The mic choice from `diarize`'s arguments after the id, and the arguments it ignores. `None`
+/// when both `--mic` and `--no-mic` are given.
+fn diarize_flags(args: &[String]) -> Option<(Option<bool>, Vec<&str>)> {
+    let (mut mic, mut ignored) = (None, Vec::new());
+    for a in args {
+        let on = match a.as_str() {
+            "--mic" => true,
+            "--no-mic" => false,
+            other => {
+                ignored.push(other);
+                continue;
+            }
+        };
+        if mic.is_some_and(|m| m != on) {
+            return None;
+        }
+        mic = Some(on);
+    }
+    Some((mic, ignored))
+}
+
+/// What a finished `diarize` prints: stdout is the transcript (0.2.0's contract); stderr is the
+/// voice counts and time, then the note, if any, on why the mic wasn't separated. The counts keep
+/// 0.2.0's literal `N voices on the call` for every N, 1 included (unlike `pipeline::voice_counts`,
+/// which the app's report uses), so a parser of 0.2.0's line still matches.
+fn diarize_report(transcript: String, call: usize, mic: Option<usize>, took_s: f64, note: Option<&str>) -> (String, Vec<String>) {
+    let mic = mic.map(|n| format!(", {n} on the mic")).unwrap_or_default();
+    let mut err = vec![format!("{call} voices on the call{mic}, {took_s:.1}s")];
+    err.extend(note.map(|n| format!("Note: {n}.")));
+    (transcript, err)
 }
 
 /// `--threshold T` / `--max N` for the diarize-* tools; defaults: config threshold, no cap.
@@ -702,6 +737,56 @@ fn toml_pretty(cfg: &Config) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fofoca_core::model::{Segment, SpeakerInfo, Track};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn diarize_prints_the_transcript_on_stdout_and_the_counts_on_stderr() {
+        // invented lines and names
+        let seg = |start: f64, text: &str, track: Track, speaker: &str| Segment {
+            start,
+            end: start + 2.0,
+            text: text.into(),
+            track,
+            words: vec![],
+            speaker: Some(speaker.into()),
+        };
+        let segments = vec![
+            seg(1.0, "Shall we start?", Track::Call, "s1"),
+            seg(4.0, "Yes, the room is ready.", Track::You, "m1"),
+            seg(65.0, "Then the budget.", Track::Call, "s2"),
+        ];
+        let named = |n: &str| SpeakerInfo { name: Some(n.into()) };
+        let speakers = BTreeMap::from([
+            ("s1".to_string(), named("Ana")),
+            ("s2".to_string(), named("Caio")),
+            ("m1".to_string(), named("Bia")),
+        ]);
+        let transcript = prompts::transcript_text(&segments, &speakers, "en");
+
+        let (out, err) = diarize_report(transcript.clone(), 2, Some(1), 4.21, None);
+        assert_eq!(out, "[00:01] Ana: Shall we start?\n[00:04] Bia: Yes, the room is ready.\n[01:05] Caio: Then the budget.");
+        assert_eq!(err, ["2 voices on the call, 1 on the mic, 4.2s"]);
+
+        // call track only, with the note on why the mic wasn't separated: still stderr only
+        let (out, err) = diarize_report(transcript, 1, None, 0.5, Some("the mic audio is no longer stored"));
+        assert!(!out.contains("voice") && !out.contains("Note"));
+        assert_eq!(err, ["1 voices on the call, 0.5s", "Note: the mic audio is no longer stored."]);
+
+        // one call voice, no mic, no note: 0.2.0's line exactly, plural included
+        let (_, err) = diarize_report(String::new(), 1, None, 4.21, None);
+        assert_eq!(err, ["1 voices on the call, 4.2s"]);
+    }
+
+    #[test]
+    fn diarize_ignores_unknown_arguments_but_not_both_mic_flags() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(diarize_flags(&args(&[])), Some((None, vec![])));
+        assert_eq!(diarize_flags(&args(&["--mic"])), Some((Some(true), vec![])));
+        assert_eq!(diarize_flags(&args(&["--no-mic", "extra"])), Some((Some(false), vec!["extra"])));
+        assert_eq!(diarize_flags(&args(&["--mic", "--mic"])), Some((Some(true), vec![])));
+        assert_eq!(diarize_flags(&args(&["--mic", "--no-mic"])), None);
+    }
 
     #[test]
     fn mix_takes_turns_with_gaps_and_matching_truth() {

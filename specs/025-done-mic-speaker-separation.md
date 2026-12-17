@@ -113,7 +113,8 @@ Related: 003 / 022 (separation), 012 (imports: one Call track), 020 (per-track t
 
 - `fofoca-cli diarize <id> [--mic | --no-mic]`: with a flag, `set_separate_mic` first. With
   neither, it uses the stored flag (today's behaviour for every existing meeting).
-- It prints counts and time, never text: `2 voices on the call, 3 on the mic, 4.2s`.
+- It prints the named transcript to stdout, as 0.2.0 did, and the counts and time to stderr:
+  `2 voices on the call, 3 on the mic, 4.2s` (changed for 0.3.1; see Implementation Notes).
 - Update the module doc comment's usage list.
 
 ### Step 2: UI
@@ -244,7 +245,7 @@ tests. Where the build differed:
   *Person N* is now a position, a call-only meeting whose voices are e.g. `s2, s3` now shows
   *Person 1, 2* (was *Person 2, 3*).
 - **The CLI no longer prints the named transcript** after `diarize`, only counts and time, per
-  the spec. A skipped run still goes to stderr with exit 0, as before. Any arguments other than
+  the spec (reversed for 0.3.1, see below). A skipped run still goes to stderr with exit 0, as before. Any arguments other than
   one `--mic` or `--no-mic` are a usage error.
 - **UI.** The checkbox is hidden when the meeting has no mic track: an import, or the audio-tracks
   call reports no mic. It is disabled like *Separate again* and while the inline question is open.
@@ -379,6 +380,38 @@ found three more, all reproduced and fixed with a test each:
   off and one retry turns it on" (fails with the old handler).
 - **Measured:** `cargo test -p fofoca-core` 101 passed (5 ignored); clippy clean; `npm run check`
   clean; `npm test` 34 passed; build OK.
+
+### CLI output restored for 0.3.1 (2026-12-16)
+
+- **The "counts only" choice is reversed.** Step 1 had `diarize` print only `<voice counts>, Xs`
+  to stdout and treat extra arguments as a usage error. But the `fofoca-cli` commands are a
+  contract (AGENTS.md "Versions and releases"): 0.2.0 printed the named transcript to stdout and
+  `N voices on the call, Xs` to stderr, and ignored extra arguments. Changing that needs a major
+  version, so 0.3.1 restores it. stdout is the transcript again, exactly as 0.2.0 printed it
+  (`prompts::transcript_text`), and it names mic voices when the option is on. The counts line and
+  the `Note:` go to stderr (`2 voices on the call, 3 on the mic, 4.2s`). The counts keep 0.2.0's
+  literal plural for every number (`1 voices on the call`), unlike the app's report, so a parser
+  of the 0.2.0 line still matches. The privacy concern behind
+  "never text" doesn't apply here: the user runs this command on their own meeting, in their own
+  terminal. The privacy rule is about what goes into the repo and specs, and the acceptance runs
+  still report counts only.
+- **`--mic` / `--no-mic` stay** as additive flags. **Other unknown arguments are ignored again**,
+  with a `warning: ignoring unknown argument …` line on stderr. A 0.2.0 invocation with extra
+  arguments must still run in 0.3.x, and the warning means a typo such as `--mics` isn't silent.
+- **The exception: `--mic` and `--no-mic` are now reserved.** 0.2.0 ignored every extra argument,
+  these two included. So on 0.3.x, an old invocation that happened to pass `--mic` or `--no-mic`
+  now saves the mic choice, and one that passed both is a usage error. Reserving them is the
+  feature spec 025 adds, so this is accepted as the one deliberate difference from 0.2.0's
+  argument handling.
+- **Test:** the CLI has no harness that runs the binary, so the bin's unit tests cover the two pure
+  parts, with invented lines: `diarize_report` (transcript only on stdout, counts and note on
+  stderr) and `diarize_flags`.
+- **Measured** (reference laptop, release build, one real meeting read in place: 28 lines, already
+  separated, no names given; stdout counted with `wc -l` only). Plain, `--mic`, `--no-mic` and
+  `--bogus` each printed 28 lines to stdout and exited 0. stderr held only the counts line:
+  `0 voices on the call` in 0.9 s, `…, 1 on the mic` in 3.4 s, then 1.2 s and 0.8 s. `--bogus`
+  also printed its warning. Afterwards the per-line speaker keys and `separate_mic` were the same
+  as before the runs.
 
 ### Not verified yet
 
