@@ -25,6 +25,8 @@ let mic: HTMLAudioElement | null = null;
 let call: HTMLAudioElement | null = null;
 let syncTimer: ReturnType<typeof setInterval> | undefined;
 let frame = 0;
+/** When the follower was last moved (performance.now(), ms): by a corrective seek or a user seek. */
+let lastSeek = -Infinity;
 
 const master = () => call ?? mic;
 const elements = () => [call, mic].filter((e): e is HTMLAudioElement => !!e);
@@ -94,8 +96,12 @@ export async function play() {
   clearInterval(syncTimer);
   syncTimer = setInterval(() => {
     if (mic && call) {
-      const t = resync(call.currentTime, mic.currentTime);
-      if (t !== null) mic.currentTime = t;
+      const busy = call.seeking || mic.seeking || call.readyState < 3 || mic.readyState < 3;
+      const t = resync(call.currentTime, mic.currentTime, (performance.now() - lastSeek) / 1000, busy);
+      if (t !== null) {
+        mic.currentTime = t;
+        lastSeek = performance.now();
+      }
     }
   }, 250);
   const tick = () => {
@@ -123,6 +129,7 @@ export function toggle() {
 export function seek(t: number) {
   const to = clamp(t, player.duration);
   for (const e of elements()) e.currentTime = to;
+  lastSeek = performance.now(); // both just moved together: no correction right after
   player.time = to;
 }
 

@@ -4,10 +4,18 @@
 import type { Segment } from "./types";
 
 /** How far the mic element may drift from the call element (the master clock) before it's reset. */
-export const DRIFT_S = 0.08;
+export const DRIFT_S = 0.15;
+/** At most one corrective seek per this many seconds. Every seek of the follower makes WebKitGTK
+ *  re-pick which of the two elements is the desktop's "now playing" MPRIS player, unregistering one
+ *  D-Bus name and registering the other; a burst of them is what gnome-shell choked on. */
+export const RESYNC_COOLDOWN_S = 3;
 
-/** The time to set on the follower element, or null when it's close enough to the master. */
-export function resync(master: number, follower: number, tolerance = DRIFT_S): number | null {
+/** The time to set on the follower element, or null to leave it: it's close enough to the master,
+ *  either element is still seeking or buffering (`busy`, so its currentTime is stale), or the last
+ *  corrective seek was under `RESYNC_COOLDOWN_S` ago (`sinceLastSeek`, in seconds). */
+export function resync(master: number, follower: number, sinceLastSeek = Infinity, busy = false,
+  tolerance = DRIFT_S): number | null {
+  if (busy || sinceLastSeek < RESYNC_COOLDOWN_S) return null;
   return Math.abs(master - follower) > tolerance ? master : null;
 }
 

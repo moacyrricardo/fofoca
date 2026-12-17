@@ -1,13 +1,19 @@
 // Run with `npm test`: esbuild (shipped with Vite) bundles this file, Node's test runner runs it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clamp, laneBlocks, lineAt, nextRate, resync, timeAtX, wordAt, wordTimes } from "./replay";
+import { clamp, laneBlocks, lineAt, nextRate, RESYNC_COOLDOWN_S, resync, timeAtX, wordAt, wordTimes } from "./replay";
 
 test("resync only corrects drift beyond the tolerance", () => {
-  assert.equal(resync(10, 10.05), null);
-  assert.equal(resync(10, 9.93), null);
+  assert.equal(resync(10, 10.1), null);
+  assert.equal(resync(10, 9.88), null);
   assert.equal(resync(10, 10.2), 10);
   assert.equal(resync(10, 9.5), 10);
+});
+
+test("resync waits out the cooldown and a seeking or buffering element", () => {
+  assert.equal(resync(10, 9, RESYNC_COOLDOWN_S - 0.1), null); // seeked moments ago
+  assert.equal(resync(10, 9, RESYNC_COOLDOWN_S), 10);
+  assert.equal(resync(10, 9, Infinity, true), null); // currentTime is stale while seeking
 });
 
 test("speed cycles 1 → 1.25 → 1.5 → 2 → 1", () => {
