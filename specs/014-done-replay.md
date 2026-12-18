@@ -50,11 +50,34 @@ transcript timeline; imports (012) have only a call track.
   master. Every 250 ms, if `|mic.currentTime − call.currentTime| > 0.15 s`, set
   `mic.currentTime` to the master's, but never while either element is seeking or buffering
   (`seeking`, `readyState < 3`: its `currentTime` is stale) and at most once per 3 s (a user seek
-  counts). Each follower seek makes WebKitGTK re-pick which element is the desktop's MPRIS
-  "now playing" player, one D-Bus name per element. The first rule (0.08 s, no cooldown) seeked in
-  a loop under load and flapped those names, and gnome-shell's media controls got stuck at 100% CPU. Mute = `element.muted`; speed = `playbackRate` on both;
-  seek sets both. (Decoding both tracks with Web Audio would cost ~460 MB of RAM per hour of
-  meeting, so streaming elements are used instead.)
+  counts). The first rule (0.08 s, no cooldown) could seek in a loop under load. Speed =
+  `playbackRate` on both; seek sets both.
+- **Off the desktop's media controls** — the elements are `muted` and heard through Web Audio:
+  one `AudioContext`, each element through `createMediaElementSource` → a `GainNode` per track →
+  the destination. Mute = that track's gain at 0. `resume()` on play, `suspend()` on pause,
+  `close()` on unload. Why: WebKitGTK publishes every audible `<audio>` element as its own MPRIS
+  player (`org.mpris.MediaPlayer2.<app id>.Sandboxed.instance-<n>`, one D-Bus connection each)
+  and moves "now playing" between them as playback changes. Two freezes of the GNOME desktop
+  (gnome-shell's main thread at 100%, cleared only by reloading the shell's extensions) came
+  right after fo-foca's two players registered and re-registered second by second, while a
+  meeting was played and its transcript scrolled. fo-foca has its own player bar, so it
+  registers nothing.
+  - Measured on WebKitGTK 2.52, in a sealed harness: a private D-Bus session, a Broadway display,
+    no audio server, polling `busctl --user list`.
+    - The built UI's real player (`#replay`: play, mute, pause/resume, skip): 0 of 99 polls had
+      an MPRIS name. The previous player: 77 of 96.
+    - Plain elements: the name appears at play and stays through follower seeks. A pause/resume
+      flips it between the two elements' names.
+    - Unmuted elements routed through Web Audio still register after a pause/resume. Muted ones
+      never do, and an `AnalyserNode` shows their sound at full level.
+    - The `MediaSession` web feature off (WebKitSettings feature API) and an untitled page did
+      not stop the registration.
+  - The media server is another origin, so the elements are `crossOrigin = "anonymous"` and audio
+    responses carry `Access-Control-Allow-Origin` for the app's page origins only
+    (`tauri://localhost`, dev `http://localhost:1420`; wry's scheme sends that origin, measured).
+    Without it the elements fail with a CORS error. No preflight was seen: `Range` GETs only.
+  - Streaming is kept: no decoding into buffers (that would cost ~460 MB of RAM per hour of
+    meeting).
 - **State** in `app/src/lib/player.svelte.ts` (meeting id, time, playing, rate, muted, follow) so
   the Transcript tab, the mini player and time chips share one player. `Player.svelte` (bar + lane),
   `MiniPlayer.svelte`; `MeetingView.svelte` renders words as spans (`data-start`/`data-end`) and
@@ -76,6 +99,12 @@ transcript timeline; imports (012) have only a call track.
 - No waveform; no per-speaker mute (only You / Call tracks exist as audio).
 - Playing while recording another meeting isn't blocked (it only uses the speakers, not the GPU).
 - Word highlight drifts within long lines while word timings are interpolated.
+- The Web Audio route (no MPRIS) was measured only in the sealed WebKitGTK 2.52 harness, with the
+  built UI on the fake backend and no audio server. Still to check on the reference laptop: the
+  packaged app plays a real meeting audibly (CORS from `tauri://localhost` to the media server),
+  mute/2×/seek sound right, and `busctl --user list` shows no fo-foca `org.mpris` name while
+  playing and scrolling. Why gnome-shell stayed stuck after fo-foca was killed is a shell-side
+  question this doesn't answer.
 
 ## Implementation Notes
 
