@@ -6,6 +6,10 @@
 //! files of a real meeting folder (resolved through [`Store::audio_tracks`]). `Range` requests are
 //! honoured so the player can seek without reading the whole file.
 //!
+//! The player routes the audio through Web Audio (so WebKitGTK doesn't publish each element as a
+//! desktop MPRIS player), which needs CORS: audio responses carry `Access-Control-Allow-Origin`
+//! for the app's own page origins ([`APP_ORIGINS`]) and nothing else.
+//!
 //! Spec 027 adds the meeting's screenshots: `/<token>/<meeting>/shot/<item id>/<sha256>` is the
 //! item with that stable id in its `screenshots.json`, as long as its listed fingerprint is still
 //! that sha256. Ids are never reused and a replaced file gets a new fingerprint, so an old URL
@@ -21,6 +25,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::store::Store;
+
+/// Origins of the app's page: the built app (Tauri's custom scheme on Linux) and `cargo tauri dev`.
+pub const APP_ORIGINS: [&str; 2] = ["tauri://localhost", "http://localhost:1420"];
 
 pub struct MediaServer {
     port: u16,
@@ -77,7 +84,7 @@ fn handle(stream: TcpStream, store: &Store, token: &str) -> std::io::Result<()> 
     reader.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let mut range = None;
+    let (mut range, mut origin) = (None, None);
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h.trim().is_empty() {
@@ -86,6 +93,8 @@ fn handle(stream: TcpStream, store: &Store, token: &str) -> std::io::Result<()> 
         if let Some((k, v)) = h.split_once(':') {
             if k.trim().eq_ignore_ascii_case("range") {
                 range = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("origin") {
+                origin = Some(v.trim().to_string());
             }
         }
     }
@@ -124,6 +133,9 @@ fn handle(stream: TcpStream, store: &Store, token: &str) -> std::io::Result<()> 
     );
     if code.starts_with("206") {
         head += &format!("Content-Range: bytes {start}-{end}/{len}\r\n");
+    }
+    if let Some(o) = origin.filter(|o| APP_ORIGINS.contains(&o.as_str())) {
+        head += &format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n");
     }
     head += "\r\n";
     out.write_all(head.as_bytes())?;
@@ -280,6 +292,11 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn allow_origin(url: &str, origin: &str) -> Option<String> {
+        let res = reqwest::blocking::Client::new().get(url).header("Origin", origin).send().unwrap();
+        res.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string())
+    }
+
     fn get(url: &str, range: Option<&str>) -> (u16, Option<String>, Vec<u8>) {
         let client = reqwest::blocking::Client::new();
         let mut req = client.get(url);
@@ -305,6 +322,10 @@ mod tests {
         let (code, cr, part) = get(&server.url(&meta.id, "call"), Some("bytes=100-199"));
         assert_eq!((code, cr.as_deref(), &part[..]), (206, Some("bytes 100-199/1000"), &body[100..200]));
         assert_eq!(get(&server.url(&meta.id, "call"), Some("bytes=2000-")).0, 416);
+
+        // CORS for Web Audio: the app's own origins only
+        assert_eq!(allow_origin(&server.url(&meta.id, "call"), "tauri://localhost").as_deref(), Some("tauri://localhost"));
+        assert_eq!(allow_origin(&server.url(&meta.id, "call"), "https://example.com"), None);
 
         // missing track, wrong token, other files, path tricks
         assert_eq!(get(&server.url(&meta.id, "mic"), None).0, 404);

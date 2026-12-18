@@ -1,6 +1,15 @@
 // Replay (spec 014): one player shared by the Transcript tab, the mini player and the time chips.
 // Two streaming <audio> elements (mic + call) play together; the call element is the master clock
 // and the mic element is nudged back whenever it drifts.
+//
+// The elements are muted and their sound is taken through Web Audio (one AudioContext, a gain per
+// track, which is also how a track is muted). WebKitGTK publishes every audible <audio> element
+// as its own MPRIS player on the session bus and re-picks the "now playing" one as playback
+// changes. gnome-shell's media controls got stuck on that churn and froze the desktop, and fo-foca
+// has its own player bar. Muted elements are never "now playing", and the context isn't either.
+// Measured on WebKitGTK 2.52: no MPRIS name through play, seeks and pause/resume, and the tracks
+// are still heard. The audio comes from the loopback media server, another origin, so the
+// elements are CORS-mode (`crossOrigin`); the server allows the app's origin.
 
 import { clamp, nextRate, resync } from "./replay";
 
@@ -23,6 +32,8 @@ export const player = $state({
 
 let mic: HTMLAudioElement | null = null;
 let call: HTMLAudioElement | null = null;
+let ctx: AudioContext | null = null;
+const gains: { mic: GainNode | null; call: GainNode | null } = { mic: null, call: null };
 let syncTimer: ReturnType<typeof setInterval> | undefined;
 let frame = 0;
 /** When the follower was last moved (performance.now(), ms): by a corrective seek or a user seek. */
@@ -33,6 +44,8 @@ const elements = () => [call, mic].filter((e): e is HTMLAudioElement => !!e);
 
 function element(url: string): HTMLAudioElement {
   const a = new Audio();
+  a.crossOrigin = "anonymous"; // Web Audio reads a cross-origin track only with CORS
+  a.muted = true; // heard through Web Audio instead: see the top of this file
   a.preload = "metadata";
   a.src = url;
   a.onerror = () => {
@@ -40,6 +53,13 @@ function element(url: string): HTMLAudioElement {
     pause();
   };
   return a;
+}
+
+/** Take an element's sound through the context; the returned gain is the track's mute. */
+function route(c: AudioContext, e: HTMLAudioElement): GainNode {
+  const g = c.createGain();
+  c.createMediaElementSource(e).connect(g).connect(c.destination);
+  return g;
 }
 
 /** Load a meeting's tracks (no-op when they're already loaded). `fallback` is the duration to show
@@ -54,6 +74,9 @@ export function load(meetingId: string, urls: TrackUrls, fallback: number) {
   player.duration = fallback;
   mic = urls.mic ? element(urls.mic) : null;
   call = urls.call ? element(urls.call) : null;
+  ctx = new AudioContext();
+  gains.mic = mic ? route(ctx, mic) : null;
+  gains.call = call ? route(ctx, call) : null;
   const m = master()!;
   m.onloadedmetadata = () => {
     if (Number.isFinite(m.duration) && m.duration > 0) player.duration = m.duration;
@@ -73,6 +96,8 @@ export function unload() {
     e.removeAttribute("src");
     e.load();
   }
+  void ctx?.close();
+  ctx = gains.mic = gains.call = null;
   mic = call = null;
   player.meetingId = null;
   player.hasMic = player.hasCall = false;
@@ -86,6 +111,7 @@ export async function play() {
   if (player.time >= player.duration - 0.05) seek(0);
   player.error = null;
   try {
+    await ctx?.resume();
     await Promise.all(elements().map((e) => e.play()));
   } catch (e) {
     player.error = String(e);
@@ -114,6 +140,7 @@ export async function play() {
 
 export function pause() {
   for (const e of elements()) e.pause();
+  void ctx?.suspend(); // no idle output stream while paused
   player.playing = false;
   clearInterval(syncTimer);
   cancelAnimationFrame(frame);
@@ -141,8 +168,8 @@ export function cycleRate() {
 }
 
 function applyMute() {
-  if (mic) mic.muted = player.muted.you;
-  if (call) call.muted = player.muted.call;
+  if (gains.mic) gains.mic.gain.value = player.muted.you ? 0 : 1;
+  if (gains.call) gains.call.gain.value = player.muted.call ? 0 : 1;
 }
 
 export function setMuted(track: "you" | "call", muted: boolean) {
