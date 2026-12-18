@@ -55,7 +55,11 @@ transcript timeline; imports (012) have only a call track.
 - **Off the desktop's media controls** — the elements are `muted` and heard through Web Audio:
   one `AudioContext`, each element through `createMediaElementSource` → a `GainNode` per track →
   the destination. Mute = that track's gain at 0. `resume()` on play, `suspend()` on pause,
-  `close()` on unload. Why: WebKitGTK publishes every audible `<audio>` element as its own MPRIS
+  `close()` on unload. Play waits on `resume()` and then the elements' `play()`, so each play
+  is a numbered request (`lib/playback.ts`). Pause, unload and any later play invalidate older
+  ones. A request plays only the context and tracks captured when it began, and it re-checks
+  ownership after each await and on failure. One overtaken while waiting does nothing: it doesn't
+  start another meeting's track, set the player playing or show its error. Why: WebKitGTK publishes every audible `<audio>` element as its own MPRIS
   player (`org.mpris.MediaPlayer2.<app id>.Sandboxed.instance-<n>`, one D-Bus connection each)
   and moves "now playing" between them as playback changes. Two freezes of the GNOME desktop
   (gnome-shell's main thread at 100%, cleared only by reloading the shell's extensions) came

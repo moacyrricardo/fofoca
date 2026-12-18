@@ -11,6 +11,7 @@
 // are still heard. The audio comes from the loopback media server, another origin, so the
 // elements are CORS-mode (`crossOrigin`); the server allows the app's origin.
 
+import { startTracks, Requests } from "./playback";
 import { clamp, nextRate, resync } from "./replay";
 
 export interface TrackUrls { mic: string | null; call: string | null }
@@ -33,6 +34,8 @@ export const player = $state({
 let mic: HTMLAudioElement | null = null;
 let call: HTMLAudioElement | null = null;
 let ctx: AudioContext | null = null;
+/** Play requests: pause, unload and a later play invalidate older ones (see lib/playback.ts). */
+const requests = new Requests();
 const gains: { mic: GainNode | null; call: GainNode | null } = { mic: null, call: null };
 let syncTimer: ReturnType<typeof setInterval> | undefined;
 let frame = 0;
@@ -110,11 +113,11 @@ export async function play() {
   if (!m) return;
   if (player.time >= player.duration - 0.05) seek(0);
   player.error = null;
-  try {
-    await ctx?.resume();
-    await Promise.all(elements().map((e) => e.play()));
-  } catch (e) {
-    player.error = String(e);
+  const id = requests.start();
+  const outcome = await startTracks(ctx, elements(), () => requests.isCurrent(id));
+  if (outcome.kind === "stale") return; // paused, left or replaced while waiting
+  if (outcome.kind === "failed") {
+    player.error = String(outcome.error);
     pause();
     return;
   }
@@ -139,6 +142,7 @@ export async function play() {
 }
 
 export function pause() {
+  requests.cancel(); // a play still waiting on resume() or play() must not start afterwards
   for (const e of elements()) e.pause();
   void ctx?.suspend(); // no idle output stream while paused
   player.playing = false;
