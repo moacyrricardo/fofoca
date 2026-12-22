@@ -229,8 +229,14 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
     master, and the mic joins at 18; nothing playable is skipped. A pause is the case where both
     gaps end together, so it's skipped whole and isn't replayed as silence.
 - **Re-sync:** runs after the crossing check, in the same step, so it never acts on a gap that was
-  crossed and not yet handled. `resync(target, follower.currentTime)` with
-  `target = followerMap.toFile(player.time)`, same 0.08 s tolerance. When the follower is in a gap
+  crossed and not yet handled. It keeps 014's safeguards and only changes the target:
+  `resync(target, follower.currentTime, sinceLastSeek, busy)` with
+  `target = followerMap.toFile(player.time)`, so no corrective seek while either element is
+  seeking or buffering, at most one per 3 s (a user seek counts), and only past the 0.15 s running
+  threshold (`DRIFT_S`). Two other numbers stay distinct from it: **0.08 s** is how close the
+  map's targets must be (Acceptance), and the gap-edge handover's "no seek within 0.08 s". The
+  **handover** is not a correction: it runs at the edge whatever the cooldown, since waiting would
+  skip speech, and it counts as a seek for the cooldown. When the follower is in a gap
   (`null`), it's paused, which plays silence. It resumes at the mapped position once meeting time
   leaves the gap.
 - **Pure logic in `lib/replay.ts`:** `crossedGap(map, prevFile, nowFile)` returns the gap whose edge
@@ -312,6 +318,10 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
     than one tick through 10–15 s; at 15.0 the call resumes at its edge (file 10.0) and is master
     again;
   - `crossedGap` at an edge exactly on a tick, and with no gap crossed;
+  - **re-sync safeguards with a mapped target:** a 0.2 s error while either element is busy gives
+    no seek; a 0.2 s error 1 s after a seek (user or handover) gives none, and the same error after
+    3 s does; a 0.1 s error gives none; an **edge transfer** 1 s after a user seek still happens
+    at the edge, and the next correction waits 3 s from it;
   - the follower's target and pause inside a gap;
   - jumping over a pause where both tracks are in a gap;
   - **overlapping gaps, both end orders:** call missing [10, 15) and mic missing [12, 18): the
@@ -422,3 +432,9 @@ Re-review of #27 at `c9d2a47` (2026-12-16):
 - **S5 (overlapping gaps):** when both tracks are in a gap, the player skips only the shared part,
   to the earlier gap end, and the track available there takes the clock. Tests cover both end
   orders. §3, §6.
+
+Re-review of #27 at `a7e6f07` (2026-12-22):
+- **S6 (replay safeguards on main):** re-sync keeps 014's busy check, 3 s cooldown and 0.15 s
+  running threshold, with only the target mapped; the 0.08 s map target and the gap-edge handover
+  stay distinct, and the handover runs at the edge and counts as a seek. Tests for busy, a recent
+  seek and an edge transfer. §3, §6.
