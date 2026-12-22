@@ -80,6 +80,7 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
    - speaker turns (003/022/025);
    - replay's re-sync, seeking and transcript highlight (014);
    - export (023);
+   - screenshot placement (027);
    - the live path (now, and 018/019 later).
 6. **Without `timing.json`, the map is the identity.** This covers meetings recorded before this
    spec and imports, so they behave exactly as today.
@@ -253,6 +254,13 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   already in meeting time. The exported WAVs are untouched, so in a meeting with lost samples an
   exported WAV's positions differ from the transcript's times. The export's README line says so.
 - **Imports (012):** one track and no `timing.json`, so the identity map, unchanged.
+- **Screenshots (027):** 027 delegates wall → meeting conversion to 021
+  (`screenshots::meeting_time`). With `timing.json`, a picture's meeting time is its wall time
+  minus `t0`, **without** subtracting pauses, since meeting time includes them, and the bounds are
+  the full timeline (0 to the last anchor's meeting time, plus 027's margins before and after),
+  not `duration_s`. A picture taken inside a pause stays excluded. Without `timing.json` (legacy
+  meetings), today's body is unchanged: pauses subtracted, clamped to `duration_s`. The panel
+  (`MeetingView`) and the export (`export.rs`) read `at_s` and need no change.
 
 ### 5. Diagnostics (CLI)
 
@@ -306,6 +314,10 @@ doesn't depend on the files' sample positions fixes sync whatever the cause.
   without the pauses. Replay's targets put both tracks within 0.08 s of each other, except inside
   the mic's drops, where the mic is paused.
 - **`timing.json`:** round-trip; a missing file gives identity maps.
+- **Screenshots across a pause:** a meeting with a pause from 60 to 90 s and `timing.json`. A
+  picture at 125 s gets `at_s` 125 (not 95), next to the line at 125 s both in the panel's
+  placement and in the export; a picture at 70 s is excluded; the same meeting without
+  `timing.json` still gives 95.
 - **Join:** two tracks where the mic lost 5 s at minute 1. After mapping, `merge_tracks` orders
   You/Call lines by real time; before mapping, the same input misorders them. Also: speaker turns
   mapped through the call map land on the right lines.
@@ -438,3 +450,6 @@ Re-review of #27 at `a7e6f07` (2026-12-22):
   running threshold, with only the target mapped; the 0.08 s map target and the gap-edge handover
   stay distinct, and the handover runs at the edge and counts as a seek. Tests for busy, a recent
   seek and an edge transfer. §3, §6.
+- **S7 (screenshots):** with `timing.json`, screenshot placement is wall time minus `t0` over the
+  full timeline, without subtracting pauses; in-pause pictures stay excluded, legacy meetings keep
+  today's rule. Tests for the panel and the export across a pause. §4, §6.
