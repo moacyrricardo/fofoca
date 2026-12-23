@@ -20,8 +20,9 @@ next meeting has to wait for that chain to finish.
 - **One recording slot.** `start_recording` (`app/src-tauri/src/lib.rs`) refuses with "a recording
   is already running" while `state.session` is set.
 - **The slot is held through the whole after-call chain.** After Stop, the session's thread runs
-  the per-track transcript (020), speaker separation (003/022), the final notes (005) and
-  retention (011), and frees the slot only when it emits `Finished` (`session.rs`). Back-to-back
+  the screenshot scan (027), the per-track transcript (020), speaker separation (003/022; the
+  mic track too when the meeting asks for it, 025), the final notes (005) and retention (011),
+  and frees the slot only when it emits `Finished` (`session.rs`). Back-to-back
   meetings: pressing Record is **refused** while the previous meeting is still being processed.
   The only way out is to wait, or to quit and lose the in-flight processing.
 - **The other queue is narrow.** `jobs.rs` runs `Import` and `Retranscribe` jobs first in, first
@@ -284,11 +285,29 @@ comes from the user's setup**, never from code.
   scheduler reads the mapping from one function (`resources_for(step, cfg)`), so that spec changes
   one place.
 
-### When 025 and 027 land
+### 025 and 027 in the graph
 
-They aren't on `main` yet. Whichever of the three merges second adds the steps: 025's mic
-diarization (`diarize_mic`, needs `mic.wav`, cpu heavy; `speakers` then also needs it) and 027's
-stop scan (`screenshots_scan`, disk). Each is one row in D3's table and one `resources_for` arm.
+Both landed on `main` before this spec was built, so it takes in their after-call work:
+
+- **025's mic separation is part of `diarize`.** `diarize` separates the call track and, when the
+  meeting asks for it (`separate_mic`), the mic track too, each on its own. It writes both turn
+  sets to its run's turns file. A separate `diarize_mic` step would buy nothing, because the
+  heavy CPU slot runs one step at a time. `speakers` puts both on the lines (025's `assign`) and
+  publishes in 025's order: the mic choice first when it turns it off, then the transcript, then
+  the speaker list. 025's fallback stays: when the mic is asked for but its audio is gone, the
+  call is still separated, the mic is turned off, and the step's message says why. The
+  resource is unchanged: `diarize` → cpu (heavy), for one track or two.
+- **Manual speaker runs hold the meeting.** 025's `Jobs::hold` becomes `Scheduler::hold`: the
+  Speakers tab's re-run and its mic switch hold the meeting while they run. A held meeting
+  takes no graph, and a meeting with a graph can't be held, so two runs never write over each
+  other.
+- **027's stop scan is a disk step, `screenshots`.** It is added to the after-call graph (not to
+  re-runs or imports) when screenshots are on at Stop. It needs no step and runs right after
+  `Finished`, so Stop no longer waits for it. The scan reads the setting again when it runs
+  (027 D5). The Stop write also sets `ended_at` and closes a pause left open, at Stop's press
+  time (027 D4). The recording lock is released right after that write and before the scan
+  (027 D17). A scan error is a notice, as it was in the session: the step is done, and it
+  holds neither retention nor `processed`. The scan on opening a meeting is unchanged.
 
 ## Implementation
 
