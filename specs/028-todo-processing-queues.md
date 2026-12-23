@@ -197,9 +197,10 @@ comes from the user's setup**, never from code.
     `meta.json`, raised by each new graph). A step started for graph *n* records its outcome only
     if *n* is still the current graph and the step is still queued. Otherwise its outcome is
     discarded, and nothing on disk changes. An output that later steps read (`diarize`'s turns)
-    is written under the run's number (`turns.<n>.json`) and becomes `turns.json` in the
-    outcome's own write. A dropped or replaced run therefore leaves the results that were
-    published before it, and its leftover file is removed.
+    is written under the run's number (`turns.<n>.json`). It becomes `turns.json` only in the
+    write that records that run's `speakers` outcome, and `speakers` runs only after `merge`
+    has succeeded. So a dropped or replaced run leaves the published turns as they were, even
+    when its `diarize` finished before the drop, and its leftover file is removed.
   - **A dropped run is let go once it has stopped.** When a re-run stops, its waiting and failed
     steps are dropped with it, and a running step (diarization next to the GPU transcript) is
     cancelled. It is never put back in a queue, re-run after a recording, or offered for Retry.
