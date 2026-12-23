@@ -509,7 +509,8 @@ fn record(cfg: Config, store: Store, args: &[String]) -> Result<()> {
     // can't be read then can't say matching is still on, so nothing is scanned.
     let initial = cfg.screenshots.clone();
     let shots: fofoca_core::screenshots::SettingsSource = Arc::new(move || Config::load_or_create().map(|c| c.screenshots).unwrap_or_else(|_| fofoca_core::config::ScreenshotsConfig { enabled: false, ..initial.clone() }));
-    let cfg_after = cfg.clone();
+    let mut cfg_after = cfg.clone();
+    let shots_after = shots.clone();
     let session = Session::start(cfg, store.clone(), &StartInfo { title, labels, ..Default::default() }, sink, shots)?;
     let t0 = Instant::now();
     let mut asked = false;
@@ -534,6 +535,8 @@ fn record(cfg: Config, store: Store, args: &[String]) -> Result<()> {
     }
     // Spec 028: the app's scheduler runs these in the background; here they run inline, as before.
     let progress = |step: pipeline::Step, p: f64| eprint!("\r{:<13} {:3.0}%   ", step.id(), p * 100.0);
+    // The stop scan (the `screenshots` step) reads the setting as it is now (spec 027 D5).
+    cfg_after.screenshots = shots_after();
     pipeline::run_queued(&store, &cfg_after, &id, &pipeline::Models::new(), &progress, &mut |step, outcome| {
         eprintln!();
         match outcome {

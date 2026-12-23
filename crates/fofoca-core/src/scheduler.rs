@@ -31,7 +31,7 @@ impl Queue {
             Step::TrackCall | Step::TrackYou => Queue::Asr,
             Step::Notes => Queue::Llm,
             Step::Diarize => Queue::Diarize,
-            Step::Convert | Step::Merge | Step::Speakers | Step::Retention => Queue::Disk,
+            Step::Convert | Step::Screenshots | Step::Merge | Step::Speakers | Step::Retention => Queue::Disk,
         }
     }
     fn serial(self) -> bool {
@@ -86,7 +86,7 @@ pub fn resources_for(step: Step, cfg: &Config) -> Need {
         Step::Notes => on(cfg.workflow.notes_device, Model::Llm),
         Step::Diarize | Step::Convert => Need::Cpu,
         Step::Merge | Step::Speakers => Need::Light,
-        Step::Retention => Need::Disk,
+        Step::Screenshots | Step::Retention => Need::Disk,
     }
 }
 
@@ -873,6 +873,11 @@ mod tests {
         assert!(!allowed_while_live(Need::Gpu(Model::Whisper), &live, Layout::GpuBoth));
         assert!(allowed_while_live(Need::Gpu(Model::Llm), &live, Layout::GpuBoth));
         assert!(!allowed_while_live(Need::Cpu, &LiveLane::default(), Layout::Cpu));
+        // spec 027's stop scan is disk work: it runs during the next recording too
+        let shots = ready("m", "t", Class::AfterCall, &[Screenshots, Diarize]);
+        let live = LiveLane::from_config(&c);
+        assert_eq!(started(&next(&shots, &Busy::default(), Some(&live), &c)), [("m", Screenshots)]);
+        assert_eq!(resources_for(Screenshots, &c), Need::Disk);
     }
 
     #[test]

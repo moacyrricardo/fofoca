@@ -100,19 +100,19 @@ export function onProcessing(cb: (e: ProcessingEvent) => void): () => void {
   return () => procListeners.splice(procListeners.indexOf(cb), 1);
 }
 const NEEDS: Record<StepId, StepId[]> = {
-  convert: [], track_call: ["convert"], track_you: ["convert"], diarize: ["convert"], merge: ["convert", "track_call", "track_you"],
+  convert: [], screenshots: [], track_call: ["convert"], track_you: ["convert"], diarize: ["convert"], merge: ["convert", "track_call", "track_you"],
   speakers: ["convert", "track_call", "track_you", "merge", "diarize"], notes: ["convert", "track_call", "track_you", "merge", "diarize", "speakers"],
-  retention: ["convert", "track_call", "track_you", "merge", "diarize", "speakers", "notes"],
+  retention: ["convert", "screenshots", "track_call", "track_you", "merge", "diarize", "speakers", "notes"],
 };
 /** Ticks (400 ms) each step takes in the preview. */
-const TICKS: Record<StepId, number> = { convert: 4, track_call: 12, track_you: 8, merge: 1, diarize: 10, speakers: 1, notes: 10, retention: 1 };
+const TICKS: Record<StepId, number> = { convert: 4, screenshots: 1, track_call: 12, track_you: 8, merge: 1, diarize: 10, speakers: 1, notes: 10, retention: 1 };
 let failNotes = false;
-const ORDER: StepId[] = ["convert", "track_call", "track_you", "merge", "diarize", "speakers", "notes", "retention"];
+const ORDER: StepId[] = ["convert", "screenshots", "track_call", "track_you", "merge", "diarize", "speakers", "notes", "retention"];
 function resourceOf(id: StepId): StepView["resource"] {
   const w = config.config.workflow!;
   if (id === "track_call" || id === "track_you") return w.layout === "cpu" || w.layout === "gpu_summary" ? "cpu" : "gpu";
   if (id === "notes") return w.notes_device;
-  if (id === "retention") return "disk";
+  if (id === "retention" || id === "screenshots") return "disk";
   return "cpu";
 }
 const heavy = (s: FakeStep) => s.resource === "cpu" && !["merge", "speakers"].includes(s.id);
@@ -120,6 +120,8 @@ function graph(kind: "after" | "import" | "rerun", summarize = true): StepId[] {
   const w = config.config.workflow!;
   const ids: StepId[] = [];
   if (kind === "import") ids.push("convert");
+  // Spec 027's stop scan, after a recording with screenshots on.
+  if (kind === "after" && shotSettings.enabled) ids.push("screenshots");
   if (kind !== "after" || !w.live_transcript || w.transcript_after) ids.push("track_call", ...(kind === "import" ? [] : ["track_you" as const]), "merge");
   if (w.speakers_after) ids.push("diarize", "speakers");
   if (w.notes_after && summarize) ids.push("notes");

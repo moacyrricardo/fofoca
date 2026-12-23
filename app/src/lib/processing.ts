@@ -5,10 +5,11 @@ import type { ProcessingEvent, StepState, StepView } from "./types";
 
 export const STEP_INFO: Record<string, { title: string; detail: string }> = {
   convert: { title: "Convert the file", detail: "to the audio fo-foca transcribes" },
+  screenshots: { title: "Match the screenshots", detail: "taken during the call" },
   track_call: { title: "Transcribe the call track", detail: "everyone on the call · Whisper" },
   track_you: { title: "Transcribe your mic track", detail: "you · Whisper" },
   merge: { title: "Merge the two tracks", detail: "one transcript, in time order" },
-  diarize: { title: "Separate speakers", detail: "voices on the call · runs on the processor" },
+  diarize: { title: "Separate speakers", detail: "voices on the call, and on your mic when you asked · runs on the processor" },
   speakers: { title: "Name the lines", detail: "who said each line" },
   notes: { title: "Write checked notes", detail: "summary, decisions and tasks — each checked against what was said" },
   retention: { title: "Keep or delete the audio", detail: "as set in Settings → Storage" },

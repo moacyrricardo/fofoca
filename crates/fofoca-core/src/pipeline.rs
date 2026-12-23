@@ -57,6 +57,9 @@ fn turns_file(graph: Option<u64>) -> String {
 pub enum Step {
     /// ffmpeg: an imported file → `system.wav`.
     Convert,
+    /// The stop scan of spec 027: the screenshots taken during the call are matched to the
+    /// meeting. Light file work, after-call graphs only.
+    Screenshots,
     /// Whisper on `system.wav` → `transcript.track-call.jsonl`.
     TrackCall,
     /// Whisper on `mic.wav` → `transcript.track-you.jsonl`.
@@ -74,12 +77,13 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Step; 8] = [Step::Convert, Step::TrackCall, Step::TrackYou, Step::Merge, Step::Diarize, Step::Speakers, Step::Notes, Step::Retention];
+    pub const ALL: [Step; 9] = [Step::Convert, Step::Screenshots, Step::TrackCall, Step::TrackYou, Step::Merge, Step::Diarize, Step::Speakers, Step::Notes, Step::Retention];
 
     /// The id stored in `meta.json` and shown in the UI.
     pub fn id(self) -> &'static str {
         match self {
             Step::Convert => "convert",
+            Step::Screenshots => "screenshots",
             Step::TrackCall => "track_call",
             Step::TrackYou => "track_you",
             Step::Merge => "merge",
@@ -98,12 +102,12 @@ impl Step {
     pub fn needs(self) -> &'static [Step] {
         use Step::*;
         match self {
-            Convert => &[],
+            Convert | Screenshots => &[],
             TrackCall | TrackYou | Diarize => &[Convert],
             Merge => &[Convert, TrackCall, TrackYou],
             Speakers => &[Convert, TrackCall, TrackYou, Merge, Diarize],
             Notes => &[Convert, TrackCall, TrackYou, Merge, Diarize, Speakers],
-            Retention => &[Convert, TrackCall, TrackYou, Merge, Diarize, Speakers, Notes],
+            Retention => &[Convert, Screenshots, TrackCall, TrackYou, Merge, Diarize, Speakers, Notes],
         }
     }
 }
@@ -382,6 +386,7 @@ impl StepCtx<'_> {
 pub fn run_step(store: &Store, cfg: &Config, id: &str, step: Step, ctx: &StepCtx) -> Result<Outcome> {
     match step {
         Step::Convert => convert(store, id, ctx),
+        Step::Screenshots => screenshots_step(store, cfg, id),
         Step::TrackCall => run_track(store, cfg, id, crate::model::Track::Call, ctx),
         Step::TrackYou => run_track(store, cfg, id, crate::model::Track::You, ctx),
         Step::Merge => run_merge(store, id),
@@ -502,6 +507,17 @@ fn notes_step(store: &Store, cfg: &Config, id: &str, ctx: &StepCtx) -> Result<Ou
             Ok(Outcome::Skipped("Couldn't write checked notes; wrote a plain summary instead.".into()))
         }
     }
+}
+
+/// Spec 027's stop scan, with the screenshot setting as it is now (027 D5: off, nothing is read).
+/// An error is a notice, as it was in the session: the step is done, and it holds neither
+/// retention nor `processed`. The scan on opening the meeting tries again.
+fn screenshots_step(store: &Store, cfg: &Config, id: &str) -> Result<Outcome> {
+    let settings = || cfg.screenshots.clone();
+    Ok(match crate::screenshots::scan_at_stop(store, &settings, id, chrono::Local::now().fixed_offset()) {
+        Ok(_) => Outcome::Done(None),
+        Err(e) => Outcome::Done(Some(format!("Couldn't match the screenshots: {e:#}"))),
+    })
 }
 
 fn retention_step(store: &Store, cfg: &Config, id: &str) -> Result<Outcome> {
@@ -1186,6 +1202,29 @@ mod tests {
         assert!(!store.load(&id).unwrap().meta.skipped.iter().any(|s| s == "diarize"), "the skip is reconciled");
         assert_eq!(speakers_step(&store, &id, None).unwrap(), Outcome::Done(None));
         assert_eq!(store.speakers(&id).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Spec 027 in the graph: the `screenshots` step reads the setting as it is when it runs. Off,
+    /// or with no folder to read, it is done without a notice, and it never holds retention.
+    #[test]
+    fn the_screenshot_step_follows_the_setting_and_never_fails_the_graph() {
+        let (store, root) = temp_store("shots-step");
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        queue_graph(&store, &id, &[Step::Screenshots, Step::Retention], |m| m.finished = true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let models = Models::new();
+        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
+        let mut cfg = Config::default();
+        cfg.screenshots.enabled = false;
+        assert_eq!(run_step(&store, &cfg, &id, Step::Screenshots, &ctx).unwrap(), Outcome::Done(None));
+        cfg.screenshots.enabled = true;
+        cfg.screenshots.dir = root.join("no-such-folder");
+        let outcome = run_step(&store, &cfg, &id, Step::Screenshots, &ctx).unwrap();
+        assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+        let m = record_outcome(&store, &id, Step::Screenshots, &outcome).unwrap();
+        assert_eq!(m.queued, ["retention"], "retention may run");
+        assert!(m.processed, "the scan doesn't hold processed");
         std::fs::remove_dir_all(root).unwrap();
     }
 

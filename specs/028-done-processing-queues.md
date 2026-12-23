@@ -556,6 +556,28 @@ All three landed on `main` before this spec was built, so it takes in their afte
   fresh turns. But `mark_done` left `diarize` in `skipped`, and the guard added for #53 S5 then
   refused them. `mark_done` now clears that step's skip, and the guard applies only inside a
   graph (`a_manual_speaker_run_clears_the_graphs_skip`). Neither path goes through the queue.
+### 025 and 027 in the graph (rebased onto `main`)
+`main` gained spec 025 (mic separation after the call), 027 (screenshots: a scan at Stop) and
+#60 (replay) while this was in review. The build was rebased onto it and takes their after-call
+work in, as D3's "025 and 027 in the graph" says:
+- **025.** `diarize` separates the call track and, with the meeting's `separate_mic`, the mic
+  track too. It writes `{call, mic, mic_off}` to its run's turns file. `speakers` assigns both
+  (025's `assign`) and publishes in 025's order (`publish_speakers`). The step mark is the
+  recorded outcome, or `mark_done` after a manual run. The manual `separate_speakers` returns
+  025's per-track counts and note. `Jobs::hold` became `Scheduler::hold`: the Speakers tab's
+  re-run and its mic switch hold the meeting, which then takes no graph, and a meeting with a
+  graph can't be held (`a_held_meeting_takes_no_second_run_and_no_graph_until_released`).
+- **027.** The Stop write carries `close_meeting`'s fields (`ended_at`, an open pause closed at
+  Stop's press time) with the graph. The recording lock is released right after it. The stop
+  scan is the disk step `screenshots`, queued when screenshots are on at Stop. It reads the
+  setting when it runs, so the CLI's inline run reloads it too. A scan error is a notice
+  (`stop_queues_the_screenshot_scan_when_screenshots_are_on`,
+  `the_screenshot_step_follows_the_setting_and_never_fails_the_graph`, and the planning test:
+  the scan runs during the next recording).
+- **Retention default.** `main` now defaults fresh installs to keeping audio 7 days (011). The
+  tests that exercise "delete after processing" choose it explicitly.
+- #60's player changes merged without touching the scheduler.
+
 
 ### Change division
 There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:

@@ -370,7 +370,9 @@ impl Worker {
         let duration = self.recorded_duration();
         // Stop's press time, not the worker's (spec 027 D4).
         let ended_at = self.stopped_at.clone().unwrap_or_else(|| chrono::Local::now().to_rfc3339());
-        let handoff = Handoff { duration_s: duration, ended_at: &ended_at, summarize, capture_failed, live_failed: self.live_failed };
+        // Spec 027 D5: the setting as it is at Stop decides whether the scan is queued.
+        let screenshots = (self.shots)().enabled;
+        let handoff = Handoff { duration_s: duration, ended_at: &ended_at, summarize, capture_failed, live_failed: self.live_failed, screenshots };
         match hand_off(&self.store, &self.cfg, &self.meeting.id, &handoff) {
             Ok(m) => self.meeting = m,
             // No graph was written: the meeting stays unprocessed with its audio, and its empty
@@ -382,13 +384,9 @@ impl Worker {
                 let _ = self.store.save_meta(&self.meeting);
             }
         }
-        // Finished is on disk: other meetings' scans now use its real window (027 D17).
+        // Finished is on disk: other meetings' scans now use its real window (027 D17). The stop
+        // scan itself is the graph's `screenshots` step, after `Finished` (spec 028).
         self.recording = None;
-        // Spec 027: match the screenshots taken during the call (the after-margin and later
-        // files come with the re-scan when the meeting is opened).
-        if let Err(e) = crate::screenshots::scan_at_stop(&self.store, self.shots.as_ref(), &self.meeting.id, chrono::Local::now().fixed_offset()) {
-            self.error(format!("matching screenshots: {e:#}"));
-        }
         (self.emit)(SessionEvent::Finished { meeting: self.meeting.clone() });
     }
 
@@ -790,10 +788,15 @@ struct Handoff<'a> {
     capture_failed: bool,
     /// Some speech never reached the live transcript.
     live_failed: bool,
+    /// Screenshots are on: the stop scan (spec 027) is queued as the `screenshots` step.
+    screenshots: bool,
 }
 
 fn hand_off(store: &Store, cfg: &Config, id: &str, h: &Handoff) -> Result<MeetingMeta> {
-    let steps = pipeline::after_call_graph(cfg, h.summarize);
+    let mut steps = pipeline::after_call_graph(cfg, h.summarize);
+    if h.screenshots {
+        steps.insert(0, pipeline::Step::Screenshots);
+    }
     // A per-track transcript (`merge`) replaces a live one that lost speech; without it, the gap
     // is the saved transcript and the meeting is never processed by this graph.
     let unreplaced = h.live_failed && !steps.contains(&pipeline::Step::Merge);
@@ -821,7 +824,7 @@ mod tests {
 
     /// A Stop pressed at a fixed time.
     fn stopped(duration_s: f64, summarize: bool, capture_failed: bool, live_failed: bool) -> Handoff<'static> {
-        Handoff { duration_s, ended_at: "2026-11-20T10:00:42-03:00", summarize, capture_failed, live_failed }
+        Handoff { duration_s, ended_at: "2026-11-20T10:00:42-03:00", summarize, capture_failed, live_failed, screenshots: false }
     }
 
     fn meta_at(name: &str, started: &str, pauses: Vec<Pause>) -> MeetingMeta {
@@ -1153,6 +1156,23 @@ mod tests {
             pipeline::record_outcome(&store, &id, Step::Retention, &o).unwrap();
             assert_eq!(store.dir(&id).join("system.wav").exists(), !success, "only a successful call loses its audio");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Spec 027 in the graph: with screenshots on at Stop, the stop scan is queued as the
+    /// `screenshots` step (first, it needs nothing), and the scan no longer runs in the session.
+    #[test]
+    fn stop_queues_the_screenshot_scan_when_screenshots_are_on() {
+        let root = std::env::temp_dir().join(format!("fofoca-session-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        let on = Handoff { screenshots: true, ..stopped(42.0, false, false, false) };
+        let m = hand_off(&store, &Config::default(), &id, &on).unwrap();
+        assert_eq!(m.queued.first().map(String::as_str), Some("screenshots"));
+        assert_eq!(m.ended_at.as_deref(), Some("2026-11-20T10:00:42-03:00"), "ended_at in the same write (027 D4)");
+        let off = hand_off(&store, &Config::default(), &id, &stopped(42.0, false, false, false)).unwrap();
+        assert!(!off.queued.iter().any(|s| s == "screenshots"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

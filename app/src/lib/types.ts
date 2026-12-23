@@ -44,7 +44,7 @@ export interface CalendarSettings { sources: CalendarSource[]; only_with_call_li
 export interface Upcoming { events: CalendarEvent[]; errors: string[] }
 
 /** Processing steps of a meeting (spec 028, D3), and their states. */
-export type StepId = "convert" | "track_call" | "track_you" | "merge" | "diarize" | "speakers" | "notes" | "retention";
+export type StepId = "convert" | "screenshots" | "track_call" | "track_you" | "merge" | "diarize" | "speakers" | "notes" | "retention";
 export type StepState = "waiting" | "running" | "done" | "skipped" | "failed";
 export interface StepView { id: StepId; state: StepState; progress: number; resource: "gpu" | "cpu" | "disk"; message?: string | null }
 /** Emitted on every state change of a meeting's steps (spec 028, D10). */
