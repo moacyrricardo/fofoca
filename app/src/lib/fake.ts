@@ -547,6 +547,8 @@ function fakePlan(id: string, o: ExportOptions): ExportPlan {
     ...(notes ? [{ part: "notes" as const, path: "notes.md", bytes: notes === "checked" ? 1_400 : 300 + (final?.text.length ?? 0) }] : []),
     ...(tasks ? [{ part: "tasks" as const, path: "tasks.md", bytes: 260 + tasks * 70 }] : []),
     ...(audio ? (stem ? [{ part: "audio" as const, path: `audio/${stem}.wav`, bytes: track }] : [{ part: "audio" as const, path: "audio/mic.wav", bytes: track }, { part: "audio" as const, path: "audio/call.wav", bytes: track + 4_000 }]) : []),
+    // spec 021: a recording's timing.json goes with its audio, with the README line (not imports)
+    ...(audio && !stem ? [{ part: "audio" as const, path: "audio/timing.json", bytes: 2_400 }, { part: "audio" as const, path: "audio/README.txt", bytes: 196 }] : []),
     ...shotFiles,
   ];
   const files = all.filter((f) =>
