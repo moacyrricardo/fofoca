@@ -1,5 +1,5 @@
-Status: todo
-Branch: —
+Status: doing
+Branch: moacyrricardo/spec-021-track-alignment-build
 
 # 021 — Wall-clock time as the meeting's shared timeline
 
