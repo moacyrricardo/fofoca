@@ -471,6 +471,18 @@ pub fn report(anchors: &[(f64, u64)], nominal: u32) -> Option<TrackReport> {
     })
 }
 
+/// The report as text, numbers only (`fofoca-cli timing`, `timing-probe`).
+pub fn report_text(track: &str, r: &TrackReport) -> String {
+    let mut out = format!(
+        "{track}: start {:.3} s, end {:.3} s, {} samples\n  rate {:.2} /s ({:+.4} %), residual {:.3} s, balance {:+.3} s\n  gaps {} (lost {:.3} s)\n",
+        r.start_s, r.end_s, r.samples, r.rate, r.deviation_pct, r.residual_s, r.balance_s(), r.gaps.len(), r.lost_s
+    );
+    for (at, len) in &r.gaps {
+        out.push_str(&format!("    at {at:.3} s, {len:.3} s\n"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +699,14 @@ mod tests {
         assert!(s.contains(r#""anchors":[[0.084,0],[10.09,160000]]"#), "{s}");
         assert_eq!(serde_json::from_str::<TimingFile>(&s).unwrap(), f);
         assert_eq!(f.end_s(), Some(10.09));
+    }
+
+    #[test]
+    fn report_text_is_numbers_only() {
+        let r = report(&[(0.1, 0), (60.0, 958_400), (63.0, 958_400), (120.0, 1_870_400)], R).unwrap();
+        let t = report_text("mic", &r);
+        assert!(t.starts_with("mic: start 0.100 s"), "{t}");
+        assert!(t.contains("gaps 1 (lost 3.000 s)") && t.contains("at 60.000 s, 3.000 s"), "{t}");
     }
 
     #[test]

@@ -36,6 +36,10 @@
 //!                                           screenshots matched to a meeting (spec 027): counts,
 //!                                           times, sources and choices; paths only with --json
 //! fofoca-cli calendar <list|add LINK|PATH|remove ID|upcoming [DAYS]|labels ID [LABEL…]>
+//! fofoca-cli timing <meeting-id>            per-track start offset, fitted rate, residual and gaps
+//!                                           from timing.json (spec 021); numbers only
+//! fofoca-cli timing-probe --minutes N       start both captures as a session does (audio
+//!                                           discarded), record anchors, print the same report
 //! ```
 
 use anyhow::{bail, Context, Result};
@@ -51,6 +55,43 @@ use fofoca_core::prompts::{self, mmss};
 use fofoca_core::servers::{Kind, ModelServer};
 use fofoca_core::whisper::WhisperClient;
 use fofoca_core::{Config, Session, SessionEvent, StartInfo, Store};
+
+/// Spec 021: the timing report of a stored meeting.
+fn timing(store: &Store, id: &str) -> Result<()> {
+    let t = store.timing(id)?.context("this meeting has no timing.json (recorded before spec 021, or imported)")?;
+    println!("t0 {}  sample rate {}", t.t0, t.sample_rate);
+    for (name, track) in [("mic", &t.tracks.mic), ("call", &t.tracks.call)] {
+        match track.as_ref().and_then(|a| fofoca_core::timing::report(&a.anchors, t.sample_rate)) {
+            Some(r) => print!("{}", fofoca_core::timing::report_text(name, &r)),
+            None => println!("{name}: no samples"),
+        }
+    }
+    Ok(())
+}
+
+/// Spec 021: both captures as a session starts them, audio discarded, then the report.
+fn timing_probe(args: &[String]) -> Result<()> {
+    use fofoca_core::capture::{Capture, Source};
+    let minutes: f64 = args.iter().position(|a| a == "--minutes").and_then(|i| args.get(i + 1)).context("usage: timing-probe --minutes N")?.parse()?;
+    let t0 = Instant::now();
+    let mut mic = Capture::start(Source::Microphone, t0)?;
+    let mut call = Capture::start(Source::SystemAudio, t0)?;
+    let until = Duration::from_secs_f64(minutes * 60.0);
+    while t0.elapsed() < until {
+        std::thread::sleep(Duration::from_millis(500));
+        mic.buffer.take(usize::MAX); // discarded: only the anchors are kept
+        call.buffer.take(usize::MAX);
+    }
+    mic.stop();
+    call.stop();
+    for (name, c) in [("mic", &mic), ("call", &call)] {
+        match fofoca_core::timing::report(c.buffer.clock().anchors(), SAMPLE_RATE) {
+            Some(r) => print!("{}", fofoca_core::timing::report_text(name, &r)),
+            None => println!("{name}: no samples"),
+        }
+    }
+    Ok(())
+}
 
 fn main() {
     if let Err(e) = run() {
@@ -105,6 +146,8 @@ fn run() -> Result<()> {
         Some("import") => import(&cfg, &store, &args[1..]),
         Some("export") => export(&cfg, &store, &args[1..]),
         Some("screenshots") => screenshots(&cfg, &store, &args[1..]),
+        Some("timing") => timing(&store, args.get(1).context("usage: timing <meeting-id>")?),
+        Some("timing-probe") => timing_probe(&args[1..]),
         Some("retention") => {
             let dry = args.iter().any(|a| a == "--dry-run");
             let done = fofoca_core::retention::apply(&store, &cfg.audio, chrono::Local::now().fixed_offset(), None, dry)?;
@@ -117,7 +160,8 @@ fn run() -> Result<()> {
         _ => {
             eprintln!(
                 "usage: fofoca-cli <config|transcribe|bench-latency|record|transcript|retranscribe|summarize|diarize|notes|\
-                 eval-notes|diarize-wav|diarize-mix|diarize-score|list|labels|label|import|export|screenshots|retention|calendar> …\n\
+                 eval-notes|diarize-wav|diarize-mix|diarize-score|list|labels|label|import|export|screenshots|retention|calendar|\
+                 timing|timing-probe> …\n\
                  (details at the top of src/bin/fofoca-cli.rs)"
             );
             Ok(())
