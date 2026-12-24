@@ -132,6 +132,8 @@ export function load(meetingId: string, urls: TrackUrls, fallback: number) {
   }
   for (const e of elements()) e.playbackRate = player.rate;
   applyMute();
+  // start through the clock: a track that starts late waits for its first anchor (spec 021)
+  apply(clock.seek(0, nowS()));
 }
 
 /** Stop and forget the audio (leaving the meeting page). */
