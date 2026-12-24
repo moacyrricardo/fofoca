@@ -10,6 +10,7 @@
 //!                     screenshots.json screenshots matched to the meeting and the user's choices (spec 027)
 //!                     mic.wav          microphone track
 //!                     system.wav       system-audio track
+//!                     timing.json      per-track anchors: the meeting-time map (spec 021)
 //! ```
 
 use anyhow::{Context, Result};
@@ -329,6 +330,25 @@ impl Store {
         Ok(AudioTracks { mic: file("mic.wav"), call: file("system.wav") })
     }
 
+    /// The meeting's `timing.json` (spec 021), `None` when it has none (recorded before 021, imports).
+    pub fn timing(&self, id: &str) -> Result<Option<crate::timing::TimingFile>> {
+        let path = self.dir(id).join(crate::timing::FILE);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        read_json(&path).with_context(|| format!("reading {}", path.display())).map(Some)
+    }
+
+    /// Write `timing.json` atomically.
+    pub fn save_timing(&self, id: &str, timing: &crate::timing::TimingFile) -> Result<()> {
+        write_json(&self.dir(id).join(crate::timing::FILE), timing)
+    }
+
+    /// One time map per track: from `timing.json`, or identity maps without it.
+    pub fn time_maps(&self, id: &str) -> Result<crate::timing::TrackMaps> {
+        Ok(self.timing(id)?.map_or_else(crate::timing::TrackMaps::identity, |t| t.maps()))
+    }
+
     /// The folder of a real meeting: refuses anything that isn't a plain meeting folder name.
     fn checked_dir(&self, id: &str) -> Result<PathBuf> {
         let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -569,6 +589,29 @@ mod tests {
         for bad in ["", "..", "../outside", "/etc", "a/b", "nope"] {
             assert!(store.audio_tracks(bad).is_err(), "{bad:?} must be refused");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn timing_round_trips_and_a_missing_file_gives_identity_maps() {
+        use crate::timing::{TimeMap, TimingFile, TrackAnchors, TrackMaps, Tracks};
+        let root = std::env::temp_dir().join(format!("fofoca-store-timing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        assert_eq!(store.timing(&id).unwrap(), None);
+        assert_eq!(store.time_maps(&id).unwrap(), TrackMaps::identity());
+        let t = TimingFile {
+            version: 1,
+            sample_rate: 16_000,
+            t0: "2026-12-10T14:00:00.000-03:00".into(),
+            tracks: Tracks { mic: Some(TrackAnchors { anchors: vec![(0.084, 0), (10.084, 160_000)] }), call: None },
+        };
+        store.save_timing(&id, &t).unwrap();
+        assert_eq!(store.timing(&id).unwrap(), Some(t));
+        let maps = store.time_maps(&id).unwrap();
+        assert_eq!(maps.mic, TimeMap::from_anchors(&[(0.084, 0), (10.084, 160_000)], 16_000));
+        assert!(maps.call.is_identity());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
