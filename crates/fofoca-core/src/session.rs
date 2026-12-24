@@ -71,8 +71,9 @@ pub type EventSink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 /// the meeting's times must not move with it (spec 027 D4).
 enum Command {
     Summarize,
-    Pause { at: String },
-    Resume { at: String },
+    /// `at_s`: the meeting time it was pressed (spec 021: meeting time includes pauses).
+    Pause { at: String, at_s: f64 },
+    Resume { at: String, at_s: f64 },
     Stop { summarize: bool, at: String },
     Discard,
 }
@@ -108,6 +109,10 @@ struct Shared {
     running: AtomicBool,
     /// When the current pause began, and the total of earlier pauses — the timer excludes both.
     paused: Mutex<(Option<Instant>, Duration)>,
+    /// Meeting time 0 (spec 021): taken before either capture starts.
+    t0: Instant,
+    /// Pauses in meeting time, `[from, to)`; `to` is `None` while paused.
+    pauses: Mutex<Vec<(f64, Option<f64>)>>,
 }
 
 impl Shared {
@@ -126,8 +131,11 @@ impl Session {
     pub fn start(cfg: Config, store: Store, info: &StartInfo, on_event: EventSink, shots: crate::screenshots::SettingsSource) -> Result<Session> {
         // Spec 027 D17: the meeting counts as "recording now" exactly while this lock is held.
         let (meeting, recording) = store.create_recording(info)?;
-        let mic = Capture::start(Source::Microphone)?;
-        let sys = Capture::start(Source::SystemAudio)?;
+        // Spec 021: meeting time is the monotonic clock since here, for both tracks.
+        let t0 = Instant::now();
+        let t0_wall = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+        let mic = Capture::start(Source::Microphone, t0)?;
+        let sys = Capture::start(Source::SystemAudio, t0)?;
         on_event(SessionEvent::Started { meeting: meeting.clone() });
 
         let shared = Arc::new(Shared {
@@ -135,6 +143,8 @@ impl Session {
             llm: Mutex::new(ModelState::Off),
             running: AtomicBool::new(true),
             paused: Mutex::new((None, Duration::ZERO)),
+            t0,
+            pauses: Mutex::new(Vec::new()),
         });
         let (tx, rx) = mpsc::channel();
         let stoppers = [mic.stopper(), sys.stopper()];
@@ -160,6 +170,8 @@ impl Session {
             pause_checked_at: 0,
             last_summary_at: 0.0,
             stopped_at: None,
+            t0_wall,
+            timing_saved_at: Instant::now(),
         };
         let handle = std::thread::Builder::new().name("session".into()).spawn(move || {
             worker.run(rx);
@@ -179,10 +191,12 @@ impl Session {
             }
             p.0 = Some(Instant::now());
         }
+        let at_s = self.shared.t0.elapsed().as_secs_f64();
+        self.shared.pauses.lock().unwrap().push((at_s, None));
         for b in &self.buffers {
             b.set_discard(true);
         }
-        let _ = self.tx.send(Command::Pause { at });
+        let _ = self.tx.send(Command::Pause { at, at_s });
     }
 
     pub fn resume(&self) {
@@ -192,10 +206,14 @@ impl Session {
             let Some(since) = p.0.take() else { return };
             p.1 += since.elapsed();
         }
+        let at_s = self.shared.t0.elapsed().as_secs_f64();
+        if let Some(p) = self.shared.pauses.lock().unwrap().last_mut().filter(|p| p.1.is_none()) {
+            p.1 = Some(at_s);
+        }
         for b in &self.buffers {
             b.set_discard(false);
         }
-        let _ = self.tx.send(Command::Resume { at });
+        let _ = self.tx.send(Command::Resume { at, at_s });
     }
 
     pub fn is_paused(&self) -> bool {
@@ -297,6 +315,10 @@ struct Worker {
     /// Wall-clock time Stop was pressed (carried by the command): the meeting's `ended_at`
     /// (spec 027 D4).
     stopped_at: Option<String>,
+    /// Wall-clock time of meeting time 0, RFC 3339 with ms, for `timing.json` (spec 021).
+    t0_wall: String,
+    /// When `timing.json` was last written: every ~60 s, and at stop.
+    timing_saved_at: Instant,
 }
 
 impl Worker {
@@ -322,7 +344,7 @@ impl Worker {
             (self.emit)(SessionEvent::Discarded { meeting_id: self.meeting.id.clone() });
             return;
         }
-        let duration = self.offset_s;
+        let duration = self.recorded_duration();
         let processed = self.post_ok;
         let ended_at = self.stopped_at.clone().unwrap_or_else(|| chrono::Local::now().to_rfc3339());
         match self.store.update_meta(&self.meeting.id, |m| close_meeting(m, duration, &ended_at, processed)) {
@@ -376,22 +398,20 @@ impl Worker {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     Command::Summarize => pending_summary = true,
-                    Command::Pause { at } => {
+                    Command::Pause { at, at_s } => {
                         // Capture is already discarding; what's buffered goes before the pause.
-                        let buffered = self.mic.buffer.len().max(self.sys.buffer.len());
-                        let at_s = self.offset_s + buffered as f64 / SAMPLE_RATE as f64;
                         flush = true;
                         let pause = Pause { at_s, from: at, to: None };
                         self.update_meta(|m| m.pauses.push(pause));
                         (self.emit)(SessionEvent::Paused { at_s });
                     }
-                    Command::Resume { at } => {
+                    Command::Resume { at, at_s } => {
                         self.update_meta(|m| {
                             if let Some(p) = m.pauses.last_mut().filter(|p| p.to.is_none()) {
                                 p.to = Some(at);
                             }
                         });
-                        (self.emit)(SessionEvent::Resumed { at_s: self.offset_s });
+                        (self.emit)(SessionEvent::Resumed { at_s });
                     }
                     Command::Discard => {
                         self.mic.stop();
@@ -412,6 +432,9 @@ impl Worker {
                 }
             }
 
+            if self.timing_saved_at.elapsed() >= TIMING_EVERY {
+                self.save_timing();
+            }
             let available = self.mic.buffer.len().min(self.sys.buffer.len());
             let n = if available >= chunk {
                 let (m, s) = (self.mic.buffer.peek(chunk), self.sys.buffer.peek(chunk));
@@ -460,6 +483,8 @@ impl Worker {
 
         mic_wav.finish()?;
         sys_wav.finish()?;
+        // the captures have stopped: their last reads are the last anchors
+        self.save_timing();
         if !live || self.cfg.workflow.transcript_after {
             (self.emit)(SessionEvent::Step { step: pipeline::STEP_TRACKS.into() });
             let client = self.asr.as_ref().map(|(_, client)| client);
@@ -553,6 +578,21 @@ impl Worker {
             }
             Err(e) => self.error(format!("transcription failed for {:.0}–{:.0} s: {e:#}", offset, offset + len_s)),
         }
+    }
+
+    /// Write `timing.json` from both tracks' anchors (spec 021), atomically.
+    fn save_timing(&mut self) {
+        self.timing_saved_at = Instant::now();
+        let t = timing_file(&self.t0_wall, &self.mic.buffer.clock(), &self.sys.buffer.clock());
+        if let Err(e) = self.store.save_timing(&self.meeting.id, &t) {
+            self.error(format!("saving timing.json: {e:#}"));
+        }
+    }
+
+    /// `duration_s`: recorded time, from the tracks' clocks without the pauses (spec 021).
+    fn recorded_duration(&self) -> f64 {
+        let pauses = self.shared.pauses.lock().unwrap().clone();
+        recorded_duration(&[self.mic.buffer.clock(), self.sys.buffer.clock()], &pauses).unwrap_or(self.offset_s)
     }
 
     /// Change meta.json on disk (re-read first, see `Store::update_meta`) and keep our copy.
@@ -693,6 +733,24 @@ impl Worker {
     }
 }
 
+/// How often `timing.json` is rewritten while recording, so a crash keeps most of it.
+const TIMING_EVERY: Duration = Duration::from_secs(60);
+
+/// `timing.json` from the two tracks' clocks; a track with no samples yet is left out.
+pub(crate) fn timing_file(t0: &str, mic: &crate::timing::TrackClock, call: &crate::timing::TrackClock) -> crate::timing::TimingFile {
+    use crate::timing::{TrackAnchors, Tracks};
+    let track = |c: &crate::timing::TrackClock| Some(c.live_anchors()).filter(|a| !a.is_empty()).map(|anchors| TrackAnchors { anchors });
+    crate::timing::TimingFile { version: crate::timing::VERSION, sample_rate: SAMPLE_RATE, t0: t0.into(), tracks: Tracks { mic: track(mic), call: track(call) } }
+}
+
+/// Recorded time: the meeting time of the later-ending track's last sample, minus the pauses
+/// (an open one runs to the end). `None` when neither track has a sample.
+pub(crate) fn recorded_duration(clocks: &[crate::timing::TrackClock], pauses: &[(f64, Option<f64>)]) -> Option<f64> {
+    let end = clocks.iter().filter_map(|c| c.known_until()).reduce(f64::max)?;
+    let closed: Vec<(f64, f64)> = pauses.iter().map(|&(a, b)| (a, b.unwrap_or(end))).collect();
+    Some(crate::timing::recorded_s(end, &closed))
+}
+
 pub(crate) fn tail_chars(s: &str, n: usize) -> String {
     let count = s.chars().count();
     s.chars().skip(count.saturating_sub(n)).collect()
@@ -734,6 +792,35 @@ mod tests {
         let w = |s: &str| crate::screenshots::meeting_time(&m, chrono::DateTime::parse_from_rfc3339(s).unwrap());
         assert_eq!(w("2026-12-10T14:28:00-03:00"), None, "inside the last pause: not matched");
         assert_eq!(w("2026-12-10T14:32:00-03:00").map(|p| p.place), Some(crate::screenshots::Place::After), "the after-margin starts at Stop");
+    }
+
+    #[test]
+    fn duration_is_recorded_time_and_timing_holds_both_tracks() {
+        use crate::timing::TrackClock;
+        let (mut mic, mut call) = (TrackClock::default(), TrackClock::default());
+        fn read(c: &mut [&mut TrackClock; 2], from: u32, to: u32) {
+            for i in from..=to {
+                let t = i as f64 / 10.0;
+                c[0].read(t, 1600);
+                c[1].read(t + 0.085, 1600);
+            }
+        }
+        read(&mut [&mut mic, &mut call], 1, 299);
+        // paused from 30 to 50 s: no kept reads
+        mic.pause();
+        call.pause();
+        mic.resume();
+        call.resume();
+        read(&mut [&mut mic, &mut call], 501, 600);
+        let d = recorded_duration(&[mic.clone(), call.clone()], &[(30.0, Some(50.0))]).unwrap();
+        assert!((d - 40.085).abs() < 1e-6, "{d}");
+        assert_eq!(recorded_duration(&[TrackClock::default()], &[]), None);
+        let open = recorded_duration(&[mic.clone()], &[(55.0, None)]).unwrap();
+        assert!((open - 55.0).abs() < 1e-6, "an open pause runs to the end: {open}");
+        let f = timing_file("2026-12-10T14:00:00.000-03:00", &mic, &call);
+        assert_eq!(f.tracks.mic.unwrap().anchors[0], (0.0, 0));
+        assert!((f.tracks.call.unwrap().anchors[0].0 - 0.085).abs() < 1e-9);
+        assert!(timing_file("x", &TrackClock::default(), &call).tracks.mic.is_none());
     }
 
     #[test]
