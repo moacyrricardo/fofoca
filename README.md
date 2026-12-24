@@ -118,6 +118,7 @@ Mirrors [`specs/CATALOG.md`](specs/CATALOG.md) — `done` is checked, `todo` is 
 - [x] Pause and resume a recording (010)
 - [x] Import a recording made elsewhere (012)
 - [x] Replay a meeting with its audio (011, 014)
+- [x] Mic and call kept on one timeline, so replay, the transcript and screenshots stay in sync (021)
 - [x] Settings: where each model runs (GPU / CPU / swap), model downloads (015)
 - [x] Tasks across meetings, filtered by label (016)
 - [x] Tray icon: start, stop, show / hide (017)

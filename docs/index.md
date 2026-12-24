@@ -123,6 +123,7 @@ Follows [`specs/CATALOG.md`](https://github.com/moacyrricardo/fofoca/blob/main/s
 - ✓ Pause and resume a recording (010)
 - ✓ Import a recording made elsewhere (012)
 - ✓ Replay a meeting with its audio (011, 014)
+- ✓ Mic and call kept on one timeline, so replay, the transcript and screenshots stay in sync (021)
 - ✓ Settings: where each model runs (GPU / CPU / swap), model downloads (015)
 - ✓ Tasks across meetings, filtered by label (016)
 - ✓ Tray icon: start, stop, show / hide (017)
