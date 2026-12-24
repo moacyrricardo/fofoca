@@ -550,3 +550,7 @@ backend's pause/resume `at_s` change, which belongs with the session's Pause/Res
   then remove the WAVs. Now the error stops the after-call steps (the final summary too): the
   meeting stays unprocessed, so the WAVs and the live transcript are kept, and when only the
   rename failed the anchors stay in `timing.tmp`.
+- **Legacy replay's end:** without `timing.json` the duration still came from the call, but an
+  element's end handed the clock to the other track, so a 104 s mic kept playing past a 100 s
+  call. Without anchors, the rule from before 021 is back (`endStops`): the master's end stops
+  replay. With anchors, a mapped tail still plays on.

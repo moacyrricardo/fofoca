@@ -198,6 +198,13 @@ export class ReplayClock {
   }
 }
 
+/** Whether an element reaching its end stops replay. With timing (spec 021), only once no track
+ *  has audio left, so a mapped tail plays on. Without it, the rule from before 021: the master
+ *  (the call, else the mic) ends replay at its own end, and the follower's end alone doesn't. */
+export function endStops(clock: ReplayClock, track: TrackId, timed: boolean): boolean {
+  return timed ? clock.ended(track) : track === clock.tracks()[0];
+}
+
 export const RATES = [1, 1.25, 1.5, 2];
 /** 1× → 1.25× → 1.5× → 2× → 1×. */
 export function nextRate(r: number): number {

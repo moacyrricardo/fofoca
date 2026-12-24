@@ -14,7 +14,7 @@
 // elements are CORS-mode (`crossOrigin`); the server allows the app's origin.
 
 import { startTracks, Requests } from "./playback";
-import { clamp, nextRate, ReplayClock } from "./replay";
+import { clamp, endStops, nextRate, ReplayClock } from "./replay";
 import type { ReplayAction, TrackId } from "./replay";
 import { TimeMap } from "./timemap";
 import type { TrackTiming } from "./timemap";
@@ -124,7 +124,8 @@ export function load(meetingId: string, urls: TrackUrls, fallback: number) {
   for (const [track, e] of [["call", call], ["mic", mic]] as const) {
     if (!e) continue;
     e.onended = () => {
-      if (!clock?.ended(track)) return; // the other track still has audio (e.g. a mic tail)
+      // timed: the other track may still have audio (a mic tail); legacy: the master's end ends it
+      if (!clock || !endStops(clock, track, ends.length > 0)) return;
       pause();
       player.time = player.duration;
     };
