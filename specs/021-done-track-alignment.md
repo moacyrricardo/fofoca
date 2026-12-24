@@ -1,4 +1,4 @@
-Status: doing
+Status: done
 Branch: moacyrricardo/spec-021-track-alignment-build
 
 # 021 — Wall-clock time as the meeting's shared timeline
@@ -400,6 +400,19 @@ lag is absorbed by the first anchor.
   but each line still gets one You/Call label from loudness (`audio::attribute`), until 018.
 - **Acoustic alignment** (cross-correlating the tracks on shared sound) is out of scope. It needs
   bleed between tracks, which a headphone call doesn't have.
+- **Replay in a hidden window** (found at build): with animation frames throttled, the clock steps
+  every 250 ms, so an element can play up to ~250 ms past a gap edge before it's paused and the
+  handover is that late. Within the 0.1–0.25 s accuracy above, and only while the window is hidden.
+- **A track ending inside the other's gap** (found at build): if the master element reaches its end
+  while the other track waits out a gap that ends later, replay stops there instead of resuming the
+  other track.
+- **A screenshot re-scan while still recording** (found at build) reads a `timing.json` up to 60 s
+  old, so a picture from the last minute is clamped to that end until the stop scan, which runs
+  after the final write. Using the live clock in the scan would be scope growth for a transient
+  state.
+- **The live grid's cost isn't measured** on the reference laptop: every chunk sample goes through
+  the map (two binary searches per sample, per 30 s chunk and per `pause_cut` check). It adds no
+  GPU work.
 - **Contract:** segment times keep their field names and meaning ("seconds of meeting time");
   `timing.json` is a new optional file, readable by older builds as an unknown file. This is a
   **Y** release under AGENTS.md "Versions and releases".
@@ -453,3 +466,76 @@ Re-review of #27 at `a7e6f07` (2026-12-22):
 - **S7 (screenshots):** with `timing.json`, screenshot placement is wall time minus `t0` over the
   full timeline, without subtracting pauses; in-pause pictures stay excluded, legacy meetings keep
   today's rule. Tests for the panel and the export across a pause. §4, §6.
+
+## Implementation Notes
+
+Built on `moacyrricardo/spec-021-track-alignment-build`, stacked on the spec PR (#27), as one
+commit per concern: `timing.rs` (map, anchor recorder, `timing.json`, report); capture and session
+(anchors, `t0`, `timing.json` writes, pauses in meeting time, `duration_s` as recorded time); the
+live meeting-time grid; the join and speaker turns; screenshots; export; the CLI; replay in the app;
+an ignored real-data test; and one eval fix (the fake export plan).
+
+**How the build differs from the spec**
+- **Where things live.** The live-grid helpers (`gridded`, `skip_shared_gaps`, `shared_gap_after`,
+  `chunk_end`, `taken_through`) sit in `timing.rs` next to the map; the session only calls them.
+  Cue placement is `session::place_cues`. Screenshot placement is `screenshots::meeting_time_on(meta,
+  timeline, t)` with a `Timeline { t0, end_s }` read from `timing.json`; `meeting_time(meta, t)` is
+  the legacy call.
+- **The live loop doesn't depend on the pause flush.** A chunk also ends at the first stretch both
+  tracks lack (`shared_gap_after`), and the next chunk starts past it, so a Pause the worker
+  handles late (busy with Whisper or a summary) still never puts a pause in a chunk. The flush at
+  Pause runs to the later track's last read. A track whose capture ended stops holding the grid
+  back (`TrackBuffer::ended`). Record-only drains both buffers to the WAVs as samples arrive,
+  instead of cutting chunks nobody transcribes.
+- **The replay clock is one pure `ReplayClock`** in `lib/replay.ts`. The player calls `step()` every
+  frame and every 250 ms (when frames are throttled), and applies the returned seek/pause/play
+  actions. Two choices the spec left open:
+  - A handover that needs no seek (the other element is within 0.08 s) sets `player.time` to where
+    that element really is, never below the gap's start, so time doesn't step back by the
+    in-tick overshoot.
+  - A track coming back at its gap's end is placed at `toFile(time)`, which is its edge when
+    `time` is exactly the gap's end, so time never steps backwards.
+  - An element reaching its end waits for good (a mic tail keeps playing). Replay stops when
+    neither track has audio left.
+- **`audio_tracks`** returns `timing` as `{ mic?: [[meeting_s, samples]…], call?: … }`. A
+  `timing.json` that can't be read plays like a legacy meeting.
+- **The export's README line** is a new `audio/README.txt` (the export had no README), written only
+  next to audio that has a `timing.json`. `audio/timing.json` isn't counted as a track.
+- **Pause and Resume carry their meeting time** from the moment they're pressed, so `Pause.at_s` is
+  meeting time including earlier pauses. The fake backend's pause events follow.
+- **Not changed:** the final summary's `at_s` stays `duration_s` (recorded time) in
+  `pipeline::write_notes` and `fofoca-cli summarize`. Only partial summaries show `at_s`, and those
+  are in meeting time.
+
+**What was measured** (synthetic only: `cargo test`, `npm test`)
+- In the combined case (20 min, 85 ms call lag, mic drops of 3 s and 7 s, a mic 0.13 % slow,
+  pauses of 30 s and 60 s, read times jittered 0–19 ms), every `to_meeting`/`to_file` is within
+  0.1 s of the truth.
+- The fitted rate is within 0.01 % of the true rate, and the report finds exactly the four gaps.
+- The residual is under 0.1 s and the balance within 0.3 s.
+- Replay targets are within 0.08 s outside the holes.
+- Checks at the close-out: `cargo test -p fofoca-core` gives 180 passed (7 ignored);
+  `cargo clippy --workspace --all-targets` has no warnings; `npm run check` is clean; `npm test`
+  gives 71 passed; `npm run build` passes.
+- Browser preview (fake backend, headless, muted, no playback): `#replay` seeks to 00:33 and shows
+  the 2:02 duration from the fake `timing.json`.
+
+**Not verified yet**
+- **No real recording on the reference laptop.** The Acceptance probe (`fofoca-cli timing-probe
+  --minutes 10`, 3 runs) and the real ≥ 20-minute meeting weren't run, because this build was made
+  without capturing the desktop's devices or playing audio. Not yet checked:
+  - the identity and gap checks;
+  - the rate deviation per track;
+  - the by-ear sync checks at the start, middle and end;
+  - the live grid's CPU cost.
+
+  `fofoca-cli timing <id>` and the ignored test `real_meeting_timing_matches_its_wavs`
+  (`FOFOCA_TIMING_DIR=<meeting folder>`, read in place, numbers only) are ready for that run.
+- Replay was checked only through the pure clock's tests and the preview, not with real
+  WebKitGTK playback.
+
+**Change division** (AGENTS.md "Specs and process"; there is no CONTRIBUTING.md): the
+`todo → doing` rename is its own first commit, there is one logical change per commit, each one
+compiles and was pushed as written, and paths were staged explicitly. One divergence: the fake
+backend's pause/resume `at_s` change, which belongs with the session's Pause/Resume change (commit
+2), rode in the replay commit. It's left as is, with no history rewrite.
