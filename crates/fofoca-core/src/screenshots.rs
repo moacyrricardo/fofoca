@@ -541,13 +541,40 @@ pub(crate) fn window(meta: &MeetingMeta) -> Option<Window> {
     Some(Window { start, end: start + Duration::milliseconds((meta.duration_s * 1000.0) as i64) + paused, after_margin: true })
 }
 
-/// Where wall-clock time `t` falls in the meeting (D2–D4): `None` outside the window (1 min
-/// before the start to 3 min after the end) and during a pause. Meeting time is the wall time
-/// since the start minus the pauses that ended before `t`, clamped to the duration. This is the
-/// only place screenshot times are computed; spec 021's wall → meeting map replaces its body.
+/// A recording's meeting-time timeline from its `timing.json` (spec 021): the wall-clock time of
+/// meeting time 0, and the meeting time of the last anchor (the timeline's end, pauses included).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timeline {
+    pub t0: DateTime<FixedOffset>,
+    pub end_s: f64,
+}
+
+impl Timeline {
+    pub fn of(t: &crate::timing::TimingFile) -> Option<Timeline> {
+        Some(Timeline { t0: parse(&t.t0)?, end_s: t.end_s()? })
+    }
+
+    /// The meeting's timeline, `None` without a (readable) `timing.json`.
+    pub fn load(store: &Store, id: &str) -> Option<Timeline> {
+        Timeline::of(&store.timing(id).ok()??)
+    }
+}
+
+/// [`meeting_time_on`] without a timeline: a legacy meeting.
 pub fn meeting_time(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> Option<Placement> {
+    meeting_time_on(meta, None, t)
+}
+
+/// Where wall-clock time `t` falls in the meeting (D2–D4): `None` outside the window (1 min
+/// before the start to 3 min after the end) and during a pause. This is the only place
+/// screenshot times are computed.
+/// - With the meeting's `timeline` (spec 021), meeting time is the wall time minus `t0`, pauses
+///   **not** subtracted (meeting time includes them), clamped to the full timeline.
+/// - Without one (legacy meetings), the wall time since the start minus the pauses that ended
+///   before `t`, clamped to the duration.
+pub fn meeting_time_on(meta: &MeetingMeta, timeline: Option<&Timeline>, t: DateTime<FixedOffset>) -> Option<Placement> {
     let w = window(meta)?;
-    let duration = meta.duration_s.max(0.0);
+    let duration = timeline.map_or(meta.duration_s, |tl| tl.end_s).max(0.0);
     if t < w.start - Duration::seconds(BEFORE_S) {
         return None;
     }
@@ -571,7 +598,11 @@ pub fn meeting_time(meta: &MeetingMeta, t: DateTime<FixedOffset>) -> Option<Plac
             paused += to - from;
         }
     }
-    Some(Placement { at_s: seconds(t - w.start - paused).clamp(0.0, duration), place: Place::During })
+    let at_s = match timeline {
+        Some(tl) => seconds(t - tl.t0),
+        None => seconds(t - w.start - paused),
+    };
+    Some(Placement { at_s: at_s.clamp(0.0, duration), place: Place::During })
 }
 
 /// Meetings whose screenshots are matched: finished recordings, not imports (D2).
@@ -758,14 +789,16 @@ pub fn scan(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &
 
 /// [`scan`] with the zone file names are read in.
 pub fn scan_in<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz) -> Option<Vec<Item>> {
-    scan_in_with(dir, meta, others, recording, now, tz, &std::collections::HashMap::new())
+    scan_in_with(dir, meta, others, recording, now, tz, &std::collections::HashMap::new(), None)
 }
 
 /// [`scan_in`], reusing `known` fingerprints (by `~` path) when size and mtime are unchanged, so
 /// a re-scan doesn't re-hash every picture. A file whose time or bytes can't be read right now is
 /// **skipped**, not dated by other means: it isn't added, and if it's already listed the merge
 /// keeps its row and choice as they are (D15). The folder itself failing makes the scan incomplete.
-pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz, known: &std::collections::HashMap<String, Fingerprint>) -> Option<Vec<Item>> {
+/// `timeline` is the meeting's own (spec 021), for placement.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[MeetingMeta], recording: &[String], now: &str, tz: &Tz, known: &std::collections::HashMap<String, Fingerprint>, timeline: Option<&Timeline>) -> Option<Vec<Item>> {
     let cands = candidates_of(meta, others, recording);
     let canon = std::fs::canonicalize(dir).ok()?;
     let folder = collapse_home(&canon);
@@ -777,7 +810,7 @@ pub fn scan_in_with<Tz: TimeZone>(dir: &Path, meta: &MeetingMeta, others: &[Meet
         if owner(t, &cands).map(|o| o.id.as_str()) != Some(meta.id.as_str()) {
             continue;
         }
-        let Some(p) = meeting_time(meta, t) else { continue };
+        let Some(p) = meeting_time_on(meta, timeline, t) else { continue };
         let tilde = collapse_home(&path);
         let Ok(m) = std::fs::metadata(&path) else { continue };
         let fp = match known.get(&tilde) {
@@ -977,7 +1010,8 @@ fn rescan_locked(store: &Store, cfg: &ScreenshotsConfig, meta: &MeetingMeta, exi
         };
         let recording: Vec<String> = others.iter().filter(|o| store.recording_now(o)).map(|o| o.id.clone()).collect();
         let known: std::collections::HashMap<String, Fingerprint> = existing.iter().flat_map(|l| l.items.iter()).filter_map(|i| Some((i.path.clone(), i.fingerprint.clone()?))).collect();
-        let Some(scanned) = scan_in_with(&cfg.dir, &meta, &others, &recording, &now, &Local, &known) else {
+        let timeline = Timeline::load(store, &meta.id);
+        let Some(scanned) = scan_in_with(&cfg.dir, &meta, &others, &recording, &now, &Local, &known, timeline.as_ref()) else {
             status = ScanStatus::Incomplete("Folder can't be read".into());
             return existing;
         };
@@ -1319,6 +1353,55 @@ pub(crate) mod tests {
         m3.pauses[0].to = None;
         m3.ended_at = Some("2026-12-10T14:36:00-03:00".into());
         assert_eq!(meeting_time(&m3, t("2026-12-10T14:30:00-03:00")), None);
+    }
+
+    #[test]
+    fn with_timing_a_picture_after_a_pause_keeps_the_pause_in_its_time() {
+        // paused 60–90 s; meeting time includes the pause (spec 021)
+        let pause = Pause { at_s: 60.0, from: "2026-12-10T14:01:00-03:00".into(), to: Some("2026-12-10T14:01:30-03:00".into()) };
+        let mut m = meta("m", "2026-12-10T14:00:00-03:00", 170.0, vec![pause]);
+        m.ended_at = Some("2026-12-10T14:03:20-03:00".into());
+        let tl = Timeline { t0: t("2026-12-10T14:00:00-03:00"), end_s: 200.0 };
+        let on = |s: &str| meeting_time_on(&m, Some(&tl), t(s));
+        assert_eq!(on("2026-12-10T14:02:05-03:00"), Some(Placement { at_s: 125.0, place: Place::During }), "not 95");
+        assert_eq!(on("2026-12-10T14:01:10-03:00"), None, "inside the pause");
+        assert_eq!(on("2026-12-10T14:03:15-03:00").unwrap().at_s, 195.0, "bounds are the full timeline, past duration_s");
+        assert_eq!(on("2026-12-10T14:04:00-03:00"), Some(Placement { at_s: 200.0, place: Place::After }));
+        assert_eq!(on("2026-12-10T13:59:30-03:00"), Some(Placement { at_s: 0.0, place: Place::Before }));
+        // the same meeting without timing.json: today's rule
+        assert_eq!(meeting_time(&m, t("2026-12-10T14:02:05-03:00")), Some(Placement { at_s: 95.0, place: Place::During }));
+        // the timeline comes from timing.json's t0 and last anchor
+        let file = crate::timing::TimingFile {
+            version: 1,
+            sample_rate: 16_000,
+            t0: "2026-12-10T14:00:00.000-03:00".into(),
+            tracks: crate::timing::Tracks { mic: Some(crate::timing::TrackAnchors { anchors: vec![(0.0, 0), (200.0, 2_720_000)] }), call: None },
+        };
+        assert_eq!(Timeline::of(&file), Some(tl));
+    }
+
+    #[test]
+    fn with_timing_the_scan_and_the_export_place_a_picture_next_to_its_line() {
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let dir = temp_dir("timeline");
+        write_named(&dir, "2026-12-10 14-02-05", "png");
+        write_named(&dir, "2026-12-10 14-01-10", "png"); // inside the pause
+        let pause = Pause { at_s: 60.0, from: "2026-12-10T14:01:00-03:00".into(), to: Some("2026-12-10T14:01:30-03:00".into()) };
+        let mut m = meta("m", "2026-12-10T14:00:00-03:00", 170.0, vec![pause]);
+        m.ended_at = Some("2026-12-10T14:03:20-03:00".into());
+        let tl = Timeline { t0: t("2026-12-10T14:00:00-03:00"), end_s: 200.0 };
+        let items = scan_in_with(&dir, &m, &[], &[], "now", &tz, &Default::default(), Some(&tl)).unwrap();
+        assert_eq!(items.iter().map(|i| i.at_s).collect::<Vec<_>>(), [125.0], "placed at 125, the in-pause one excluded");
+        let legacy = scan_in(&dir, &m, &[], &[], "now", &tz).unwrap();
+        assert_eq!(legacy.iter().map(|i| i.at_s).collect::<Vec<_>>(), [95.0]);
+        // the export puts it right before the line at 125 s (lines are in meeting time)
+        let line = |start: f64| crate::model::Segment { start, end: start + 2.0, text: format!("line {start}"), track: crate::model::Track::Call, words: vec![], speaker: None };
+        let meeting = crate::model::Meeting { meta: m, segments: vec![line(100.0), line(125.0), line(150.0)], summaries: vec![], speakers: Default::default(), notes: None };
+        let shots = [crate::export::ShotFile { at_s: items[0].at_s, place: items[0].place, name: "02-05.png".into() }];
+        let md = crate::export::transcript_md_with_shots(&meeting, "en", &shots);
+        let (img, l100, l125) = (md.find("02-05.png").unwrap(), md.find("line 100").unwrap(), md.find("line 125").unwrap());
+        assert!(l100 < img && img < l125, "{md}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn write_named(dir: &Path, at: &str, ext: &str) -> PathBuf {
