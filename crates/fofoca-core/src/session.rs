@@ -535,15 +535,15 @@ impl Worker {
     /// it. Each track's samples go to its WAV as they're taken. Returns the chunk's length in
     /// samples, 0 when there's nothing to cut yet.
     fn next_chunk(&mut self, chunk: usize, min_chunk: usize, stopping: bool, flush: &mut bool, mic_wav: &mut WavAppender, sys_wav: &mut WavAppender) -> Result<usize> {
-        use crate::timing::{chunk_end, gridded, shared_gap_after, skip_shared_gaps, taken_through, TimeMap, TrackView};
+        use crate::timing::{chunk_end, chunk_start, gridded, taken_through, TimeMap, TrackView};
         let rate = SAMPLE_RATE as f64;
         let (mc, sc) = (self.mic.buffer.clock(), self.sys.buffer.clock());
         let (mm, sm) = (TimeMap::from_anchors(&mc.live_anchors(), SAMPLE_RATE), TimeMap::from_anchors(&sc.live_anchors(), SAMPLE_RATE));
-        let a = skip_shared_gaps([&mm, &sm], self.grid_a);
+        let (a, limit) = chunk_start([&mm, &sm], self.grid_a, SAMPLE_RATE);
         self.grid_a = a;
         let known = [mc.known_until(), sc.known_until()];
         let ended = [self.mic.buffer.ended(), self.sys.buffer.ended()];
-        let limit = shared_gap_after([&mm, &sm], a).unwrap_or(f64::INFINITY);
+        let limit = limit.unwrap_or(f64::INFINITY);
         let span = |take_all| chunk_end(known, ended, take_all).map_or(0, |e| ((e.min(limit) - a).max(0.0) * rate).floor() as usize);
         let grid = |len: usize| {
             let peek = |buf: &TrackBuffer, map: &TimeMap, first: u64| {

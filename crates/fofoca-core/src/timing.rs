@@ -387,6 +387,19 @@ pub fn shared_gap_after(maps: [&TimeMap; 2], a: f64) -> Option<f64> {
     shared_gaps(maps).into_iter().find(|&(s, _)| s > a).map(|(s, _)| s)
 }
 
+/// Where the next chunk starts, and the shared gap that ends it. Cuts are whole samples, so a cut
+/// can stop a fraction of a sample before a shared gap; from there no whole sample fits before the
+/// gap and nothing could ever be cut. Such a cursor snaps to the gap's start and skips it.
+pub fn chunk_start(maps: [&TimeMap; 2], a: f64, rate: u32) -> (f64, Option<f64>) {
+    let mut a = skip_shared_gaps(maps, a);
+    loop {
+        match shared_gap_after(maps, a) {
+            Some(s) if (s - a) * (rate as f64) < 1.0 => a = skip_shared_gaps(maps, s),
+            limit => return (a, limit),
+        }
+    }
+}
+
 /// How far a chunk may reach: until both tracks' clocks have passed it (`known`: the meeting time
 /// of each track's last read), or a track has stopped (`ended`), when the other one decides.
 /// `take_all` (stop, pause flush) runs to the later track, the shorter one padded with zeros.
@@ -727,6 +740,22 @@ mod tests {
         let b = TimeMap::from_anchors(&[(0.0, 0), (12.0, 192_000), (18.0, 192_000), (40.0, 544_000)], R);
         assert_eq!(shared_gap_after([&a, &b], 0.0), Some(12.0));
         assert_eq!(skip_shared_gaps([&a, &b], 12.0), 15.0);
+    }
+
+    #[test]
+    fn a_cursor_a_fraction_of_a_sample_before_a_pause_skips_it() {
+        // the pause flush cut at 10.0 s; the pause starts 0.5 sample later, at 10.000031 s
+        let before_resume = [(0.0, 0), (10.000031, 160_000)];
+        let mic = TimeMap::from_anchors(&before_resume, R);
+        let call = TimeMap::from_anchors(&before_resume, R);
+        assert_eq!(chunk_start([&mic, &call], 10.0, R), (10.0, None), "no gap yet: wait");
+        // after resume (the flush was late, the resumed audio is already there)
+        let mic = TimeMap::from_anchors(&[(0.0, 0), (10.000031, 160_000), (40.0, 160_000), (50.0, 320_000)], R);
+        let call = TimeMap::from_anchors(&[(0.0, 0), (10.000045, 160_000), (40.0, 160_000), (50.0, 320_000)], R);
+        assert_eq!(chunk_start([&mic, &call], 10.0, R), (40.0, None), "snapped to the edge and skipped");
+        // a whole sample or more before the gap: cut up to it as before
+        assert_eq!(chunk_start([&mic, &call], 9.9, R), (9.9, Some(10.000045)));
+        assert_eq!(chunk_start([&mic, &call], 41.0, R), (41.0, None));
     }
 
     #[test]

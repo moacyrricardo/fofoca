@@ -539,3 +539,9 @@ an ignored real-data test; and one eval fix (the fake export plan).
 compiles and was pushed as written, and paths were staged explicitly. One divergence: the fake
 backend's pause/resume `at_s` change, which belongs with the session's Pause/Resume change (commit
 2), rode in the replay commit. It's left as is, with no history rewrite.
+
+**Review fixes on #61** (review of `fc0ca41`):
+- **Live chunks after a pause:** cuts are whole samples, so the pause flush could stop a fraction
+  of a sample before the shared gap (10.0 s against a gap at 10.000031 s). No whole sample fit
+  before the gap and live transcription stopped for the rest of the call. `timing::chunk_start`
+  snaps such a cursor to the gap's start and skips the gap.
