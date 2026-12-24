@@ -751,6 +751,26 @@ mod tests {
         assert_eq!(taken_through(&map, 3.0, 16_000, 32_000, R), 16_000);
     }
 
+    /// Acceptance on a real meeting recorded with this build (spec 021): set `FOFOCA_TIMING_DIR` to
+    /// its folder. Read in place; prints numbers only. Identity: each track's last anchor equals
+    /// its WAV's sample count. Gaps ≥ 0.25 s, balance within 0.3 s, residual under 0.1 s.
+    #[test]
+    #[ignore]
+    fn real_meeting_timing_matches_its_wavs() {
+        let dir = std::path::PathBuf::from(std::env::var("FOFOCA_TIMING_DIR").expect("FOFOCA_TIMING_DIR"));
+        let t: TimingFile = serde_json::from_slice(&std::fs::read(dir.join(FILE)).unwrap()).unwrap();
+        for (name, wav, track) in [("mic", "mic.wav", &t.tracks.mic), ("call", "system.wav", &t.tracks.call)] {
+            let Some(a) = track else { continue };
+            let r = report(&a.anchors, t.sample_rate).unwrap();
+            print!("{}", report_text(name, &r));
+            let samples = hound::WavReader::open(dir.join(wav)).unwrap().duration() as u64;
+            assert_eq!(r.samples, samples, "{name}: anchors vs WAV samples");
+            assert!(r.gaps.iter().all(|g| g.1 >= JUMP_S), "{name}: a gap under {JUMP_S} s");
+            assert!(r.balance_s().abs() <= 0.3, "{name}: balance {}", r.balance_s());
+            assert!(r.residual_s < 0.1, "{name}: residual {}", r.residual_s);
+        }
+    }
+
     // ------------------------------------------------------------ the combined case (§6)
 
     /// One synthetic track: device clock `rate` samples per meeting second, first sample at
