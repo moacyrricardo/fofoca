@@ -545,3 +545,8 @@ backend's pause/resume `at_s` change, which belongs with the session's Pause/Res
   of a sample before the shared gap (10.0 s against a gap at 10.000031 s). No whole sample fit
   before the gap and live transcription stopped for the rest of the call. `timing::chunk_start`
   snaps such a cursor to the gap's start and skips the gap.
+- **A failed final `timing.json` write:** it only logged an error, so the join and speaker turns
+  could map through a stale periodic snapshot or identity, and "delete after processing" could
+  then remove the WAVs. Now the error stops the after-call steps (the final summary too): the
+  meeting stays unprocessed, so the WAVs and the live transcript are kept, and when only the
+  rename failed the anchors stay in `timing.tmp`.

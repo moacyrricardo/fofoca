@@ -474,8 +474,10 @@ impl Worker {
 
         mic_wav.finish()?;
         sys_wav.finish()?;
-        // the captures have stopped: their last reads are the last anchors
-        self.save_timing();
+        // the captures have stopped: their last reads are the last anchors. The after-call steps
+        // map through this file, so a failed write stops them here (the meeting stays unprocessed)
+        let t = timing_file(&self.t0_wall, &self.mic.buffer.clock(), &self.sys.buffer.clock());
+        save_final_timing(&self.store, &self.meeting.id, &t)?;
         if !live || self.cfg.workflow.transcript_after {
             (self.emit)(SessionEvent::Step { step: pipeline::STEP_TRACKS.into() });
             let client = self.asr.as_ref().map(|(_, client)| client);
@@ -787,6 +789,17 @@ impl Worker {
 const TIMING_EVERY: Duration = Duration::from_secs(60);
 
 /// `timing.json` from the two tracks' clocks; a track with no samples yet is left out.
+/// The last `timing.json` write, at Stop (spec 021). The join, speaker turns and replay map
+/// through it, and without it they'd use a stale periodic snapshot or identity maps. So the error
+/// goes up: `run` keeps the meeting unprocessed, and "delete after processing" keeps the WAVs.
+/// When only the rename failed, the data stays in `timing.tmp`.
+pub(crate) fn save_final_timing(store: &Store, id: &str, t: &crate::timing::TimingFile) -> Result<()> {
+    use anyhow::Context;
+    store.save_timing(id, t).context(
+        "saving timing.json at Stop — the audio and the live transcript are kept, but the after-call steps didn't run",
+    )
+}
+
 pub(crate) fn timing_file(t0: &str, mic: &crate::timing::TrackClock, call: &crate::timing::TrackClock) -> crate::timing::TimingFile {
     use crate::timing::{TrackAnchors, Tracks};
     let track = |c: &crate::timing::TrackClock| Some(c.live_anchors()).filter(|a| !a.is_empty()).map(|anchors| TrackAnchors { anchors });
@@ -835,6 +848,49 @@ mod tests {
         m.pauses = pauses;
         let _ = std::fs::remove_dir_all(&store_dir);
         m
+    }
+
+    /// A meeting folder whose `timing.json` write fails (`timing.tmp` is a folder), with or
+    /// without an earlier periodic snapshot.
+    fn failing_timing_store(name: &str, snapshot: Option<&crate::timing::TimingFile>) -> (Store, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fofoca-final-timing-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(&dir).unwrap();
+        let m = store.create(&StartInfo::default()).unwrap();
+        if let Some(t) = snapshot {
+            store.save_timing(&m.id, t).unwrap();
+        }
+        std::fs::create_dir(store.dir(&m.id).join("timing.tmp")).unwrap();
+        (store, m.id, dir)
+    }
+
+    #[test]
+    fn a_failed_final_timing_write_is_an_error_without_a_snapshot() {
+        let (mic, call) = (crate::timing::TrackClock::default(), crate::timing::TrackClock::default());
+        let (store, id, dir) = failing_timing_store("absent", None);
+        let t = timing_file("2026-12-10T14:00:00.000-03:00", &mic, &call);
+        assert!(save_final_timing(&store, &id, &t).is_err());
+        assert!(store.timing(&id).unwrap().is_none(), "nothing to map through: the steps must not run");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_final_timing_write_is_an_error_over_a_stale_snapshot() {
+        use crate::timing::TrackClock;
+        let (mut mic, mut call) = (TrackClock::default(), TrackClock::default());
+        for c in [&mut mic, &mut call] {
+            c.read(0.1, 1600);
+        }
+        let stale = timing_file("2026-12-10T14:00:00.000-03:00", &mic, &call);
+        for c in [&mut mic, &mut call] {
+            c.read(70.0, 1600);
+        }
+        let last = timing_file("2026-12-10T14:00:00.000-03:00", &mic, &call);
+        assert_ne!(stale, last, "the final write holds the anchors after the snapshot");
+        let (store, id, dir) = failing_timing_store("stale", Some(&stale));
+        assert!(save_final_timing(&store, &id, &last).is_err());
+        assert_eq!(store.timing(&id).unwrap(), Some(stale), "only the stale snapshot is on disk: the steps must not run");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
