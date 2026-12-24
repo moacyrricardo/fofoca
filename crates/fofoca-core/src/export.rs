@@ -550,9 +550,18 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions, ver
         }
     }
     if opts.audio {
+        let has_audio = !audio.is_empty();
         for (path, src) in audio {
             let bytes = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
             out.push(Entry { file: PlannedFile { part: FilePart::Audio, path, bytes }, source: Source::File(src) });
+        }
+        // Spec 021: the time map goes with the audio. The WAVs are untouched, so where samples
+        // were lost a WAV position differs from the transcript's meeting time; the README says so.
+        let timing = store.dir(&m.meta.id).join(crate::timing::FILE);
+        if has_audio && timing.is_file() {
+            let bytes = std::fs::metadata(&timing).map(|m| m.len()).unwrap_or(0);
+            out.push(Entry { file: PlannedFile { part: FilePart::Audio, path: "audio/timing.json".into(), bytes }, source: Source::File(timing) });
+            out.push(text(FilePart::Audio, "audio/README.txt", AUDIO_README.into()));
         }
     }
     if opts.screenshots {
@@ -567,6 +576,9 @@ fn entries(store: &Store, m: &Meeting, language: &str, opts: &ExportOptions, ver
     }
     Ok((out, parts, skipped))
 }
+
+/// Next to exported audio that has a `timing.json` (spec 021).
+const AUDIO_README: &str = "The transcript's times are meeting time. timing.json maps each WAV's positions to meeting time: where a track lost samples or the recording was paused, a position in the WAV differs from the transcript's time.\n";
 
 fn name_taken(dest: &Path, name: &str) -> bool {
     dest.join(name).exists() || dest.join(format!("{name}.zip")).exists()
@@ -1130,6 +1142,23 @@ mod tests {
         assert_eq!(audio, ["audio/Gravação- cliente BH.wav"]);
         let done = plan_and_run(&f, &id, false);
         assert!(done.folder.join("audio/Gravação- cliente BH.wav").is_file());
+    }
+
+    #[test]
+    fn timing_json_goes_with_the_audio_and_the_readme_says_why() {
+        let f = Fixture::new("timing");
+        let id = f.meeting("Sincronia", true, None);
+        let plain = plan(&f.store, &f.cfg, &id, &f.opts(false)).unwrap();
+        assert!(plain.files.iter().all(|x| !x.path.ends_with("timing.json")), "no timing.json: nothing extra");
+        let t = crate::timing::TimingFile { version: 1, sample_rate: 16_000, t0: "2026-11-20T14:15:00.000-03:00".into(), tracks: Default::default() };
+        f.store.save_timing(&id, &t).unwrap();
+        let p = plan(&f.store, &f.cfg, &id, &f.opts(false)).unwrap();
+        assert_eq!(p.parts.audio_tracks, 2, "timing.json isn't a track");
+        let done = plan_and_run(&f, &id, false);
+        assert_eq!(std::fs::read(done.folder.join("audio/timing.json")).unwrap(), std::fs::read(f.store.dir(&id).join("timing.json")).unwrap());
+        assert!(std::fs::read_to_string(done.folder.join("audio/README.txt")).unwrap().contains("meeting time"));
+        let no_audio = plan(&f.store, &f.cfg, &id, &ExportOptions { audio: false, ..f.opts(false) }).unwrap();
+        assert!(no_audio.files.iter().all(|x| !x.path.starts_with("audio/")));
     }
 
     #[test]
