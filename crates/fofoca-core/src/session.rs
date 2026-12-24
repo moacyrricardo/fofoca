@@ -167,6 +167,8 @@ impl Session {
             speakers: Default::default(),
             post_ok: true,
             offset_s: 0.0,
+            grid_a: 0.0,
+            taken: [0, 0],
             pause_checked_at: 0,
             last_summary_at: 0.0,
             stopped_at: None,
@@ -306,8 +308,14 @@ struct Worker {
     post_ok: bool,
     /// Named voices once speakers are separated (spec 003).
     speakers: std::collections::BTreeMap<String, crate::model::SpeakerInfo>,
-    /// Meeting time (s) at which the next chunk starts.
+    /// Meeting time (s) the live transcript has reached; only schedules partial summaries now
+    /// (spec 021: the timeline is the tracks' maps).
     offset_s: f64,
+    /// Meeting time where the next live chunk starts (spec 021 §2).
+    grid_a: f64,
+    /// Samples taken from each track's buffer (and written to its WAV) so far: the file position
+    /// of the buffer's first sample.
+    taken: [u64; 2],
     /// Buffer length when we last looked for a pause to cut at (avoid rescanning every 100 ms).
     pause_checked_at: usize,
     /// Meeting time of the last "summary so far" (for the automatic cadence, spec 015).
@@ -435,36 +443,19 @@ impl Worker {
             if self.timing_saved_at.elapsed() >= TIMING_EVERY {
                 self.save_timing();
             }
-            let available = self.mic.buffer.len().min(self.sys.buffer.len());
-            let n = if available >= chunk {
-                let (m, s) = (self.mic.buffer.peek(chunk), self.sys.buffer.peek(chunk));
-                audio::quiet_cut(&m, &s, chunk, 3 * SAMPLE_RATE as usize)
-            } else if stopping || flush {
-                flush = false;
-                self.mic.buffer.len().max(self.sys.buffer.len())
-            } else if min_chunk > 0 && self.asr.is_some() && available >= min_chunk && available >= self.pause_checked_at + SAMPLE_RATE as usize / 2 {
-                // Whisper is idle and there's no backlog: end the chunk at the first natural
-                // pause instead of waiting for a full one (spec 010).
-                self.pause_checked_at = available;
-                let (m, s) = (self.mic.buffer.peek(available), self.sys.buffer.peek(available));
-                audio::pause_cut(&m, &s, min_chunk, chunk).unwrap_or(0)
+            let n = if live {
+                self.next_chunk(chunk, min_chunk, stopping, &mut flush, &mut mic_wav, &mut sys_wav)?
             } else {
+                // record only: nothing is mixed, every sample goes to its WAV as it comes
+                self.drain(&mut mic_wav, &mut sys_wav)?;
                 0
             };
             if n > 0 {
-                let m = self.mic.buffer.take(n);
-                let s = self.sys.buffer.take(n);
-                mic_wav.append(&m)?;
-                sys_wav.append(&s)?;
-                self.pause_checked_at = 0;
-                if live {
-                    self.transcribe_chunk(&m, &s);
-                } else {
-                    self.offset_s += m.len().max(s.len()) as f64 / SAMPLE_RATE as f64;
-                }
                 continue; // drain the backlog before anything else
             }
             if stopping {
+                // samples a map placed before the last chunk (late reads) stay in the WAV for 020
+                self.drain(&mut mic_wav, &mut sys_wav)?;
                 break;
             }
             if let Some(every) = pace.summary_every_s {
@@ -538,10 +529,81 @@ impl Worker {
         Ok(Outcome::Finished)
     }
 
-    fn transcribe_chunk(&mut self, mic: &[i16], sys: &[i16]) {
+    /// Cut the next live chunk on the meeting-time grid (spec 021 §2): a meeting-time interval
+    /// `[a, b)` that each track fills through its own map, zeros where it has a gap. `b` is chosen
+    /// as before (`quiet_cut` / `pause_cut` on the gridded audio), once both clocks have passed
+    /// it. Each track's samples go to its WAV as they're taken. Returns the chunk's length in
+    /// samples, 0 when there's nothing to cut yet.
+    fn next_chunk(&mut self, chunk: usize, min_chunk: usize, stopping: bool, flush: &mut bool, mic_wav: &mut WavAppender, sys_wav: &mut WavAppender) -> Result<usize> {
+        use crate::timing::{chunk_end, gridded, shared_gap_after, skip_shared_gaps, taken_through, TimeMap, TrackView};
+        let rate = SAMPLE_RATE as f64;
+        let (mc, sc) = (self.mic.buffer.clock(), self.sys.buffer.clock());
+        let (mm, sm) = (TimeMap::from_anchors(&mc.live_anchors(), SAMPLE_RATE), TimeMap::from_anchors(&sc.live_anchors(), SAMPLE_RATE));
+        let a = skip_shared_gaps([&mm, &sm], self.grid_a);
+        self.grid_a = a;
+        let known = [mc.known_until(), sc.known_until()];
+        let ended = [self.mic.buffer.ended(), self.sys.buffer.ended()];
+        let limit = shared_gap_after([&mm, &sm], a).unwrap_or(f64::INFINITY);
+        let span = |take_all| chunk_end(known, ended, take_all).map_or(0, |e| ((e.min(limit) - a).max(0.0) * rate).floor() as usize);
+        let grid = |len: usize| {
+            let peek = |buf: &TrackBuffer, map: &TimeMap, first: u64| {
+                let need = (map.file_at_or_after(a + len as f64 / rate) * rate).round() as i64 - first as i64 + 1;
+                let samples = buf.peek(need.max(0) as usize);
+                gridded(&TrackView { map, samples: &samples, first }, a, len, SAMPLE_RATE)
+            };
+            (peek(&self.mic.buffer, &mm, self.taken[0]), peek(&self.sys.buffer, &sm, self.taken[1]))
+        };
+        let available = span(false);
+        let (n, audio) = if available >= chunk {
+            let (m, s) = grid(chunk);
+            (audio::quiet_cut(&m, &s, chunk, 3 * SAMPLE_RATE as usize), Some((m, s)))
+        } else if stopping || *flush {
+            *flush = false;
+            let n = span(true);
+            (n, Some(grid(n)))
+        } else if min_chunk > 0 && self.asr.is_some() && available >= min_chunk && available >= self.pause_checked_at + SAMPLE_RATE as usize / 2 {
+            // Whisper is idle and there's no backlog: end the chunk at the first natural
+            // pause instead of waiting for a full one (spec 010).
+            self.pause_checked_at = available;
+            let (m, s) = grid(available);
+            (audio::pause_cut(&m, &s, min_chunk, chunk).unwrap_or(0), Some((m, s)))
+        } else {
+            (0, None)
+        };
+        let Some((mut m, mut s)) = audio.filter(|_| n > 0) else { return Ok(0) };
+        m.truncate(n);
+        s.truncate(n);
+        let b = a + n as f64 / rate;
+        for (i, (buf, map, wav)) in [(&self.mic.buffer, &mm, &mut *mic_wav), (&self.sys.buffer, &sm, &mut *sys_wav)].into_iter().enumerate() {
+            let k = taken_through(map, b, self.taken[i], buf.len(), SAMPLE_RATE);
+            wav.append(&buf.take(k))?;
+            self.taken[i] += k as u64;
+        }
+        self.pause_checked_at = 0;
+        self.grid_a = b;
+        self.offset_s = b;
+        self.transcribe_chunk(&m, &s, a);
+        Ok(n)
+    }
+
+    /// Everything still buffered goes to the WAVs (record only, and at stop).
+    fn drain(&mut self, mic_wav: &mut WavAppender, sys_wav: &mut WavAppender) -> Result<()> {
+        for (i, (buf, wav)) in [(&self.mic.buffer, &mut *mic_wav), (&self.sys.buffer, &mut *sys_wav)].into_iter().enumerate() {
+            let s = buf.take(usize::MAX);
+            wav.append(&s)?;
+            self.taken[i] += s.len() as u64;
+        }
+        let known = [self.mic.buffer.clock().known_until(), self.sys.buffer.clock().known_until()];
+        if let Some(end) = known.into_iter().flatten().reduce(f64::max) {
+            self.offset_s = self.offset_s.max(end);
+        }
+        Ok(())
+    }
+
+    /// Transcribe one gridded chunk starting at meeting time `a`.
+    fn transcribe_chunk(&mut self, mic: &[i16], sys: &[i16], a: f64) {
         let len_s = mic.len().max(sys.len()) as f64 / SAMPLE_RATE as f64;
-        let offset = self.offset_s;
-        self.offset_s += len_s;
+        let offset = a;
         // Skip near-silent chunks: Whisper hallucinates on silence and it costs ~10 s of GPU.
         if audio::rms(mic).max(audio::rms(sys)) < 0.003 {
             return;
@@ -556,19 +618,7 @@ impl Worker {
         self.set(Kind::Whisper, ModelState::Ready);
         match result {
             Ok(raw) => {
-                for r in raw {
-                    let seg = Segment {
-                        speaker: None,
-                        start: offset + r.start,
-                        end: offset + r.end,
-                        track: audio::attribute(mic, sys, r.start, r.end),
-                        words: r
-                            .words
-                            .into_iter()
-                            .map(|w| Word { start: offset + w.start, end: offset + w.end, ..w })
-                            .collect(),
-                        text: r.text,
-                    };
+                for seg in place_cues(raw, mic, sys, offset) {
                     if let Err(e) = self.store.append_segment(&self.meeting.id, &seg) {
                         self.error(format!("saving transcript: {e:#}"));
                     }
@@ -751,6 +801,22 @@ pub(crate) fn recorded_duration(clocks: &[crate::timing::TrackClock], pauses: &[
     Some(crate::timing::recorded_s(end, &closed))
 }
 
+/// Lines from a gridded chunk starting at meeting time `a`: chunk position `x` is meeting time
+/// `a + x`, for the line and every word, and You/Call is guessed from the same seconds of both
+/// tracks (spec 021 §2).
+pub(crate) fn place_cues(raw: Vec<crate::whisper::RawSegment>, mic: &[i16], sys: &[i16], a: f64) -> Vec<Segment> {
+    raw.into_iter()
+        .map(|r| Segment {
+            speaker: None,
+            start: a + r.start,
+            end: a + r.end,
+            track: audio::attribute(mic, sys, r.start, r.end),
+            words: r.words.into_iter().map(|w| Word { start: a + w.start, end: a + w.end, ..w }).collect(),
+            text: r.text,
+        })
+        .collect()
+}
+
 pub(crate) fn tail_chars(s: &str, n: usize) -> String {
     let count = s.chars().count();
     s.chars().skip(count.saturating_sub(n)).collect()
@@ -759,6 +825,7 @@ pub(crate) fn tail_chars(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Track;
 
     fn meta_at(name: &str, started: &str, pauses: Vec<Pause>) -> MeetingMeta {
         let store_dir = std::env::temp_dir().join(format!("fofoca-session-{name}-{}", std::process::id()));
@@ -821,6 +888,92 @@ mod tests {
         assert_eq!(f.tracks.mic.unwrap().anchors[0], (0.0, 0));
         assert!((f.tracks.call.unwrap().anchors[0].0 - 0.085).abs() < 1e-9);
         assert!(timing_file("x", &TrackClock::default(), &call).tracks.mic.is_none());
+    }
+
+    // ---- the live grid (spec 021 §2): synthetic tracks and a stub ASR
+
+    use crate::timing::{chunk_end, gridded, TimeMap, TrackView};
+    use crate::whisper::RawSegment;
+    const SR: f64 = 16_000.0;
+
+    /// `secs` of silence with a burst at file seconds `[from, to)`.
+    fn track(secs: f64, bursts: &[(f64, f64)]) -> Vec<i16> {
+        let mut v = vec![0i16; (secs * SR) as usize];
+        for &(a, b) in bursts {
+            v[(a * SR) as usize..(b * SR) as usize].fill(8000);
+        }
+        v
+    }
+
+    /// A stub ASR: one cue (with one word) over each stretch of sound in the mixed chunk.
+    fn stub_asr(mix: &[i16]) -> Vec<RawSegment> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < mix.len() {
+            if mix[i] == 0 { i += 1; continue; }
+            let a = i;
+            while i < mix.len() && mix[i] != 0 { i += 1; }
+            let (s, e) = (a as f64 / SR, i as f64 / SR);
+            out.push(RawSegment { start: s, end: e, text: "invented line".into(), words: crate::whisper::approx_words(s, e, "invented line") });
+        }
+        out
+    }
+
+    fn live_lines(mic: (&TimeMap, &[i16]), call: (&TimeMap, &[i16]), a: f64, secs: f64) -> Vec<Segment> {
+        let len = (secs * SR) as usize;
+        let gm = gridded(&TrackView { map: mic.0, samples: mic.1, first: 0 }, a, len, 16_000);
+        let gs = gridded(&TrackView { map: call.0, samples: call.1, first: 0 }, a, len, 16_000);
+        place_cues(stub_asr(&audio::mix(&gm, &gs)), &gm, &gs, a)
+    }
+
+    #[test]
+    fn live_mic_gap_pairs_both_tracks_by_meeting_time() {
+        // the mic loses 5 s at minute 1; the call is continuous
+        let mic_map = TimeMap::from_anchors(&[(0.0, 0), (60.0, 960_000), (65.0, 960_000), (120.0, 1_840_000)], 16_000);
+        let call_map = TimeMap::from_anchors(&[(0.0, 0), (120.0, 1_920_000)], 16_000);
+        // a call burst at meeting 75–76; a mic-only burst at meeting 80–81 (mic file 75–76)
+        let mic = track(115.0, &[(75.0, 76.0)]);
+        let call = track(120.0, &[(75.0, 76.0)]);
+        let lines = live_lines((&mic_map, &mic), (&call_map, &call), 70.0, 30.0);
+        let at = |t: f64| lines.iter().find(|l| (l.start - t).abs() < 0.01).map(|l| l.track);
+        assert_eq!(at(75.0), Some(Track::Call));
+        assert_eq!(at(80.0), Some(Track::You), "the mic-only burst is You, at its meeting time");
+        // paired by sample index (before 021): the mic burst is compared with the call's burst
+        let (m, c) = (&mic[70 * 16_000..100 * 16_000], &call[70 * 16_000..100 * 16_000]);
+        assert_eq!(audio::attribute(m, c, 5.0, 6.0), Track::Call, "the wrong seconds: the mic burst reads as Call");
+    }
+
+    #[test]
+    fn live_call_gap_keeps_later_cues_at_their_meeting_time() {
+        // a chunk starting at 50 s; the call loses 60–65 s; a call burst at meeting 68 s (file 63)
+        let call_map = TimeMap::from_anchors(&[(0.0, 0), (60.0, 960_000), (65.0, 960_000), (120.0, 1_840_000)], 16_000);
+        let mic_map = TimeMap::from_anchors(&[(0.0, 0), (120.0, 1_920_000)], 16_000);
+        let call = track(115.0, &[(63.0, 64.0)]);
+        let mic = track(120.0, &[]);
+        let lines = live_lines((&mic_map, &mic), (&call_map, &call), 50.0, 30.0);
+        assert_eq!(lines.len(), 1);
+        let l = &lines[0];
+        assert!((l.start - 68.0).abs() < 0.01 && (l.end - 69.0).abs() < 0.01, "{} {}", l.start, l.end);
+        assert!(l.words.iter().all(|w| w.start >= 68.0 - 0.01), "words at 68 s and after");
+        assert_eq!(l.track, Track::Call);
+        // compacted by sample index, the same cue came back at 63 s
+        let compacted = place_cues(stub_asr(&call[50 * 16_000..80 * 16_000]), &mic[..30 * 16_000], &call[50 * 16_000..80 * 16_000], 50.0);
+        assert!((compacted[0].start - 63.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn live_mic_tail_is_transcribed_at_its_meeting_times() {
+        // the call stops 4 s before the mic; mic speech in its last 4 s
+        let mic_map = TimeMap::from_anchors(&[(0.0, 0), (104.0, 1_664_000)], 16_000);
+        let call_map = TimeMap::from_anchors(&[(0.0, 0), (100.0, 1_600_000)], 16_000);
+        let end = chunk_end([mic_map.end(), call_map.end()], [true, true], false).unwrap();
+        assert_eq!(end, 104.0, "the grid runs to the later-ending track");
+        let mic = track(104.0, &[(101.0, 103.0)]);
+        let call = track(100.0, &[]);
+        let lines = live_lines((&mic_map, &mic), (&call_map, &call), 90.0, end - 90.0);
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].start - 101.0).abs() < 0.01 && (lines[0].end - 103.0).abs() < 0.01);
+        assert_eq!(lines[0].track, Track::You);
     }
 
     #[test]

@@ -334,6 +334,77 @@ impl TrackClock {
     }
 }
 
+// ------------------------------------------------------------------ the live grid (§2)
+
+/// One track as the live loop sees it: its map, the samples not taken yet, and the file position
+/// (in samples) of the first of them.
+pub struct TrackView<'a> {
+    pub map: &'a TimeMap,
+    pub samples: &'a [i16],
+    pub first: u64,
+}
+
+/// The track's audio for meeting time `[a, a + len / rate)`: chunk position `x` is meeting time
+/// `a + x`. Zeros where the track has a gap or no sample, in memory only.
+pub fn gridded(v: &TrackView, a: f64, len: usize, rate: u32) -> Vec<i16> {
+    let r = rate as f64;
+    (0..len)
+        .map(|x| {
+            let Some(f) = v.map.to_file(a + x as f64 / r) else { return 0 };
+            let i = (f * r).round() as i64 - v.first as i64;
+            if i >= 0 { v.samples.get(i as usize).copied().unwrap_or(0) } else { 0 }
+        })
+        .collect()
+}
+
+/// Stretches where **both** maps are in a gap (a pause, overlapping drops): `[start, end)`, end at
+/// the earlier gap end, where one track has audio again.
+fn shared_gaps(maps: [&TimeMap; 2]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for g in maps[0].gaps() {
+        for h in maps[1].gaps() {
+            let (a, b) = (g.start.max(h.start), g.end.min(h.end));
+            if b > a {
+                out.push((a, b));
+            }
+        }
+    }
+    out.sort_by(|x, y| x.0.total_cmp(&y.0));
+    out
+}
+
+/// Move a chunk start out of time both tracks lack, so no chunk holds a pause.
+pub fn skip_shared_gaps(maps: [&TimeMap; 2], mut a: f64) -> f64 {
+    let shared = shared_gaps(maps);
+    while let Some(&(_, end)) = shared.iter().find(|&&(s, e)| s <= a && a < e) {
+        a = end;
+    }
+    a
+}
+
+/// Where the first stretch both tracks lack begins after `a`: a chunk ends there.
+pub fn shared_gap_after(maps: [&TimeMap; 2], a: f64) -> Option<f64> {
+    shared_gaps(maps).into_iter().find(|&(s, _)| s > a).map(|(s, _)| s)
+}
+
+/// How far a chunk may reach: until both tracks' clocks have passed it (`known`: the meeting time
+/// of each track's last read), or a track has stopped (`ended`), when the other one decides.
+/// `take_all` (stop, pause flush) runs to the later track, the shorter one padded with zeros.
+pub fn chunk_end(known: [Option<f64>; 2], ended: [bool; 2], take_all: bool) -> Option<f64> {
+    if take_all || (ended[0] && ended[1]) {
+        return known.into_iter().flatten().reduce(f64::max);
+    }
+    let running: Vec<Option<f64>> = known.iter().zip(ended).filter(|(_, e)| !e).map(|(k, _)| *k).collect();
+    running.into_iter().try_fold(f64::INFINITY, |m, k| k.map(|k| m.min(k))).filter(|m| m.is_finite())
+}
+
+/// How many of a track's untaken samples a chunk ending at meeting time `b` uses up: those its map
+/// places before `b`.
+pub fn taken_through(map: &TimeMap, b: f64, first: u64, available: usize, rate: u32) -> usize {
+    let upto = (map.file_at_or_after(b) * rate as f64).round() as i64 - first as i64;
+    upto.clamp(0, available as i64) as usize
+}
+
 // ------------------------------------------------------------------ report (fofoca-cli timing)
 
 /// Per-track numbers from the anchors (§5): drift shows in the rate, a loss in the gaps.
@@ -622,6 +693,42 @@ mod tests {
     fn recorded_time_leaves_the_pauses_out() {
         assert_eq!(recorded_s(100.0, &[(10.0, 40.0)]), 70.0);
         assert_eq!(recorded_s(100.0, &[(90.0, 130.0)]), 90.0, "a pause open at the end counts up to the last sample");
+    }
+
+    #[test]
+    fn a_pause_on_both_tracks_is_skipped_by_the_grid() {
+        let mic = TimeMap::from_anchors(&[(0.0, 0), (100.05, 1_600_800), (130.0, 1_600_800), (140.0, 1_760_800)], R);
+        let call = TimeMap::from_anchors(&[(0.085, 0), (100.02, 1_598_960), (130.1, 1_598_960), (140.0, 1_757_360)], R);
+        assert_eq!(shared_gap_after([&mic, &call], 90.0), Some(100.05));
+        assert_eq!(skip_shared_gaps([&mic, &call], 100.05), 130.0, "to the earlier gap end");
+        assert_eq!(skip_shared_gaps([&mic, &call], 99.0), 99.0);
+        // overlapping drops: only the shared part
+        let a = TimeMap::from_anchors(&[(0.0, 0), (10.0, 160_000), (15.0, 160_000), (40.0, 560_000)], R);
+        let b = TimeMap::from_anchors(&[(0.0, 0), (12.0, 192_000), (18.0, 192_000), (40.0, 544_000)], R);
+        assert_eq!(shared_gap_after([&a, &b], 0.0), Some(12.0));
+        assert_eq!(skip_shared_gaps([&a, &b], 12.0), 15.0);
+    }
+
+    #[test]
+    fn the_chunk_end_waits_for_both_clocks_unless_one_stopped() {
+        assert_eq!(chunk_end([Some(10.0), Some(9.5)], [false, false], false), Some(9.5));
+        assert_eq!(chunk_end([Some(10.0), None], [false, false], false), None, "a track with no sample yet");
+        assert_eq!(chunk_end([Some(10.0), Some(9.5)], [false, true], false), Some(10.0), "the call stopped");
+        assert_eq!(chunk_end([Some(104.0), Some(100.0)], [true, true], false), Some(104.0), "the tail of the later track");
+        assert_eq!(chunk_end([Some(10.0), Some(9.5)], [false, false], true), Some(10.0));
+    }
+
+    #[test]
+    fn gridded_audio_puts_each_sample_at_its_meeting_time() {
+        let map = TimeMap::from_anchors(&[(0.0, 0), (1.0, 16_000), (2.0, 16_000), (4.0, 48_000)], R);
+        let samples: Vec<i16> = (0..48_000).map(|i| (i / 16_000 + 1) as i16).collect(); // 1, 2, 3 per file second
+        let g = gridded(&TrackView { map: &map, samples: &samples, first: 0 }, 0.0, 64_000, R);
+        assert_eq!((g[8_000], g[24_000], g[40_000], g[56_000]), (1, 0, 2, 3), "zeros in the gap");
+        // samples already taken (first > 0) still land right
+        let g = gridded(&TrackView { map: &map, samples: &samples[16_000..], first: 16_000 }, 2.0, 32_000, R);
+        assert_eq!((g[100], g[20_000]), (2, 3));
+        assert_eq!(taken_through(&map, 1.5, 0, 48_000, R), 16_000, "b in a gap: up to its edge");
+        assert_eq!(taken_through(&map, 3.0, 16_000, 32_000, R), 16_000);
     }
 
     // ------------------------------------------------------------ the combined case (§6)
