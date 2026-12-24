@@ -54,3 +54,14 @@ test("the fake timing has a mic start offset and one 1 s dropped block", async (
   assert.deepEqual(call.gaps(), []);
   assert.equal(Math.max(mic.end()!, call.end()!), 60);
 });
+
+// Spec 021: the fake export plan mirrors the real one — timing.json and its README go with a
+// recording's audio, never with an import's, and aren't counted as tracks.
+test("the fake export plan lists timing.json and the README with a recording's audio", async () => {
+  const plan = await call<{ files: { path: string }[]; parts: { audio_tracks: number } }>("export_plan", { id: ID, options: { transcript: null, notes: false, tasks: false, audio: true, screenshots: false, zip: false, dest: "/home/you/Documents" } });
+  const paths = plan.files.map((f) => f.path);
+  assert.ok(paths.includes("audio/timing.json") && paths.includes("audio/README.txt"), paths.join(", "));
+  assert.equal(plan.parts.audio_tracks, 2);
+  const none = await call<{ files: { path: string }[] }>("export_plan", { id: ID, options: { transcript: "both", notes: false, tasks: false, audio: false, screenshots: false, zip: false, dest: "/home/you/Documents" } });
+  assert.ok(none.files.every((f) => !f.path.startsWith("audio/")));
+});
