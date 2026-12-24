@@ -1,6 +1,8 @@
 // Scripted stand-in for the Rust backend, used only outside Tauri (browser preview).
 
 import { normalizeLabels } from "./format";
+import { TimeMap } from "./timemap";
+import type { TrackTiming } from "./timemap";
 import type { DownloadEvent, ExportEvent, ExportOptions, ExportPlan, JobEvent, ModelsView, PlannedFile, ShotChoice, ShotItem, ShotSettings, ShotView, Workflow, WorkflowView } from "./types";
 import type { CalendarEvent, CalendarSettings, ConfigView, Meeting, MeetingMeta, Segment, SessionEvent } from "./types";
 
@@ -278,14 +280,14 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     case "pause_session":
       if (pausedAt === null) {
         pausedAt = Date.now();
-        queueMicrotask(() => emit({ type: "paused", at_s: (pausedAt! - t0 - pausedTotal) / 1000 }));
+        queueMicrotask(() => emit({ type: "paused", at_s: (pausedAt! - t0) / 1000 })); // meeting time includes pauses (spec 021)
       }
       return undefined as T;
     case "resume_session":
       if (pausedAt !== null) {
         pausedTotal += Date.now() - pausedAt;
         pausedAt = null;
-        queueMicrotask(() => emit({ type: "resumed", at_s: (Date.now() - t0 - pausedTotal) / 1000 }));
+        queueMicrotask(() => emit({ type: "resumed", at_s: (Date.now() - t0) / 1000 }));
       }
       return undefined as T;
     case "discard_session":
@@ -333,8 +335,22 @@ function startFake(title: string, labels: string[]): MeetingMeta {
 // Replay (spec 014): short generated tracks so the browser preview plays real sound — a hum with
 // syllable-like bursts wherever that track speaks (mic: one low voice; call: a pitch per voice).
 const audioCache = new Map<string, string>();
-function tone(segments: Segment[], pick: (s: Segment) => number | null): string {
-  const rate = 8000, secs = Math.ceil(Math.max(0, ...segments.map((s) => s.end))) + 2;
+/** Seconds of fake audio for a meeting's lines. */
+const fakeSecs = (segments: Segment[]) => Math.ceil(Math.max(0, ...segments.map((s) => s.end))) + 2;
+
+/** Spec 021: the fake's timing.json — the mic starts 80 ms late and drops a 1 s block at 20 s, so
+ *  the preview exercises the map; the call starts at 0. Anchors are `[meeting s, samples]`. */
+export function fakeTiming(secs: number): TrackTiming {
+  const r = 16000;
+  return {
+    call: [[0, 0], [secs, secs * r]],
+    mic: [[0.08, 0], [20, Math.round(19.92 * r)], [21, Math.round(19.92 * r)], [secs, Math.round((secs - 1.08) * r)]],
+  };
+}
+
+/** A WAV with a tone over each picked line; `map` places meeting time in the file (spec 021). */
+function tone(segments: Segment[], pick: (s: Segment) => number | null, map = new TimeMap(null)): string {
+  const rate = 8000, secs = fakeSecs(segments);
   const n = rate * secs, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
   const str = (o: number, t: string) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
   str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE"); str(12, "fmt ");
@@ -343,8 +359,11 @@ function tone(segments: Segment[], pick: (s: Segment) => number | null): string 
   for (const s of segments) {
     const f = pick(s);
     if (f === null) continue;
-    for (let i = Math.floor(s.start * rate); i < Math.min(n, Math.floor(s.end * rate)); i++) {
-      const t = i / rate, syllable = Math.max(0, Math.sin(Math.PI * 4 * (t - s.start)));
+    for (let k = Math.floor(s.start * rate); k < Math.floor(s.end * rate); k++) {
+      const t = k / rate, file = map.toFile(t);
+      const i = file === null ? -1 : Math.round(file * rate);
+      if (i < 0 || i >= n) continue; // in the mic's dropped block: lost
+      const syllable = Math.max(0, Math.sin(Math.PI * 4 * (t - s.start)));
       v.setInt16(44 + i * 2, Math.round(5000 * syllable * Math.sin(2 * Math.PI * f * t)), true);
     }
   }
@@ -367,14 +386,16 @@ function dropMicVoices(m: Meeting) {
   m.speakers = Object.fromEntries(Object.entries(m.speakers ?? {}).filter(([k]) => !k.startsWith("m")));
 }
 
-export function audioTracks(id: string): { mic: string | null; call: string | null } {
+export function audioTracks(id: string): { mic: string | null; call: string | null; timing: TrackTiming | null } {
   const m = meetings.find((x) => x.meta.id === id);
-  if (!m || m.meta.audio_deleted_at || !m.meta.finished || !m.segments.length) return { mic: null, call: null };
+  if (!m || m.meta.audio_deleted_at || !m.meta.finished || !m.segments.length) return { mic: null, call: null, timing: null };
+  // imports have no timing.json (identity); recordings carry one
+  const timing = m.meta.imported_from ? null : fakeTiming(fakeSecs(m.segments));
   const key = (t: string) => `${id}:${t}`;
   const voice = (s: Segment) => (s.speaker && s.speaker !== "you" ? 260 + 90 * (parseInt(s.speaker.slice(1), 10) || 1) : 330);
   if (!audioCache.has(key("call"))) audioCache.set(key("call"), tone(m.segments, (s) => (s.track === "call" ? voice(s) : null)));
-  if (!m.meta.imported_from && !audioCache.has(key("mic"))) audioCache.set(key("mic"), tone(m.segments, (s) => (s.track === "you" ? 196 : null)));
-  return { mic: m.meta.imported_from ? null : audioCache.get(key("mic"))!, call: audioCache.get(key("call"))! };
+  if (!m.meta.imported_from && !audioCache.has(key("mic"))) audioCache.set(key("mic"), tone(m.segments, (s) => (s.track === "you" ? 196 : null), new TimeMap(timing?.mic)));
+  return { mic: m.meta.imported_from ? null : audioCache.get(key("mic"))!, call: audioCache.get(key("call"))!, timing };
 }
 
 // Settings → Processing / Models (spec 015)

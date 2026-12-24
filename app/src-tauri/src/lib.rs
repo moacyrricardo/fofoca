@@ -200,6 +200,18 @@ fn delete_audio(state: State<AppState>, id: String) -> CmdResult<Meeting> {
 struct TrackUrls {
     mic: Option<String>,
     call: Option<String>,
+    /// Each track's raw anchors from timing.json (spec 021), `None` without one: the UI builds the
+    /// same time maps as fofoca-core.
+    timing: Option<TrackTiming>,
+}
+
+/// `{ mic?: [[meeting_s, samples], …], call?: … }`.
+#[derive(Serialize)]
+struct TrackTiming {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mic: Option<Vec<(f64, u64)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<Vec<(f64, u64)>>,
 }
 
 /// URLs of the meeting's audio files that exist, for replay (spec 014). They point at the
@@ -208,7 +220,9 @@ struct TrackUrls {
 fn audio_tracks(state: State<AppState>, id: String) -> CmdResult<TrackUrls> {
     let t = state.store.audio_tracks(&id).map_err(err)?;
     let url = |p: &Option<std::path::PathBuf>, track| p.as_ref().map(|_| state.media.url(&id, track));
-    Ok(TrackUrls { mic: url(&t.mic, "mic"), call: url(&t.call, "call") })
+    // A damaged timing.json plays like a legacy meeting rather than not at all.
+    let timing = state.store.timing(&id).ok().flatten().map(|t| TrackTiming { mic: t.tracks.mic.map(|a| a.anchors), call: t.tracks.call.map(|a| a.anchors) });
+    Ok(TrackUrls { mic: url(&t.mic, "mic"), call: url(&t.call, "call"), timing })
 }
 
 #[derive(Serialize)]
