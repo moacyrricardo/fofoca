@@ -90,6 +90,11 @@ export class TimeMap {
     return this.gaps().find((g) => g.start <= t && t < g.end) ?? null;
   }
 
+  /** Meeting time of the first anchor (the track's first sample), `null` for the identity. */
+  start(): number | null {
+    return this.pts[0]?.[0] ?? null;
+  }
+
   /** Meeting time of the last anchor, `null` for the identity. */
   end(): number | null {
     return this.pts.at(-1)?.[0] ?? null;

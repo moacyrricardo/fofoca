@@ -554,3 +554,9 @@ backend's pause/resume `at_s` change, which belongs with the session's Pause/Res
   element's end handed the clock to the other track, so a 104 s mic kept playing past a 100 s
   call. Without anchors, the rule from before 021 is back (`endStops`): the master's end stops
   replay. With anchors, a mapped tail still plays on.
+- **A late track before its first anchor:** on rewind, or at the first play, a track that started
+  late (the mic at 2 s) was set to file 0 and played at once, a second early, and the cooldown
+  kept the correction off. The replay clock now treats the time before a track's first anchor as
+  a gap ending at that anchor, at file 0: the track waits through the same logic as any gap and
+  starts at file 0 when meeting time reaches it. The player starts each meeting with `seek(0)`, so
+  the first play goes through it too.

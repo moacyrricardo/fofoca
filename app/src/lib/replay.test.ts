@@ -284,3 +284,25 @@ test("legacy replay ends with the master; a mapped tail plays on (spec 021)", ()
   assert.equal(endStops(timed, "call", true), false, "mic tail still to play");
   assert.equal(endStops(timed, "mic", true), true);
 });
+
+test("a track that starts late waits for its first anchor: initial play and rewind (spec 021)", () => {
+  // the mic's first sample is at meeting 2 s; the call starts at 0
+  const s = new Sim(clockOf([[0, 0], [100, 1600000]], [[2, 0], [100, 1568000]]));
+  s.seek(0); // initial play goes through the same waiting logic
+  assert.deepEqual([...s.playing], ["call"], "the mic doesn't play before its first anchor");
+  s.runUntil(1);
+  assert.equal(s.pos.mic, 0, "at meeting 1 s the mic hasn't played anything");
+  assert.ok(!s.playing.has("mic"));
+  s.runUntil(2.1);
+  assert.ok(s.playing.has("mic"), "the mic starts at its first anchor");
+  assert.ok(Math.abs(s.pos.mic! - (s.clock.time - 2)) <= 0.03, `mic at file ${s.pos.mic} for meeting ${s.clock.time}`);
+  // rewind after playing on
+  s.runUntil(5);
+  s.seek(0);
+  assert.equal(s.pos.mic, 0);
+  assert.ok(!s.playing.has("mic"), "rewound before its first anchor: the mic waits again");
+  s.runUntil(1);
+  assert.equal(s.pos.mic, 0);
+  s.runUntil(2.1);
+  assert.ok(s.playing.has("mic") && s.pos.mic! <= 0.13, "and resumes at file 0 when that point is reached");
+});

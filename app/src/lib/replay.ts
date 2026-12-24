@@ -31,7 +31,7 @@ export type ReplayAction =
 /** A track taking the clock at a gap edge isn't moved when it's already this close to its target. */
 export const HANDOVER_S = 0.08;
 
-type MapLike = Pick<TimeMap, "toFile" | "toMeeting" | "gaps" | "gapAt">;
+type MapLike = Pick<TimeMap, "toFile" | "toMeeting" | "gaps" | "gapAt" | "start">;
 
 /** The gap whose file edge lies in `(prevFile, nowFile]`, or null: a gap has no length in the file,
  *  so an element plays straight across it and only this edge check sees it. */
@@ -75,6 +75,19 @@ export class ReplayClock {
     acts.push({ kind: "pause", track: t }, { kind: "seek", track: t, to: g.file });
   }
 
+  /** Where track `k` is at meeting time `t`: a file position, or the gap it waits out (`null` when
+   *  neither). Before its first anchor a track has no audio yet: that span is a gap ending at the
+   *  first anchor, at file 0, so a late track waits there instead of playing early. */
+  private at(k: TrackId, t: number): { file: number } | { gap: Gap } | null {
+    const map = this.maps[k]!;
+    const first = map.start();
+    if (first !== null && t < first) return { gap: { start: 0, end: first, file: map.toFile(first) ?? 0 } };
+    const file = map.toFile(t);
+    if (file !== null) return { file };
+    const gap = map.gapAt(t);
+    return gap ? { gap } : null;
+  }
+
   /** Back from a gap at the current time (its edge when `time` is exactly the gap's end). */
   private resume(t: TrackId, acts: ReplayAction[]) {
     const w = this.waiting[t]!;
@@ -102,13 +115,9 @@ export class ReplayClock {
   seek(t: number, now: number): ReplayAction[] {
     const acts: ReplayAction[] = [];
     for (const track of this.tracks()) {
-      const map = this.maps[track]!;
-      const f = map.toFile(t);
-      if (f === null) {
-        const g = map.gapAt(t);
-        if (g) { this.wait(track, g, acts); continue; }
-      }
-      const to = Math.max(0, f ?? t);
+      const p = this.at(track, t);
+      if (p && "gap" in p) { this.wait(track, p.gap, acts); continue; }
+      const to = Math.max(0, p ? p.file : t);
       if (this.waiting[track]) { delete this.waiting[track]; acts.push({ kind: "play", track }); }
       this.prev[track] = to;
       acts.push({ kind: "seek", track, to });
@@ -153,11 +162,10 @@ export class ReplayClock {
       const other = this.active()[0];
       if (other) {
         const map = this.maps[other]!;
-        const target = map.toFile(this.time);
-        const g = target === null ? map.gapAt(this.time) : null;
-        if (g) this.wait(other, g, acts);
+        const p = this.at(other, this.time);
+        if (p && "gap" in p) this.wait(other, p.gap, acts);
         else {
-          const to = Math.max(0, target ?? this.time);
+          const to = Math.max(0, p ? p.file : this.time);
           const at = files[other];
           if (at === undefined || Math.abs(at - to) > HANDOVER_S) {
             acts.push({ kind: "seek", track: other, to });
@@ -181,12 +189,10 @@ export class ReplayClock {
     const a = this.active();
     if (a.length === 2) {
       const follower: TrackId = this.master === "call" ? "mic" : "call";
-      const map = this.maps[follower]!;
-      const target = map.toFile(this.time);
-      const g = target === null ? map.gapAt(this.time) : null;
-      if (g) this.wait(follower, g, acts);
-      else if (files[follower] !== undefined && target !== null) {
-        const to = resync(Math.max(0, target), files[follower]!, now - this.lastSeek, busy);
+      const p = this.at(follower, this.time);
+      if (p && "gap" in p) this.wait(follower, p.gap, acts);
+      else if (files[follower] !== undefined && p) {
+        const to = resync(Math.max(0, p.file), files[follower]!, now - this.lastSeek, busy);
         if (to !== null) {
           acts.push({ kind: "seek", track: follower, to });
           this.prev[follower] = to;
