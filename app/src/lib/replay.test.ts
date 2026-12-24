@@ -1,7 +1,7 @@
 // Run with `npm test`: esbuild (shipped with Vite) bundles this file, Node's test runner runs it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clamp, crossedGap, laneBlocks, lineAt, nextRate, ReplayClock, RESYNC_COOLDOWN_S, resync, timeAtX, wordAt, wordTimes } from "./replay";
+import { clamp, crossedGap, endStops, laneBlocks, lineAt, nextRate, ReplayClock, RESYNC_COOLDOWN_S, resync, timeAtX, wordAt, wordTimes } from "./replay";
 import type { ReplayAction, TrackId } from "./replay";
 import { TimeMap } from "./timemap";
 
@@ -267,4 +267,20 @@ test("highlight lookups at meeting times", () => {
   const call = new TimeMap(withGaps([10, 15]));
   assert.equal(lineAt(starts, call.toMeeting(12)), 2);
   assert.equal(lineAt(starts, call.toMeeting(9.5)), 1);
+});
+
+test("legacy replay ends with the master; a mapped tail plays on (spec 021)", () => {
+  // no timing: identity maps. A 100 s call and a 104 s mic end at the call's end, as before 021
+  const legacy = () => new ReplayClock({ call: new TimeMap(undefined), mic: new TimeMap(undefined) });
+  assert.equal(endStops(legacy(), "call", false), true, "call (master) ends at 100: stop");
+  // a 104 s call and a 100 s mic: the mic's end alone doesn't stop, the call's does
+  const c = legacy();
+  assert.equal(endStops(c, "mic", false), false);
+  assert.equal(endStops(c, "call", false), true);
+  // mic only: its end stops
+  assert.equal(endStops(new ReplayClock({ mic: new TimeMap(undefined) }), "mic", false), true);
+  // timed: the call ends at 100 but the mic's anchors run to 104, so its tail plays on
+  const timed = new ReplayClock({ call: new TimeMap([[0, 0], [100, 1600000]]), mic: new TimeMap([[0, 0], [104, 1664000]]) });
+  assert.equal(endStops(timed, "call", true), false, "mic tail still to play");
+  assert.equal(endStops(timed, "mic", true), true);
 });
