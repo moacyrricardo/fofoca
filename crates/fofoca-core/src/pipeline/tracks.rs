@@ -123,6 +123,23 @@ pub fn transcribe_track(
     Ok(out)
 }
 
+/// Move a track's lines from its file time to meeting time through its map (spec 021): the line
+/// and every word. With the identity map (no `timing.json`) nothing changes.
+pub fn to_meeting_time(segments: Vec<Segment>, map: &crate::timing::TimeMap) -> Vec<Segment> {
+    if map.is_identity() {
+        return segments;
+    }
+    segments
+        .into_iter()
+        .map(|s| Segment {
+            start: map.to_meeting(s.start),
+            end: map.to_meeting(s.end),
+            words: s.words.into_iter().map(|w| crate::model::Word { start: map.to_meeting(w.start), end: map.to_meeting(w.end), ..w }).collect(),
+            ..s
+        })
+        .collect()
+}
+
 pub fn merge_tracks(mut you: Vec<Segment>, call: Vec<Segment>) -> Vec<Segment> {
     you.extend(call);
     you.sort_by(|a, b| {
@@ -160,6 +177,8 @@ pub fn transcribe_tracks(
             "only one track is stored — the live transcript is kept".into(),
         ));
     }
+    // Spec 021: each track's lines are mapped through its own map before the join.
+    let maps = store.time_maps(id)?;
     let mut asr = TrackAsr::new(client);
     let sources = [
         (Track::You, files.mic.filter(|_| !imported)),
@@ -187,8 +206,8 @@ pub fn transcribe_tracks(
             },
         )?;
         match track {
-            Track::You => lines = result,
-            Track::Call => call_lines = result,
+            Track::You => lines = to_meeting_time(result, &maps.mic),
+            Track::Call => call_lines = to_meeting_time(result, &maps.call),
         }
     }
     drop(asr);
@@ -359,6 +378,49 @@ mod tests {
         let plain = map_segment(&w, cue(vec![]), Track::Call);
         assert_eq!((plain.len(), plain[0].start, plain[0].end), (1, 1.5, 10.5));
     }
+    #[test]
+    fn mapped_lines_merge_in_real_order_after_a_mic_drop() {
+        use crate::timing::TimeMap;
+        // the mic lost 5 s at minute 1: its file is 5 s behind meeting time from there on
+        let mic = TimeMap::from_anchors(&[(0.0, 0), (60.0, 960_000), (65.0, 960_000), (300.0, 4_720_000)], 16_000);
+        let call = TimeMap::from_anchors(&[(0.0, 0), (300.0, 4_800_000)], 16_000);
+        // real order: call at 70, you at 72 (mic file 67), call at 74
+        let you = vec![line(67., 68., Track::You)];
+        let them = vec![line(70., 71., Track::Call), line(74., 75., Track::Call)];
+        let order = |v: &[Segment]| v.iter().map(|s| (s.track, s.start.round() as i64)).collect::<Vec<_>>();
+        let mapped = merge_tracks(to_meeting_time(you.clone(), &mic), to_meeting_time(them.clone(), &call));
+        assert_eq!(order(&mapped), [(Track::Call, 70), (Track::You, 72), (Track::Call, 74)]);
+        let raw = merge_tracks(you, them);
+        assert_eq!(raw[0].track, Track::You, "unmapped, the You line jumps ahead of the call");
+        // words move with their line; the identity map leaves lines alone
+        let w = to_meeting_time(vec![Segment { words: approx_words(67., 68., "one two"), ..line(67., 68., Track::You) }], &mic);
+        assert!(w[0].words.iter().all(|x| x.start >= 72.0 - 1e-9 && x.end <= 73.0 + 1e-9));
+        assert_eq!(to_meeting_time(vec![line(67., 68., Track::You)], &TimeMap::identity())[0].start, 67.);
+    }
+
+    #[test]
+    fn timing_json_maps_the_join_and_its_absence_keeps_it() {
+        let f = Fixture::new(false, false, &["mic.wav", "system.wav"]);
+        f.store
+            .save_timing(&f.id, &crate::timing::TimingFile {
+                version: 1,
+                sample_rate: 16_000,
+                t0: "2026-12-10T14:00:00.000-03:00".into(),
+                tracks: crate::timing::Tracks {
+                    mic: Some(crate::timing::TrackAnchors { anchors: vec![(0.5, 0), (1.5, 16_000)] }),
+                    call: Some(crate::timing::TrackAnchors { anchors: vec![(0.0, 0), (1.0, 16_000)] }),
+                },
+            })
+            .unwrap();
+        assert!(matches!(f.run(Some(&server(vec![(200, VTT); 2]))).unwrap(), TrackResult::Done(_)));
+        let segs = f.store.load(&f.id).unwrap().segments;
+        let starts: Vec<(Track, f64)> = segs.iter().map(|s| (s.track, (s.start * 100.).round() / 100.)).collect();
+        // the same cue on both tracks: the mic's is 0.5 s later in meeting time
+        let you = starts.iter().find(|s| s.0 == Track::You).unwrap().1;
+        let call = starts.iter().find(|s| s.0 == Track::Call).unwrap().1;
+        assert!(((you - call) - 0.5).abs() < 1e-6, "{starts:?}");
+    }
+
     #[test]
     fn merge_preserves_overlaps_and_breaks_ties() {
         let a = line(1., 3., Track::You);

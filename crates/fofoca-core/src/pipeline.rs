@@ -224,6 +224,11 @@ fn publish_speakers(store: &Store, id: &str, segments: &[Segment], roster: &std:
     mark_done(store, id, STEP_SPEAKERS)
 }
 
+/// Move diarization turns from a track's file time to meeting time through its map (spec 021).
+pub fn turns_to_meeting(turns: Vec<diarize::Turn>, map: &crate::timing::TimeMap) -> Vec<diarize::Turn> {
+    turns.into_iter().map(|t| diarize::Turn { start: map.to_meeting(t.start), end: map.to_meeting(t.end), ..t }).collect()
+}
+
 /// Separate the voices on the call track (CPU), and on the mic track too when the meeting asks
 /// for it (spec 025), and put them on the transcript. Re-running starts again from the selected
 /// base transcript; names already given to `s1`, `m1`, … are kept by key.
@@ -261,9 +266,11 @@ pub fn separate_speakers(store: &Store, cfg: &Config, id: &str) -> Result<StepRe
     // (spec 022). Small clusters are folded instead.
     let opts = diarize::Options { threshold: dc.threshold, max_speakers: None, min_cluster_s: diarize::MIN_CLUSTER_S };
     let turns_of = |wav: &std::path::Path| diarize::separate(&audio::read_wav(wav)?, &dc.segmentation_model, &dc.embedding_model, &opts);
-    let call_turns = turns_of(&call_wav)?;
+    // Spec 021: turns come in track-file time; the transcript is in meeting time.
+    let maps = store.time_maps(id)?;
+    let call_turns = turns_to_meeting(turns_of(&call_wav)?, &maps.call);
     // Each track on its own: they hold different people, so no voice is matched across them.
-    let mic_turns = mic_wav.as_deref().map(turns_of).transpose()?;
+    let mic_turns = mic_wav.as_deref().map(turns_of).transpose()?.map(|t| turns_to_meeting(t, &maps.mic));
     let segments = speakers::assign(&store.base_transcript(id)?, &call_turns, mic_turns.as_deref());
     // With the mic off, the mic voices aren't on the new lines, so `roster` drops them and their
     // names.
@@ -305,6 +312,23 @@ mod tests {
 
     fn line(start: f64, track: Track, speaker: &str) -> Segment {
         Segment { start, end: start + 1.0, words: vec![], text: "oi".into(), track, speaker: Some(speaker.into()) }
+    }
+
+    #[test]
+    fn speaker_turns_mapped_through_the_call_map_land_on_the_right_lines() {
+        use crate::timing::TimeMap;
+        // the call lost 5 s at minute 1; the transcript is already in meeting time
+        let call = TimeMap::from_anchors(&[(0.0, 0), (60.0, 960_000), (65.0, 960_000), (300.0, 4_720_000)], 16_000);
+        let lines = vec![
+            Segment { speaker: None, ..line(70.0, Track::Call, "") },
+            Segment { speaker: None, ..line(80.0, Track::Call, "") },
+        ];
+        // in file time: speaker 1 at 64.5–66, speaker 2 at 74.5–76
+        let turns = vec![diarize::Turn { start: 64.5, end: 66.0, speaker: 1 }, diarize::Turn { start: 74.5, end: 76.0, speaker: 2 }];
+        let mapped = speakers::assign(&lines, &turns_to_meeting(turns.clone(), &call), None);
+        assert_eq!(mapped.iter().map(|s| s.speaker.clone().unwrap()).collect::<Vec<_>>(), ["s1", "s2"]);
+        let unmapped = speakers::assign(&lines, &turns, None);
+        assert_ne!(unmapped.iter().map(|s| s.speaker.clone()).collect::<Vec<_>>(), mapped.iter().map(|s| s.speaker.clone()).collect::<Vec<_>>());
     }
 
     #[test]
