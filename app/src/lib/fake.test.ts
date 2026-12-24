@@ -41,3 +41,16 @@ test("a refused mic switch stays off and one retry turns it on", async () => {
   assert.equal(box.checked, true);
   assert.equal(retried.meeting?.meta.separate_mic, true, "one retry turns it on");
 });
+
+// Spec 021: the fake's timing.json gives the preview a mic that starts late and drops 1 s.
+test("the fake timing has a mic start offset and one 1 s dropped block", async () => {
+  const { fakeTiming } = await import("./fake");
+  const { TimeMap } = await import("./timemap");
+  const t = fakeTiming(60);
+  const mic = new TimeMap(t.mic), call = new TimeMap(t.call);
+  assert.deepEqual(mic.gaps().map((g) => [g.start, g.end]), [[20, 21]]);
+  assert.ok(Math.abs(mic.toMeeting(0) - 0.08) < 1e-9);
+  assert.ok(Math.abs(mic.toMeeting(30) - 31.08) < 1e-6);
+  assert.deepEqual(call.gaps(), []);
+  assert.equal(Math.max(mic.end()!, call.end()!), 60);
+});

@@ -1,7 +1,9 @@
 // Run with `npm test`: esbuild (shipped with Vite) bundles this file, Node's test runner runs it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clamp, laneBlocks, lineAt, nextRate, RESYNC_COOLDOWN_S, resync, timeAtX, wordAt, wordTimes } from "./replay";
+import { clamp, crossedGap, laneBlocks, lineAt, nextRate, ReplayClock, RESYNC_COOLDOWN_S, resync, timeAtX, wordAt, wordTimes } from "./replay";
+import type { ReplayAction, TrackId } from "./replay";
+import { TimeMap } from "./timemap";
 
 test("resync only corrects drift beyond the tolerance", () => {
   assert.equal(resync(10, 10.1), null);
@@ -62,4 +64,207 @@ test("lane geometry", () => {
     { left: 75, width: 25, seg: 1 },
   ]);
   assert.deepEqual(laneBlocks([{ start: 0, end: 1 }], 0), []);
+});
+
+// ---- spec 021: the replay clock on meeting time, driven by simulated elements
+
+/** Two elements advancing `dt` per tick while playing; the clock's actions applied to them. */
+class Sim {
+  pos: Partial<Record<TrackId, number>> = {};
+  playing = new Set<TrackId>();
+  now = 100;
+  log: { time: number; master: TrackId; acts: ReplayAction[] }[] = [];
+  constructor(public clock: ReplayClock) {}
+  apply(acts: ReplayAction[]) {
+    for (const a of acts) {
+      if (a.kind === "seek") this.pos[a.track] = a.to;
+      else if (a.kind === "pause") this.playing.delete(a.track);
+      else this.playing.add(a.track);
+    }
+  }
+  seek(t: number) {
+    const acts = this.clock.seek(t, this.now);
+    for (const k of this.clock.tracks()) this.pos[k] ??= 0;
+    this.apply(acts);
+    this.playing = new Set(this.clock.active());
+    return acts;
+  }
+  tick(dt = 0.02, busy = false) {
+    this.now += dt;
+    for (const k of this.playing) this.pos[k]! += dt;
+    const acts = this.clock.step({ ...this.pos }, this.now, busy);
+    this.apply(acts);
+    this.log.push({ time: this.clock.time, master: this.clock.master, acts });
+    return acts;
+  }
+  runUntil(t: number, dt = 0.02) {
+    while (this.clock.time < t) this.tick(dt);
+  }
+}
+
+const ID: [number, number][] = [[0, 0], [100, 1600000]];
+/** Anchors of a track with gaps `[start, end)` (meeting s), samples at 16 kHz elsewhere. */
+function withGaps(...gaps: [number, number][]): [number, number][] {
+  const out: [number, number][] = [[0, 0]];
+  let samples = 0, t = 0;
+  for (const [a, b] of gaps) {
+    samples += (a - t) * 16000;
+    out.push([a, samples], [b, samples]);
+    t = b;
+  }
+  out.push([100, samples + (100 - t) * 16000]);
+  return out;
+}
+const clockOf = (call: [number, number][], mic: [number, number][]) => new ReplayClock({ call: new TimeMap(call), mic: new TimeMap(mic) });
+const seeksOf = (s: Sim, track: TrackId) => s.log.flatMap((l) => l.acts.filter((a) => a.kind === "seek" && a.track === track));
+
+test("crossedGap: an edge exactly on a tick, and no gap crossed", () => {
+  const m = new TimeMap(withGaps([10, 15]));
+  assert.deepEqual(crossedGap(m, 9.98, 10.0), { start: 10, end: 15, file: 10 });
+  assert.equal(crossedGap(m, 10.0, 10.02), null); // resumed at the edge: not crossed again
+  assert.equal(crossedGap(m, 5, 9.99), null);
+  assert.equal(crossedGap(m, 10.02, 9.0), null); // backwards (a seek)
+});
+
+test("uninterrupted playback across a call gap", () => {
+  const s = new Sim(clockOf(withGaps([10, 15]), ID));
+  s.seek(9.99);
+  assert.equal(s.clock.master, "call");
+  s.tick(); // call file 10.01 crosses its edge
+  assert.equal(s.clock.master, "mic");
+  assert.ok(s.clock.time >= 10.0 && s.clock.time <= 10.02, `${s.clock.time}`);
+  assert.ok(!s.playing.has("call"));
+  let prev = s.clock.time;
+  while (s.clock.time < 14.99) {
+    s.tick();
+    assert.ok(s.clock.time - prev <= 0.02 + 1e-9 && s.clock.time >= prev, `step ${prev} → ${s.clock.time}`);
+    prev = s.clock.time;
+  }
+  assert.deepEqual(seeksOf(s, "mic"), [], "the mic is never re-synced past its speech");
+  s.runUntil(15.05);
+  assert.equal(s.clock.master, "call");
+  assert.ok(s.playing.has("call"));
+  const resumed = seeksOf(s, "call").at(-1);
+  assert.ok(resumed?.kind === "seek" && resumed.to >= 10.0 && resumed.to < 10.02, `the call resumes at its edge: ${JSON.stringify(resumed)}`);
+  assert.ok(s.clock.time >= 15.05 && s.clock.time < 15.08, `${s.clock.time}`);
+});
+
+test("seek into a call gap: the mic is master, the call waits", () => {
+  const s = new Sim(clockOf(withGaps([10, 15]), ID));
+  const acts = s.seek(12);
+  assert.equal(s.clock.master, "mic");
+  assert.deepEqual(s.clock.active(), ["mic"]);
+  assert.ok(acts.some((a) => a.kind === "pause" && a.track === "call"));
+  assert.equal(s.pos.mic, 12);
+  s.runUntil(15.01);
+  assert.equal(s.clock.master, "call");
+});
+
+test("the follower is paused in its gap and resumes at the mapped position", () => {
+  const s = new Sim(clockOf(ID, withGaps([20, 21])));
+  s.seek(19.9);
+  s.runUntil(20.5);
+  assert.ok(!s.playing.has("mic"), "the mic is paused: silence");
+  assert.equal(s.clock.master, "call");
+  s.runUntil(21.05);
+  assert.ok(s.playing.has("mic"));
+  assert.ok(Math.abs(s.pos.mic! - (s.clock.time - 1)) < 0.05, "mic file = meeting time − its 1 s gap");
+});
+
+test("a pause (both tracks in a gap) is skipped whole", () => {
+  const s = new Sim(clockOf(withGaps([60, 90]), withGaps([60, 90])));
+  s.seek(59.9);
+  s.runUntil(60.2);
+  assert.ok(s.log.some((l) => Math.abs(l.time - 90) < 1e-6), "jumps 60 → 90");
+  assert.ok(!s.log.some((l) => l.time > 60.001 && l.time < 89.999));
+  assert.deepEqual(new Set(s.clock.active()), new Set(["call", "mic"]));
+  // a seek into the pause lands at its end
+  s.seek(75);
+  assert.ok(Math.abs(s.clock.time - 90) < 1e-9);
+});
+
+test("overlapping gaps: the call missing [10, 15), the mic [12, 18)", () => {
+  const s = new Sim(clockOf(withGaps([10, 15]), withGaps([12, 18])));
+  s.seek(9.9);
+  const masterAt = (t: number) => { s.runUntil(t); return s.clock.master; };
+  assert.equal(masterAt(11), "mic", "the mic plays 10–12");
+  s.runUntil(12.1);
+  assert.ok(s.log.some((l) => Math.abs(l.time - 15) < 1e-6) && !s.log.some((l) => l.time > 12.001 && l.time < 14.999), "12 → 15");
+  assert.equal(masterAt(16), "call");
+  assert.ok(!s.playing.has("mic"), "the call alone 15–18");
+  s.runUntil(18.05);
+  assert.deepEqual(new Set(s.clock.active()), new Set(["call", "mic"]));
+});
+
+test("overlapping gaps: the mic missing [10, 15), the call [12, 18)", () => {
+  const s = new Sim(clockOf(withGaps([12, 18]), withGaps([10, 15])));
+  s.seek(9.9);
+  s.runUntil(11);
+  assert.equal(s.clock.master, "call");
+  assert.ok(!s.playing.has("mic"), "the call plays 10–12");
+  s.runUntil(12.1);
+  assert.ok(s.log.some((l) => Math.abs(l.time - 15) < 1e-6) && !s.log.some((l) => l.time > 12.001 && l.time < 14.999), "12 → 15");
+  s.runUntil(16);
+  assert.equal(s.clock.master, "mic", "the mic is master 15–18");
+  s.runUntil(18.05);
+  assert.equal(s.clock.master, "call", "the call takes the clock back at 18");
+});
+
+test("re-sync safeguards with a mapped target", () => {
+  // the mic starts 0.5 s late: its target is meeting time − 0.5
+  const late: [number, number][] = [[0.5, 0], [100.5, 1600000]];
+  const fresh = () => {
+    const s = new Sim(clockOf(ID, late));
+    s.seek(30);
+    s.now += 10; // well past the seek's cooldown
+    return s;
+  };
+  let s = fresh();
+  s.pos.mic! += 0.2;
+  assert.deepEqual(s.tick(0.02, true), [], "busy: no seek");
+  s = fresh();
+  s.pos.mic! += 0.1;
+  assert.deepEqual(s.tick(), [], "0.1 s is under the threshold");
+  s = fresh();
+  s.pos.mic! += 0.2;
+  const acts = s.tick();
+  assert.equal(acts.length, 1);
+  assert.ok(acts[0].kind === "seek" && Math.abs(acts[0].to - 29.52) < 1e-6, JSON.stringify(acts));
+  // 1 s after a user seek: none; after 3 s: one
+  s = new Sim(clockOf(ID, late));
+  s.seek(30);
+  s.now += 1;
+  s.pos.mic! += 0.2;
+  assert.deepEqual(s.tick(), []);
+  s.now += RESYNC_COOLDOWN_S;
+  assert.equal(s.tick().length, 1);
+});
+
+test("an edge transfer 1 s after a user seek still happens, and the next correction waits 3 s from it", () => {
+  const s = new Sim(clockOf(withGaps([10, 15]), ID));
+  s.seek(9.0);
+  s.now += 0.95;
+  s.pos.mic! -= 0.2; // drifted: the handover must still be at the edge
+  s.tick(0.05); // call 9.05 → cooldown says no correction
+  for (let i = 0; i < 5; i++) s.tick(0.2); // call crosses 10 at ~1 s after the seek
+  const handover = s.log.findIndex((l) => l.master === "mic");
+  assert.ok(handover >= 0, "the clock went to the mic at the edge");
+  assert.ok(s.log[handover].acts.some((a) => a.kind === "seek" && a.track === "mic"), "the mic is moved to the gap's start");
+  const at = s.clock.lastSeek;
+  // back to both tracks after 15 s, then a drift: no correction before 3 s from the last move
+  s.runUntil(15.1);
+  const moved = s.clock.lastSeek;
+  assert.ok(moved >= at);
+  s.pos.mic! += 0.3;
+  assert.deepEqual(s.tick(0.02).filter((a) => a.kind === "seek"), []);
+  s.now = moved + RESYNC_COOLDOWN_S;
+  assert.equal(s.tick(0.02).filter((a) => a.kind === "seek").length, 1);
+});
+
+test("highlight lookups at meeting times", () => {
+  // lines in meeting time; the call lost 10–15, so call file 12 is meeting 17
+  const starts = [0, 9, 16, 20];
+  const call = new TimeMap(withGaps([10, 15]));
+  assert.equal(lineAt(starts, call.toMeeting(12)), 2);
+  assert.equal(lineAt(starts, call.toMeeting(9.5)), 1);
 });

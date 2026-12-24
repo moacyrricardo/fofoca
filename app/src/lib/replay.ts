@@ -2,6 +2,7 @@
 // besides types, so `npm test` can run this file under plain Node.
 
 import type { Segment } from "./types";
+import type { Gap, TimeMap } from "./timemap";
 
 /** How far the mic element may drift from the call element (the master clock) before it's reset. */
 export const DRIFT_S = 0.15;
@@ -17,6 +18,184 @@ export function resync(master: number, follower: number, sinceLastSeek = Infinit
   tolerance = DRIFT_S): number | null {
   if (busy || sinceLastSeek < RESYNC_COOLDOWN_S) return null;
   return Math.abs(master - follower) > tolerance ? master : null;
+}
+
+// ---- Spec 021: both tracks on the meeting-time timeline
+
+export type TrackId = "call" | "mic";
+/** What the player does to an element: set its position, pause it (silence in a gap), play it. */
+export type ReplayAction =
+  | { kind: "seek"; track: TrackId; to: number }
+  | { kind: "pause"; track: TrackId }
+  | { kind: "play"; track: TrackId };
+/** A track taking the clock at a gap edge isn't moved when it's already this close to its target. */
+export const HANDOVER_S = 0.08;
+
+type MapLike = Pick<TimeMap, "toFile" | "toMeeting" | "gaps" | "gapAt">;
+
+/** The gap whose file edge lies in `(prevFile, nowFile]`, or null: a gap has no length in the file,
+ *  so an element plays straight across it and only this edge check sees it. */
+export function crossedGap(map: Pick<TimeMap, "gaps">, prevFile: number, nowFile: number): Gap | null {
+  if (!(nowFile > prevFile)) return null;
+  return map.gaps().find((g) => prevFile < g.file && g.file <= nowFile) ?? null;
+}
+
+/** The replay clock (spec 021 §3): `time` is meeting time, read from the master element through
+ *  its map. The call is master unless it's in a gap or absent. Each step, before any re-sync, it
+ *  checks whether an element crossed a gap edge: that element pauses at the edge (silence) and,
+ *  if it was master, the clock goes to the other track at the gap's start; it resumes when `time`
+ *  reaches the gap's end. When both lack audio, only that shared time is skipped. Re-sync keeps
+ *  014's safeguards (busy, cooldown, `DRIFT_S`) with a mapped target; a handover at an edge isn't a
+ *  correction: it happens whatever the cooldown, and counts as a seek. Pure: the player applies
+ *  the returned actions. */
+export class ReplayClock {
+  time = 0;
+  master: TrackId;
+  /** When the follower was last moved (caller's clock, s): by a correction, a handover or a seek. */
+  lastSeek = -Infinity;
+  private waiting: Partial<Record<TrackId, { until: number; file: number }>> = {};
+  private prev: Partial<Record<TrackId, number>> = {};
+
+  constructor(private maps: Partial<Record<TrackId, MapLike>>) {
+    this.master = maps.call ? "call" : "mic";
+  }
+
+  tracks(): TrackId[] {
+    return (["call", "mic"] as TrackId[]).filter((t) => this.maps[t]);
+  }
+
+  /** Tracks that should be playing: not waiting out a gap. */
+  active(): TrackId[] {
+    return this.tracks().filter((t) => !this.waiting[t]);
+  }
+
+  private wait(t: TrackId, g: Gap, acts: ReplayAction[]) {
+    this.waiting[t] = { until: g.end, file: g.file };
+    this.prev[t] = g.file;
+    acts.push({ kind: "pause", track: t }, { kind: "seek", track: t, to: g.file });
+  }
+
+  /** Back from a gap at the current time (its edge when `time` is exactly the gap's end). */
+  private resume(t: TrackId, acts: ReplayAction[]) {
+    const w = this.waiting[t]!;
+    delete this.waiting[t];
+    const to = Math.max(w.file, this.maps[t]!.toFile(this.time) ?? w.file);
+    this.prev[t] = to;
+    acts.push({ kind: "seek", track: t, to }, { kind: "play", track: t });
+  }
+
+  /** No track has audio here: jump to the earlier gap end, where one has audio again. */
+  private settle(acts: ReplayAction[], now: number) {
+    if (!this.active().length) {
+      const until = Math.min(...this.tracks().map((t) => this.waiting[t]!.until));
+      if (Number.isFinite(until)) {
+        this.time = until;
+        for (const t of this.tracks()) if (this.waiting[t]!.until <= until) this.resume(t, acts);
+        this.lastSeek = now;
+      }
+    }
+    const a = this.active();
+    if (a.length) this.master = a.includes("call") ? "call" : a[0];
+  }
+
+  /** User seek to meeting time `t`: each element to `toFile(t)`, one inside a gap waits there. */
+  seek(t: number, now: number): ReplayAction[] {
+    const acts: ReplayAction[] = [];
+    for (const track of this.tracks()) {
+      const map = this.maps[track]!;
+      const f = map.toFile(t);
+      if (f === null) {
+        const g = map.gapAt(t);
+        if (g) { this.wait(track, g, acts); continue; }
+      }
+      const to = Math.max(0, f ?? t);
+      if (this.waiting[track]) { delete this.waiting[track]; acts.push({ kind: "play", track }); }
+      this.prev[track] = to;
+      acts.push({ kind: "seek", track, to });
+    }
+    this.time = t;
+    this.lastSeek = now;
+    this.settle(acts, now);
+    return acts;
+  }
+
+  /** An element reached its end: it waits for good. Returns true when nothing is left to play. */
+  ended(track: TrackId): boolean {
+    if (!this.maps[track]) return !this.active().length;
+    this.waiting[track] = { until: Infinity, file: this.prev[track] ?? 0 };
+    const a = this.active();
+    if (a.length) this.master = a.includes("call") ? "call" : a[0];
+    return !a.length;
+  }
+
+  /** One tick: `files` are the elements' positions (s), `now` the caller's clock (s), `busy` when
+   *  either element is seeking or buffering (its position is stale). */
+  step(files: Partial<Record<TrackId, number>>, now: number, busy = false): ReplayAction[] {
+    const acts: ReplayAction[] = [];
+    // 1. gap edges crossed since the last tick
+    let crossed = false;
+    for (const t of this.active()) {
+      const cur = files[t];
+      if (cur === undefined) continue;
+      const prev = this.prev[t];
+      const g = prev === undefined ? null : crossedGap(this.maps[t]!, prev, cur);
+      if (g) {
+        this.wait(t, g, acts);
+        if (t === this.master) { this.time = g.start; crossed = true; }
+      } else this.prev[t] = cur;
+    }
+    // 2. the clock
+    if (!crossed && !this.waiting[this.master] && files[this.master] !== undefined) {
+      this.time = this.maps[this.master]!.toMeeting(files[this.master]!);
+    }
+    // 3. the master is in a gap: the other track takes the clock from the gap's start
+    if (this.waiting[this.master]) {
+      const other = this.active()[0];
+      if (other) {
+        const map = this.maps[other]!;
+        const target = map.toFile(this.time);
+        const g = target === null ? map.gapAt(this.time) : null;
+        if (g) this.wait(other, g, acts);
+        else {
+          const to = Math.max(0, target ?? this.time);
+          const at = files[other];
+          if (at === undefined || Math.abs(at - to) > HANDOVER_S) {
+            acts.push({ kind: "seek", track: other, to });
+            this.prev[other] = to;
+          } else {
+            // close enough: no seek, and the clock follows where it really is
+            this.time = Math.max(this.time, map.toMeeting(at));
+          }
+          this.master = other;
+          this.lastSeek = now;
+        }
+      }
+    }
+    // 4. a gap ended: that track comes back (and the call takes the clock back)
+    for (const t of this.tracks()) {
+      const w = this.waiting[t];
+      if (w && this.time >= w.until - 1e-9) { this.resume(t, acts); this.lastSeek = now; }
+    }
+    this.settle(acts, now);
+    // 5. re-sync the follower: 014's safeguards, the target mapped
+    const a = this.active();
+    if (a.length === 2) {
+      const follower: TrackId = this.master === "call" ? "mic" : "call";
+      const map = this.maps[follower]!;
+      const target = map.toFile(this.time);
+      const g = target === null ? map.gapAt(this.time) : null;
+      if (g) this.wait(follower, g, acts);
+      else if (files[follower] !== undefined && target !== null) {
+        const to = resync(Math.max(0, target), files[follower]!, now - this.lastSeek, busy);
+        if (to !== null) {
+          acts.push({ kind: "seek", track: follower, to });
+          this.prev[follower] = to;
+          this.lastSeek = now;
+        }
+      }
+    }
+    return acts;
+  }
 }
 
 export const RATES = [1, 1.25, 1.5, 2];
