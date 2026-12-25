@@ -560,3 +560,9 @@ backend's pause/resume `at_s` change, which belongs with the session's Pause/Res
   a gap ending at that anchor, at file 0: the track waits through the same logic as any gap and
   starts at file 0 when meeting time reaches it. The player starts each meeting with `seek(0)`, so
   the first play goes through it too.
+- **A short interval before a shared gap** (re-review of `ea0f1a5`): the span before a shared gap
+  is capped at the gap, so 5 s before a 2 s drop on both tracks stayed under the 8 s minimum and
+  was never cut without a pause flush, and two pauses queued together shared one flush flag. Once
+  both clocks have passed a shared gap's start, `timing::cut_before_gap` cuts the whole samples
+  left before it, even under the minimum, and the gap is skipped. A pause becomes such a gap once
+  resumed, so no queued pause depends on the flush.

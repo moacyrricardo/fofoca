@@ -537,7 +537,7 @@ impl Worker {
     /// it. Each track's samples go to its WAV as they're taken. Returns the chunk's length in
     /// samples, 0 when there's nothing to cut yet.
     fn next_chunk(&mut self, chunk: usize, min_chunk: usize, stopping: bool, flush: &mut bool, mic_wav: &mut WavAppender, sys_wav: &mut WavAppender) -> Result<usize> {
-        use crate::timing::{chunk_end, chunk_start, gridded, taken_through, TimeMap, TrackView};
+        use crate::timing::{chunk_end, chunk_start, cut_before_gap, gridded, taken_through, TimeMap, TrackView};
         let rate = SAMPLE_RATE as f64;
         let (mc, sc) = (self.mic.buffer.clock(), self.sys.buffer.clock());
         let (mm, sm) = (TimeMap::from_anchors(&mc.live_anchors(), SAMPLE_RATE), TimeMap::from_anchors(&sc.live_anchors(), SAMPLE_RATE));
@@ -545,6 +545,7 @@ impl Worker {
         self.grid_a = a;
         let known = [mc.known_until(), sc.known_until()];
         let ended = [self.mic.buffer.ended(), self.sys.buffer.ended()];
+        let to_gap = cut_before_gap(known, ended, a, limit, SAMPLE_RATE);
         let limit = limit.unwrap_or(f64::INFINITY);
         let span = |take_all| chunk_end(known, ended, take_all).map_or(0, |e| ((e.min(limit) - a).max(0.0) * rate).floor() as usize);
         let grid = |len: usize| {
@@ -563,6 +564,9 @@ impl Worker {
             *flush = false;
             let n = span(true);
             (n, Some(grid(n)))
+        } else if to_gap > 0 {
+            // both clocks are past a shared gap: what's before it goes now, even under the minimum
+            (to_gap, Some(grid(to_gap)))
         } else if min_chunk > 0 && self.asr.is_some() && available >= min_chunk && available >= self.pause_checked_at + SAMPLE_RATE as usize / 2 {
             // Whisper is idle and there's no backlog: end the chunk at the first natural
             // pause instead of waiting for a full one (spec 010).
