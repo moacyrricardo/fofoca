@@ -400,6 +400,17 @@ pub fn chunk_start(maps: [&TimeMap; 2], a: f64, rate: u32) -> (f64, Option<f64>)
     }
 }
 
+/// Samples to cut now before the shared gap at `limit`, once both clocks have passed its start:
+/// all the whole samples left, even under the minimum chunk, since nothing more can join the chunk.
+/// Each pause becomes such a gap once resumed, so no pause depends on a flush. 0 when there's no
+/// such gap yet.
+pub fn cut_before_gap(known: [Option<f64>; 2], ended: [bool; 2], a: f64, limit: Option<f64>, rate: u32) -> usize {
+    match (limit, chunk_end(known, ended, false)) {
+        (Some(limit), Some(e)) if e >= limit => ((limit - a).max(0.0) * rate as f64).floor() as usize,
+        _ => 0,
+    }
+}
+
 /// How far a chunk may reach: until both tracks' clocks have passed it (`known`: the meeting time
 /// of each track's last read), or a track has stopped (`ended`), when the other one decides.
 /// `take_all` (stop, pause flush) runs to the later track, the shorter one padded with zeros.
@@ -756,6 +767,41 @@ mod tests {
         // a whole sample or more before the gap: cut up to it as before
         assert_eq!(chunk_start([&mic, &call], 9.9, R), (9.9, Some(10.000045)));
         assert_eq!(chunk_start([&mic, &call], 41.0, R), (41.0, None));
+    }
+
+    /// Cut the way `next_chunk` does when it's under the minimum and there's no flush: only before
+    /// confirmed shared gaps. Returns the cuts as meeting-time intervals.
+    fn cuts_before_gaps(maps: [&TimeMap; 2], known: f64) -> Vec<(f64, f64)> {
+        let (mut a, mut out) = (0.0, vec![]);
+        loop {
+            let (start, limit) = chunk_start(maps, a, R);
+            let n = cut_before_gap([Some(known), Some(known)], [false, false], start, limit, R);
+            if n == 0 {
+                return out;
+            }
+            a = start + n as f64 / R as f64;
+            out.push((start, a));
+        }
+    }
+
+    #[test]
+    fn a_short_interval_before_a_shared_drop_is_cut_below_the_minimum() {
+        // 5 s of audio, a 2 s drop on both tracks, then 40 s more
+        let m = TimeMap::from_anchors(&[(0.0, 0), (5.0, 80_000), (7.0, 80_000), (47.0, 720_000)], R);
+        let c = TimeMap::from_anchors(&[(0.0, 0), (5.0, 80_000), (7.0, 80_000), (47.0, 720_000)], R);
+        assert_eq!(cuts_before_gaps([&m, &c], 47.0), vec![(0.0, 5.0)], "the 5 s go now, under the 8 s minimum");
+        assert_eq!(chunk_start([&m, &c], 5.0, R), (7.0, None), "then the drop is skipped and the rest goes on");
+        // not yet confirmed: one clock hasn't reached the drop
+        assert_eq!(cut_before_gap([Some(4.0), Some(47.0)], [false, false], 0.0, Some(5.0), R), 0);
+    }
+
+    #[test]
+    fn two_queued_pauses_before_stop_are_each_cut_at() {
+        // pauses at 10–20 s and 22–30 s, both resumed before the worker got to them (one flush flag)
+        let anchors = [(0.0, 0), (10.0, 160_000), (20.0, 160_000), (22.0, 192_000), (30.0, 192_000), (40.0, 352_000)];
+        let (m, c) = (TimeMap::from_anchors(&anchors, R), TimeMap::from_anchors(&anchors, R));
+        assert_eq!(cuts_before_gaps([&m, &c], 40.0), vec![(0.0, 10.0), (20.0, 22.0)], "no pause lost, the 2 s one too");
+        assert_eq!(chunk_start([&m, &c], 22.0, R), (30.0, None));
     }
 
     #[test]
