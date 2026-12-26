@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use fofoca_core::calendar::{CalendarEvent, CalendarSettings, CalendarSource, Calendars, Keyring};
 use fofoca_core::config::config_path;
 use fofoca_core::model::Meeting;
+use fofoca_core::pipeline::{self, Step};
+use fofoca_core::scheduler::{Class, ProcessingEvent, Scheduler};
 use fofoca_core::{Config, MeetingMeta, Session, SessionEvent, StartInfo, Store};
 use serde::Serialize;
 use tauri::image::Image;
@@ -24,12 +26,14 @@ struct AppState {
     store: Store,
     session: Mutex<Option<Session>>,
     starting: Mutex<()>,
+    /// Set once a quit without a save is decided; no recording starts after it (028 review S2).
+    quitting: AtomicBool,
     quit_after_save: AtomicBool,
     calendars: Calendars<Keyring>,
     /// Serves replay audio (spec 014 fix).
     media: fofoca_core::media::MediaServer,
-    /// Imports run here, one at a time (spec 012).
-    jobs: fofoca_core::jobs::Jobs,
+    /// After-call steps, imports and re-runs, by resource (spec 028).
+    scheduler: Scheduler,
     /// Upcoming events, refreshed at most every CALENDAR_TTL unless forced.
     upcoming: Mutex<Option<(Instant, Upcoming)>>,
     /// GPU probe and model downloads (spec 015).
@@ -142,9 +146,9 @@ async fn separate_speakers(app: AppHandle, id: String, separate_mic: Option<bool
             return Err("this meeting is still being recorded".to_string());
         }
         // Held from the choice through separating and writing the result: no other speakers run
-        // (e.g. after leaving and reopening the meeting) and no queued processing can read an
-        // older choice and write over this one (spec 025).
-        let _hold = state.jobs.hold(&id).map_err(err)?;
+        // (e.g. after leaving and reopening the meeting) and no processing can be queued to read
+        // an older choice and write over this one (spec 025). Refused while it is being processed.
+        let _hold = state.scheduler.hold(&id).map_err(err)?;
         if let Some(on) = separate_mic {
             fofoca_core::pipeline::set_separate_mic(&state.store, &id, on).map_err(err)?;
         }
@@ -166,6 +170,9 @@ async fn write_notes(app: AppHandle, id: String) -> CmdResult<Meeting> {
         let state = app.state::<AppState>();
         if state.session.lock().unwrap().is_some() {
             return Err("a recording is running — the GPU is busy with it".to_string());
+        }
+        if state.scheduler.is_pending(&id) {
+            return Err("this meeting is still being processed".to_string());
         }
         let m = state.store.load(&id).map_err(err)?;
         let server = fofoca_core::servers::ModelServer::start(fofoca_core::servers::Kind::Llm, &state.cfg(), state.cfg().workflow.notes_device).map_err(err)?;
@@ -191,6 +198,9 @@ fn set_keep_audio(state: State<AppState>, id: String, keep: bool) -> CmdResult<M
 fn delete_audio(state: State<AppState>, id: String) -> CmdResult<Meeting> {
     if state.session.lock().unwrap().as_ref().is_some_and(|s| s.meeting.id == id) {
         return Err("this meeting is still being recorded".into());
+    }
+    if state.scheduler.is_pending(&id) {
+        return Err("this meeting is still being processed — its steps read the audio".into());
     }
     fofoca_core::retention::delete_audio(&state.store, &id).map_err(err)?;
     state.store.load(&id).map_err(err)
@@ -283,7 +293,7 @@ async fn pick_recording(app: AppHandle) -> CmdResult<Option<String>> {
 }
 
 /// Create a meeting for a recording made elsewhere and queue its processing (spec 012). Returns
-/// right away; progress arrives as `job` events.
+/// right away; progress arrives as `processing` events (spec 028).
 #[tauri::command]
 fn import_recording(state: State<AppState>, path: String, title: Option<String>, labels: Option<Vec<String>>) -> CmdResult<MeetingMeta> {
     let src = std::path::PathBuf::from(&path);
@@ -299,7 +309,13 @@ fn import_recording(state: State<AppState>, path: String, title: Option<String>,
             ..Default::default()
         })
         .map_err(err)?;
-    state.jobs.import(meta.id.clone(), src).map_err(err)?;
+    let src = src.canonicalize().unwrap_or(src);
+    let meta = pipeline::queue_graph(&state.store, &meta.id, &pipeline::rerun_graph(&state.cfg(), true, true), |m| {
+        m.import_source = Some(src.display().to_string());
+        m.finished = true;
+    })
+    .map_err(err)?;
+    state.scheduler.enqueue(&meta.id, Class::User).map_err(err)?;
     Ok(meta)
 }
 
@@ -316,7 +332,52 @@ fn check_retranscribe(store: &Store, id: &str, recording_id: Option<&str>) -> Cm
 fn retranscribe(state: State<AppState>, id: String) -> CmdResult<()> {
     let session = state.session.lock().unwrap();
     check_retranscribe(&state.store, &id, session.as_ref().map(|s| s.meeting.id.as_str()))?;
-    state.jobs.retranscribe(id).map_err(err)
+    if state.scheduler.is_pending(&id) {
+        return Err("processing already queued for this meeting".into());
+    }
+    pipeline::queue_rerun(&state.store, &state.cfg(), &id).map_err(err)?;
+    state.scheduler.enqueue(&id, Class::User).map_err(err)
+}
+
+/// Run a failed step again, first (spec 028, D7).
+#[tauri::command]
+fn retry_step(state: State<AppState>, id: String, step: String) -> CmdResult<()> {
+    let step = Step::parse(&step).ok_or_else(|| format!("no step {step:?}"))?;
+    state.scheduler.retry(&id, step).map_err(err)
+}
+
+/// Every meeting being processed now (the UI asks when it opens).
+#[tauri::command]
+fn processing_state(state: State<AppState>) -> Vec<ProcessingEvent> {
+    state.scheduler.snapshot()
+}
+
+/// Quit without waiting: processing goes on at the next start (spec 028, D9). Refused once a
+/// recording runs or is starting: a Quit prompt shown before it is stale, and exiting now would
+/// drop the recording unsaved.
+#[tauri::command]
+fn quit_now(app: AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    claim_quit(&state.starting, &state.session, &state.quitting)?;
+    app.exit(0);
+    Ok(())
+}
+
+/// A stopped meeting may be left by a quit only once its after-call graph is stored (it always
+/// holds at least `retention`): an empty `queued` means the Stop write failed.
+fn saved_for_quit(meeting: &MeetingMeta) -> bool {
+    !meeting.queued.is_empty()
+}
+
+/// Decide to quit without a save, serialized with recording starts: none is live or starting,
+/// and none can start after this returns `Ok`.
+fn claim_quit<T>(starting: &Mutex<()>, session: &Mutex<Option<T>>, quitting: &AtomicBool) -> CmdResult<()> {
+    let _starting = starting.try_lock().map_err(|_| "a recording is starting — stop it before quitting")?;
+    if session.lock().unwrap().is_some() {
+        return Err("a recording is running — stop it before quitting".into());
+    }
+    quitting.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -343,6 +404,9 @@ fn start_recording(app: &AppHandle, info: impl FnOnce(&AppState) -> StartInfo) -
     // Reserve before calendar I/O. Keep the session slot available to UI queries
     // and reject overlapping starts instead of queuing a second meeting.
     let _starting = state.starting.try_lock().map_err(|_| "a recording is already starting")?;
+    if state.quitting.load(Ordering::SeqCst) {
+        return Err("fo-foca is quitting".into());
+    }
     if state.session.lock().unwrap().is_some() {
         return Err("a recording is already running".into());
     }
@@ -359,26 +423,46 @@ fn start_recording(app: &AppHandle, info: impl FnOnce(&AppState) -> StartInfo) -
             let state = handle.state::<AppState>();
             let mut slot = state.session.lock().unwrap();
             slot.take();
-            state.jobs.set_recording(false);
+            // Spec 028: the slot is free; the meeting's steps (written at Stop) go to the scheduler.
+            state.scheduler.recording(false, &state.cfg());
+            if let SessionEvent::Finished { meeting } = &e {
+                if let Err(error) = state.scheduler.enqueue(&meeting.id, Class::AfterCall) {
+                    let _ = handle.emit("session", SessionEvent::Error { message: format!("queueing the processing: {error:#}") });
+                }
+            }
             tray::session_event(&handle, &e);
             let _ = handle.emit("session", &e);
-            if state.quit_after_save.swap(false, Ordering::Relaxed) && matches!(e, SessionEvent::Finished { .. }) {
-                handle.exit(0);
+            if state.quit_after_save.swap(false, Ordering::Relaxed) {
+                if let SessionEvent::Finished { meeting } = &e {
+                    if saved_for_quit(meeting) {
+                        handle.exit(0);
+                    } else {
+                        // 028 review S3: its processing isn't stored; quitting would lose it.
+                        let message = "fo-foca stays open: this meeting's processing couldn't be saved. Retranscribe it from the meeting, then quit.".to_string();
+                        let _ = handle.emit("session", SessionEvent::Error { message });
+                    }
+                }
             }
             return;
         }
         tray::session_event(&handle, &e);
         let _ = handle.emit("session", &e);
     });
-    // imports give the GPU back while we record (spec 012)
-    state.jobs.set_recording(true);
+    // Spec 028: background steps holding what the live lane needs are cancelled and requeued;
+    // capture starts at once, the first live model load waits (at most 3 s) for them to stop.
+    let cfg = state.cfg();
+    state.scheduler.recording(true, &cfg);
+    let gate_app = app.clone();
+    let gate: fofoca_core::session::Gate = Box::new(move || {
+        gate_app.state::<AppState>().scheduler.wait_released(Duration::from_secs(3));
+    });
     // Spec 027 D5: the stop scan reads the screenshot setting when it runs, from the live config.
     let shots_app = app.clone();
     let shots: fofoca_core::screenshots::SettingsSource = Arc::new(move || shots_app.state::<AppState>().cfg().screenshots);
-    let session = match Session::start(state.cfg(), state.store.clone(), &info, sink, shots) {
+    let session = match Session::start_gated(cfg.clone(), state.store.clone(), &info, sink, shots, Some(gate)) {
         Ok(s) => s,
         Err(e) => {
-            state.jobs.set_recording(false);
+            state.scheduler.recording(false, &cfg);
             return Err(err(e));
         }
     };
@@ -548,16 +632,19 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let cfg_handle = handle.clone();
-            let jobs = fofoca_core::jobs::Jobs::start(
+            let launch_cfg = cfg.clone();
+            // Spec 028: queues the work a quit or a crash left, and runs it.
+            let scheduler = Scheduler::start(
                 store.clone(),
-                Arc::new(move || cfg_handle.state::<AppState>().cfg()),
+                // AppState is managed just below; until then, the config read at launch.
+                Arc::new(move || cfg_handle.try_state::<AppState>().map_or_else(|| launch_cfg.clone(), |s| s.cfg())),
                 Arc::new(move |e| {
-                    let _ = handle.emit("job", &e);
+                    let _ = handle.emit("processing", &e);
                 }),
             );
             // Replay (spec 014): meeting audio over loopback HTTP, token-guarded, meeting audio only.
             let media = fofoca_core::media::MediaServer::start(store.clone())?;
-            app.manage(AppState { cfg: RwLock::new(cfg.clone()), store: store.clone(), session: Mutex::new(None), starting: Mutex::new(()), quit_after_save: AtomicBool::new(false), calendars, upcoming: Mutex::new(None), jobs, media, settings: Default::default(), export: Default::default() });
+            app.manage(AppState { cfg: RwLock::new(cfg.clone()), store: store.clone(), session: Mutex::new(None), starting: Mutex::new(()), quitting: AtomicBool::new(false), quit_after_save: AtomicBool::new(false), calendars, upcoming: Mutex::new(None), scheduler, media, settings: Default::default(), export: Default::default() });
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("tray unavailable: {error}");
             }
@@ -607,6 +694,9 @@ pub fn run() {
             screenshots::set_screenshot_settings,
             import_recording,
             retranscribe,
+            retry_step,
+            processing_state,
+            quit_now,
             active_session,
             start_session,
             summarize_now,
@@ -625,6 +715,40 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running fo-foca");
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+
+    /// 028 review S2: a Quit prompt shown during processing must not end a recording started
+    /// after it, and no recording starts once the quit is decided.
+    #[test]
+    fn quit_now_is_refused_while_a_recording_runs_or_starts() {
+        let (starting, quitting) = (Mutex::new(()), AtomicBool::new(false));
+        let live = Mutex::new(Some("a recording"));
+        assert!(claim_quit(&starting, &live, &quitting).is_err());
+        let held = starting.lock().unwrap();
+        assert!(claim_quit(&starting, &Mutex::new(None::<&str>), &quitting).is_err(), "a start in progress");
+        drop(held);
+        assert!(!quitting.load(Ordering::SeqCst), "a refused quit changes nothing");
+        assert!(claim_quit(&starting, &Mutex::new(None::<&str>), &quitting).is_ok());
+        assert!(quitting.load(Ordering::SeqCst), "start_recording refuses from now on");
+    }
+}
+
+#[cfg(test)]
+mod saved_for_quit_tests {
+    use super::*;
+
+    /// 028 review S3: "Stop and save" quits only once the meeting's queue is on disk.
+    #[test]
+    fn quit_after_save_waits_for_a_stored_graph() {
+        let mut meeting: MeetingMeta = serde_json::from_str(r#"{"id":"m","title":"Example","started_at":"2026-01-01T09:00:00-03:00","finished":true}"#).unwrap();
+        assert!(!saved_for_quit(&meeting), "the Stop write failed: nothing is queued");
+        meeting.queued = vec!["retention".into()];
+        assert!(saved_for_quit(&meeting));
+    }
 }
 
 #[cfg(test)]

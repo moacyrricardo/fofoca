@@ -112,7 +112,7 @@ fn run() -> Result<()> {
         Some("transcript") => transcript(&cfg, &store, &args[1..]),
         Some("retranscribe") => {
             let id = args.get(1).context("usage: retranscribe <id>")?;
-            let report = pipeline::retranscribe(&store, &cfg, id, &offline_hooks())?;
+            let report = pipeline::retranscribe(&store, &cfg, id, &|_, _| {})?;
             println!("You {}, Call {}, tracks {:.1}s", report.tracks.you, report.tracks.call, report.tracks.took_s);
             println!("Speakers {}, notes {}", report.speakers, report.notes);
             Ok(())
@@ -200,16 +200,12 @@ fn transcript(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         }
         "use" if args.len() == 3 => {
             store.select_transcript(id, source.context(USAGE)?)?;
-            let (speakers, notes) = pipeline::finish_transcript(store, cfg, id, &offline_hooks(), false)?;
+            let (speakers, notes) = pipeline::finish_transcript(store, cfg, id)?;
             println!("Speakers {speakers}, notes {notes}");
         }
         _ => bail!(USAGE),
     }
     Ok(())
-}
-
-fn offline_hooks() -> pipeline::Hooks<'static> {
-    pipeline::Hooks { progress: &|_, _| {}, yield_gpu: &|| false }
 }
 
 
@@ -513,7 +509,9 @@ fn record(cfg: Config, store: Store, args: &[String]) -> Result<()> {
     // can't be read then can't say matching is still on, so nothing is scanned.
     let initial = cfg.screenshots.clone();
     let shots: fofoca_core::screenshots::SettingsSource = Arc::new(move || Config::load_or_create().map(|c| c.screenshots).unwrap_or_else(|_| fofoca_core::config::ScreenshotsConfig { enabled: false, ..initial.clone() }));
-    let session = Session::start(cfg, store, &StartInfo { title, labels, ..Default::default() }, sink, shots)?;
+    let mut cfg_after = cfg.clone();
+    let shots_after = shots.clone();
+    let session = Session::start(cfg, store.clone(), &StartInfo { title, labels, ..Default::default() }, sink, shots)?;
     let t0 = Instant::now();
     let mut asked = false;
     while t0.elapsed() < Duration::from_secs(seconds) {
@@ -530,7 +528,25 @@ fn record(cfg: Config, store: Store, args: &[String]) -> Result<()> {
     } else {
         session.stop(!args.iter().any(|a| a == "--no-summary"));
     }
+    let id = session.meeting.id.clone();
     session.wait();
+    if !store.dir(&id).join("meta.json").is_file() {
+        return Ok(()); // discarded
+    }
+    // Spec 028: the app's scheduler runs these in the background; here they run inline, as before.
+    let progress = |step: pipeline::Step, p: f64| eprint!("\r{:<13} {:3.0}%   ", step.id(), p * 100.0);
+    // The stop scan (the `screenshots` step) reads the setting as it is now (spec 027 D5).
+    cfg_after.screenshots = shots_after();
+    pipeline::run_queued(&store, &cfg_after, &id, &pipeline::Models::new(), &progress, &mut |step, outcome| {
+        eprintln!();
+        match outcome {
+            pipeline::Outcome::Done(Some(msg)) | pipeline::Outcome::Skipped(msg) => eprintln!("{}: {msg}", step.id()),
+            pipeline::Outcome::Done(None) => eprintln!("{}: done", step.id()),
+        }
+    })?;
+    if let Some(summary) = store.load(&id)?.summaries.iter().rev().find(|s| s.kind == fofoca_core::model::SummaryKind::Final) {
+        println!("--- final summary ---\n{}\n---", summary.text);
+    }
     Ok(())
 }
 
@@ -597,6 +613,12 @@ fn eval_notes(cfg: &Config, args: &[String]) -> Result<()> {
         audio_deleted_at: None,
         imported_from: None,
         separate_mic: false,
+        import_source: None,
+        queued: vec![],
+        queued_at: None,
+        rerun: false,
+        graph: 0,
+        skipped: vec![],
     };
     let speakers = Default::default();
     let transcript = prompts::transcript_text(&segments, &speakers, &cfg.language);
@@ -646,8 +668,9 @@ fn eval_notes(cfg: &Config, args: &[String]) -> Result<()> {
 
 /// Offline evaluation uses the same packed Call track as an import.
 fn transcribe_segments(cfg: &Config, samples: &[i16]) -> Result<Vec<fofoca_core::Segment>> {
-    let hooks = fofoca_core::pipeline::Hooks { progress: &|_, _| {}, yield_gpu: &|| false };
-    pipeline::transcribe_track(&mut pipeline::TrackAsr::new(None), fofoca_core::model::Track::Call, samples, cfg, &hooks)
+    let server = ModelServer::start(Kind::Whisper, cfg, cfg.live_devices().0)?;
+    let client = WhisperClient::new(&server.base_url)?;
+    pipeline::transcribe_track(&client, fofoca_core::model::Track::Call, samples, cfg, &|_| {}, &std::sync::atomic::AtomicBool::new(false))
 }
 
 /// Import a recording made elsewhere as a meeting (spec 012) and print its notes.
@@ -665,9 +688,8 @@ fn import(cfg: &Config, store: &Store, args: &[String]) -> Result<()> {
         ..Default::default()
     })?;
     eprintln!("meeting {} ({:.0}s of audio)", meta.id, info.duration_s);
-    let progress = |step: &str, p: f64| eprint!("\r{step:<13} {:3.0}%   ", p * 100.0);
-    let hooks = fofoca_core::pipeline::Hooks { progress: &progress, yield_gpu: &|| false };
-    fofoca_core::pipeline::run_import(store, cfg, &meta.id, &path, &hooks)?;
+    let progress = |step: pipeline::Step, p: f64| eprint!("\r{:<13} {:3.0}%   ", step.id(), p * 100.0);
+    pipeline::run_import(store, cfg, &meta.id, &path, &progress)?;
     eprintln!();
     let m = store.load(&meta.id)?;
     match &m.notes {

@@ -1,3 +1,6 @@
+Status: done
+Branch: moacyrricardo/spec-028-processing-queues-build
+
 # 028 — Processing queues tied to resources: record anytime, process in the background
 
 > **Decided: option A** of the concern this spec grew from (one queue per process, a scheduler over
@@ -385,6 +388,11 @@ All three landed on `main` before this spec was built, so it takes in their afte
 
 ## Known Gaps
 
+- **A failed final `timing.json` write is handled like a failed save** (spec 021). On `main`, it
+  stopped the after-call chain. Here the graph still runs, with the last periodic `timing.json`
+  (written every minute while recording), but the meeting is never `processed` and keeps its
+  audio, so Retranscribe can redo it. It is a disk-write failure, so a separate path for it
+  wasn't added.
 - **The app and the CLI can process the same meeting at once** (no cross-process step lock). The
   CLI runs graphs only when asked; a lock can follow the `meta.json` cross-process lock already
   noted after spec 025.
@@ -398,3 +406,233 @@ All three landed on `main` before this spec was built, so it takes in their afte
   in the session test harness (review of #53, S7).
 - **Heavy CPU work is simply off during recordings** (D6) until 026 is explained, so on an all-CPU
   setup nothing after-call runs during a long day of back-to-back calls.
+- **The Speakers tab's re-run and the Notes tab's rewrite still run inline**, outside the
+  scheduler, as before this spec. They don't wait for the heavy CPU slot, and a re-run started
+  during a recording breaks D6. Routing them through the scheduler as class 1 is a follow-up.
+  While a meeting is being processed, both refuse to run.
+- **Two Whisper servers at once share `whisper-server.log`**: a live lane on the CPU next to a
+  background step on the GPU. The second one truncates the first one's log.
+
+## Implementation Notes
+
+### How the build differed from the spec
+- **A `merge` step (light CPU) was added** between the track steps and `speakers` (written into
+  D3 after the spec review, #53 S2). It turns
+  `transcript.track-call.jsonl` and `transcript.track-you.jsonl` into `transcript.tracks.jsonl`
+  and the saved transcript, then removes the per-track files. The spec had `speakers` merge the
+  tracks, but then "speaker separation off" would have no merged transcript. `speakers` now needs
+  `merge` and `diarize`, and `notes` needs `speakers` or `merge`. `merge` also applies spec 020's
+  "keep the live transcript" rules, and the track steps check the same rules up front, so a
+  meeting with one track stored doesn't spend minutes on Whisper for nothing.
+- **Two meta fields beyond D8.**
+  - `skipped`: the steps of the current graph that were skipped. A meeting is `processed` once only
+    `retention` is left and `skipped` is empty, and this holds across a restart.
+  - `import_source`: the imported file's full path. `imported_from` holds only the file name, and
+    a `convert` resumed after a quit needs the path. Written into D8 after the spec review (#53
+    S3). Since then it is removed in the same write that records `convert` done
+    (`imports_cut_before_conversion_convert_their_own_same_named_files`).
+- **Imports are `finished` when they are queued**, so an import cut by a quit is picked up at the
+  next start (D8 re-queues `finished` meetings only).
+- **Threads.** Whisper and the text model each have a worker thread that lives as long as the
+  scheduler (the asr and llm lanes). This keeps a server loaded between consecutive steps (D7).
+  A server dies with the thread that started it (spec 013), so per-step threads would kill it.
+  `diarize` and disk/light steps get a thread each.
+- **Cancellation (D5).** Starting a recording sets the step's cancel flag and stops its lane's
+  server. Diarization checks the flag between segmentation windows and embeddings, ffmpeg is
+  killed, and a server that is still loading gives up. The session's first live model load waits
+  up to 3 s for the cancelled steps to stop (`Session::start_gated`, `Scheduler::wait_released`).
+  Capture starts at once.
+- **The final summary moved out of the session** into the `notes` step. If checked-notes
+  extraction fails, the step writes a plain summary and counts as skipped, as the session did.
+  The parse error isn't shown or stored. `Store::set_final_summary` replaces the final summary, so
+  re-running the step never adds a second one.
+- **Retention outside the graph** (the startup sweep, a Settings change) now leaves alone any
+  meeting with a queued step other than `retention`. This was found in the eval.
+- **D7.** A Retry makes the whole meeting class 1, not only the retried step. The Speakers-tab
+  re-run stays an inline call (see Known Gaps).
+- **CLI.** `retranscribe`, `import`, `record`, `diarize` and `transcript use` build their graph
+  and run it inline in graph order (`pipeline::run_queued`). They print the same reports as
+  before. After a failed step the CLI drops the rest of the graph (`abandon`), so the app never
+  picks up a graph the CLI gave up on.
+- **UI.**
+  - `Finished` no longer opens the meeting. The processing screen keeps following its steps and
+    offers "Open the notes" when they are done.
+  - The quit dialog also appears without a recording when meetings are still being processed, and
+    then offers Quit (`quit_now`).
+  - New commands: `retry_step`, `processing_state`, `quit_now`. The `job` event is now `processing`.
+- `pipeline::transcribe_tracks` has no production caller left. It stays as the inline
+  composition that spec 020's regression tests exercise.
+
+### Review fixes (PR #54)
+- **S1, a restart could publish one track alone.** `merge` removed the call track's file before
+  the mic track's and before its outcome was recorded, so a quit in between re-ran `merge` on the
+  mic track only, reported success, and let retention delete the audio. The per-track files now
+  stay until `record_outcome` has written the merge's outcome, and a merge that finds no file for
+  a track step recorded as done fails instead of publishing the other track
+  (`a_merge_cut_before_its_outcome_publishes_both_tracks_on_restart`).
+- **S2, a stale Quit prompt could end a new recording.** The prompt opened during processing (no
+  recording) stayed up when a recording then started from the tray or the calendar, and its Quit
+  exited at once, without saving the WAVs. `quit_now` (and the tray's direct quit) now decide
+  under the `starting` lock that no recording runs or is starting, and from then on
+  `start_recording` refuses. The UI closes the prompt on `Started`
+  (`quit_now_is_refused_while_a_recording_runs_or_starts`, in the Tauri crate).
+- **S3, a failed save could authorize deleting the audio.** A WAV append or finalization error
+  took the normal hand-off. With the live transcript on and the three after-call options off,
+  only `retention` was queued, so the meeting was `processed` and "after processing" deleted
+  what was saved (the base set `processed = false`). The hand-off now records the failure as
+  `capture` in `skipped`, in the same write as the graph, so the meeting is never `processed`
+  by it. If that write fails, the meeting is saved `finished` with nothing queued, and "quit
+  after save" stays open with an error instead of quitting (`saved_for_quit`). Tests:
+  `a_failed_save_never_authorizes_deleting_the_audio`, `quit_after_save_waits_for_a_stored_graph`.
+- **S4, a restart ignored Retranscribe on an unfinished meeting.** Retranscribe accepts audio a
+  crash left behind (`finished = false`), but neither the app nor the CLI set `finished`, so
+  the next start never resumed the graph, and success never set it as the base did. Both now
+  queue through `pipeline::queue_rerun`, which sets `finished = true` in the graph's write. A
+  live recording is still refused, and an unfinished meeting nobody asked for is still left
+  alone (`a_requested_recovery_resumes_after_a_restart`).
+- **S5, a noisy conversion could stall the heavy CPU slot.** `convert` piped ffmpeg's stderr but
+  read it only after ffmpeg exited. A decoder writing more than a pipe holds blocked on the
+  write, never exited, and held the slot until a recording cancelled it. stderr is now read on
+  its own thread while ffmpeg runs, keeping the last 4 KiB for the error message. Test:
+  `a_noisy_converter_neither_stalls_nor_floods_the_error` (1 MiB of stderr: success, failure,
+  and cancelled in under 3 s).
+- **#53 S4, "too little was said" kept the audio.** The build had `notes` skip a meeting too short
+  for a summary, so `after_processing` never deleted its audio. Spec 011 and the base counted it
+  as processed. `notes` is now done in that case, with the same notice
+  (`notes_with_too_few_words_are_done_and_retention_follows_processed`).
+- **#54 re-review S6, a failed live transcript could lose the only audio.** With the live
+  transcript on, the after-call transcript and speakers off, and notes asked for, a Whisper that
+  didn't start or a failed chunk left no words. `notes` then counted "too little was said" as
+  done, the meeting was `processed`, and retention deleted the audio. The session now notes any
+  speech that missed the live transcript. When no `merge` in the graph replaces that transcript,
+  the hand-off records `live_transcript` in `skipped`, so the meeting is never `processed` and
+  keeps its audio. A call that really was short is still processed
+  (`a_failed_live_transcript_without_a_replacement_keeps_the_audio`).
+- **#54 re-review S7, a failed import showed its path.** A file moved away before conversion
+  failed with an error naming its full path and ffmpeg's text, which the processing screen
+  showed, against D8. The error now names neither and says to Retry once the file is back
+  (`a_failed_conversion_shows_no_path`). ffmpeg's stderr is still drained, but no longer kept.
+  `import_source` was cleared in a second write after `convert`'s outcome, so an interruption
+  between the two kept the path. It is now cleared in the outcome's own write.
+- **#53 re-review S2.** The spec now says where `notes` gets its text without `merge` and that
+  record-only publishes its one track. The build already did both. New test:
+  `notes_without_merge_or_speakers_run_on_the_live_text`. The single-track case is
+  `record_only_and_import_have_no_live_backup`.
+- **#53 re-review S4, checked: `processed` is already set before retention runs.** `settle` runs
+  in the write that records the last step before `retention`, so the default policy's check sees
+  it. `notes_with_too_few_words_are_done_and_retention_follows_processed` (short call) and
+  `a_failed_live_transcript_without_a_replacement_keeps_the_audio` (short success and failure,
+  through retention) cover both cases. Only the spec text changed: D3 no longer calls too few
+  words a skip.
+- **#53 re-review S5, an app Retranscribe with nothing new redid speakers and notes on the old
+  text.** The CLI already stopped there; the app went on. `queue_rerun` now marks the graph
+  `rerun` (reset by any other graph). A skipped `merge` in such a graph clears the rest of
+  `queued` in the same write. The scheduler shows the dropped steps as skipped and lets the
+  meeting go, the earlier results stay, and the meeting isn't `processed`. `run_queued` re-reads
+  the queue before each step. `speakers` is skipped when this run's `diarize` was, instead of
+  reading an older `turns.json`. Tests: `a_skipped_merge_stops_a_rerun_and_speakers_ignore_old_turns`,
+  `a_rerun_with_nothing_new_stops_after_merge`. Not changed: the list's toast still says the
+  meeting "is ready" when such a re-run ends. The processing screen shows the reason.
+- **#53 re-review S4 (round 3), checked: a graph of only `retention` is settled at Stop.**
+  `queue_graph` runs `settle` in the Stop write, so with the live transcript on and the other
+  after-call steps off, the meeting is `processed` before `retention` runs. A restart in
+  between still deletes the audio of a successful call, and keeps it after lost speech or a
+  failed save (`retention_alone_is_settled_at_stop_and_survives_a_restart`). Spec text and
+  test only.
+- **#53 re-review S5 (round 3), a dropped re-run could still write.** A Retranscribe runs
+  `diarize` next to the GPU transcript. When `merge` dropped the graph, a late `diarize` could
+  still replace `turns.json` and record itself done, also into an immediate retry's graph. Each
+  graph now has a number (`graph`, raised by `queue_graph`). The scheduler records an outcome
+  with `record_run_outcome`, which checks under the meta lock that its graph is current and the
+  step still queued. A graph's `diarize` writes `turns.<n>.json`, which becomes `turns.json` in
+  its `speakers` outcome's write, and a dropped run's file is removed. The CLI and the Speakers
+  tab run outside graphs and still write `turns.json` directly
+  (`a_dropped_rerun_never_publishes_or_records_late`).
+- **#54 re-review S8, a dropped re-run could still block the meeting.** Only waiting steps were
+  retired when `merge` dropped the graph. A `diarize` that had failed kept the meeting
+  "processing", which blocked Retranscribe, and its Retry ran discarded work. A running one was
+  put back in its queue by a recording and ran again after it. Now a failed or waiting step of
+  the dropped graph is retired at once. A running one is cancelled and marked dropped, so
+  whatever it returns, it ends skipped, never requeued or retried. The meeting is let go once
+  it has stopped (`a_dropped_rerun_retires_failed_and_running_steps`: both orders, a recording
+  in between, and a restart).
+- **#54 re-review S9, an old skip blocked a manual speaker run.** After diarization was skipped
+  in a graph (models missing), running it by hand (the Speakers tab, `fofoca-cli diarize`) wrote
+  fresh turns. But `mark_done` left `diarize` in `skipped`, and the guard added for #53 S5 then
+  refused them. `mark_done` now clears that step's skip, and the guard applies only inside a
+  graph (`a_manual_speaker_run_clears_the_graphs_skip`). Neither path goes through the queue.
+### 021, 025 and 027 in the graph (rebased onto `main`)
+`main` gained spec 021 (track alignment), 025 (mic separation after the call), 027
+(screenshots: a scan at Stop) and #60 (replay) while this was in review. The build was rebased
+onto it twice and takes their after-call work in, as "021, 025 and 027 in the graph" says:
+- **021.** Each track step maps its lines and words through its track's map
+  (`to_meeting_time`, the identity without `timing.json`) before writing its file, on the
+  scheduler's path and in the CLI's inline `transcribe_tracks`. `diarize` maps each track's turns
+  (`turns_to_meeting`). The session writes the final `timing.json` after finalizing the WAVs and
+  before the Stop write. The Stop write's duration is 021's recorded duration. 021's tests came
+  along (`mapped_lines_merge_in_real_order_after_a_mic_drop`,
+  `timing_json_maps_the_join_and_its_absence_keeps_it`,
+  `speaker_turns_mapped_through_the_call_map_land_on_the_right_lines`).
+- **025.** `diarize` separates the call track and, with the meeting's `separate_mic`, the mic
+  track too. It writes `{call, mic, mic_off}` to its run's turns file. `speakers` assigns both
+  (025's `assign`) and publishes in 025's order (`publish_speakers`). The step mark is the
+  recorded outcome, or `mark_done` after a manual run. The manual `separate_speakers` returns
+  025's per-track counts and note. `Jobs::hold` became `Scheduler::hold`: the Speakers tab's
+  re-run and its mic switch hold the meeting, which then takes no graph, and a meeting with a
+  graph can't be held (`a_held_meeting_takes_no_second_run_and_no_graph_until_released`).
+- **027.** The Stop write carries `close_meeting`'s fields (`ended_at`, an open pause closed at
+  Stop's press time) with the graph. The recording lock is released right after it. The stop
+  scan is the disk step `screenshots`, queued when screenshots are on at Stop. It reads the
+  setting when it runs, so the CLI's inline run reloads it too. A scan error is a notice
+  (`stop_queues_the_screenshot_scan_when_screenshots_are_on`,
+  `the_screenshot_step_follows_the_setting_and_never_fails_the_graph`, and the planning test:
+  the scan runs during the next recording).
+- **Retention default.** `main` now defaults fresh installs to keeping audio 7 days (011). The
+  tests that exercise "delete after processing" choose it explicitly.
+- #60's player changes merged without touching the scheduler.
+
+
+### Change division
+There is no `CONTRIBUTING.md`; the commits follow AGENTS.md:
+1. the rename on its own;
+2. the mock as the first feature commit;
+3. one concern per commit, each compiling and passing the five checks: meta fields and atomic
+   files, step functions, planning, runner, hand-off (session, Tauri, `jobs.rs` removal), UI,
+   tests;
+4. the eval fix in its own commit;
+5. this close-out.
+
+The hand-off commit is the largest. Splitting it would leave a commit where the app never
+processes anything after Stop.
+
+### What was measured
+- `cargo test -p fofoca-core`: 108 lib tests pass, 3 ignored (real models). The base had 87, plus
+  1 in `jobs.rs`, which was removed.
+- `npm test`: 27 tests pass. Clippy has no warnings, and `svelte-check` reports no errors.
+- Runner tests with a stand-in executor:
+  - a recording cancels a running GPU step and a running diarization well under 3 s;
+  - back-to-back meetings both end processed;
+  - a restart runs only the steps still queued;
+  - Retry goes first.
+- I ran the scheduler tests about 400 times. One run failed and could not be reproduced in the
+  330 runs that followed. **Found in the review round:** on a busy disk the runner tests failed
+  often (2 runs in 8 on the unchanged build). A backtrace at the stall showed no deadlock: one
+  `meta.json` rename (ext4 flushes a file renamed over another) took seconds while holding the
+  store's process-wide meta lock, and every step's outcome waited behind it, past the tests' 5 s
+  bound. The tests also asserted that the runner had forgotten a meeting as soon as its queue
+  was empty on disk, but the runner drops it only after that write. The tests now wait for both
+  (30 s bound), and the back-to-back test's `wait_released` is a sync point only. The 3 s bound
+  stays in the cancel test, where both cancelled steps are blocked. 0 failures in 40 runs under
+  the same disk load. Not changed: holding the meta lock across the rename. A slow disk delays
+  every meta write, including the UI's.
+- Browser preview (fake backend, headless Chromium): `#processing`, `#back-to-back`, `#failed`
+  and `#list` match the mock.
+
+### Not verified yet
+- **Nothing here ran in the desktop app (`cargo tauri dev`) or on the reference laptop.** The real
+  model servers were never started under the scheduler. Still unmeasured: the D5 3 s bound with a
+  real Whisper or llama-server, the gated live model load, VRAM release on the MX230, and the
+  live check the spec asks for (two meetings back to back with the default layout, then a quit
+  during processing and a restart). These timings still have to be recorded here.
+- The tray's new quit flow and `quit_now` were only checked by `cargo clippy` and the fake.
+- `fofoca-cli record` and `import` were not run against real devices or models in this build.

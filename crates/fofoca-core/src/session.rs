@@ -11,6 +11,10 @@
 //! is transcribed once Whisper is back. Other layouts (spec 015) run Whisper and/or the summary
 //! model on the CPU, or both on the GPU at once, and then nothing is swapped. With the live
 //! transcript off ("record only") the audio is only written, and transcribed after the call.
+//!
+//! At Stop the session finishes the live transcript, writes the WAVs and the meeting's step graph
+//! (`meta.queued`, spec 028) and emits `Finished`: the after-call work (per-track transcript,
+//! speakers, notes, retention) is the scheduler's, so the next recording never waits for it.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -23,10 +27,9 @@ use std::time::{Duration, Instant};
 use crate::audio::{self, WavAppender, SAMPLE_RATE};
 use crate::capture::{Capture, CaptureStopper, Source, TrackBuffer};
 use crate::config::{Config, Device};
-use crate::llm::{Completion, LlmClient};
-use crate::notes;
+use crate::llm::LlmClient;
 use crate::model::{MeetingMeta, Pause, Segment, StartInfo, Summary, SummaryKind, Word};
-use crate::pipeline::{self, StepResult};
+use crate::pipeline;
 use crate::prompts;
 use crate::servers::{Kind, ModelServer};
 use crate::store::Store;
@@ -51,9 +54,9 @@ pub enum SessionEvent {
     Paused { at_s: f64 },
     Resumed { at_s: f64 },
     Segment { segment: Segment },
-    /// Capture stopped; post-call work may still be queued behind model loading.
+    /// Capture stopped; the live transcript is being finished.
     Stopping,
-    /// A post-call step started: `transcribing`, `summarizing`, `saving`.
+    /// A stopping step: `transcribing` (the last live chunks).
     Step { step: String },
     Summary { summary: Summary },
     Finished { meeting: MeetingMeta },
@@ -65,6 +68,8 @@ pub enum SessionEvent {
 }
 
 pub type EventSink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+/// Run once before the session loads its first model.
+pub type Gate = Box<dyn FnOnce() + Send>;
 
 /// Capture controls carry the wall-clock time (RFC 3339) read when they were pressed, before
 /// they're queued: the worker may handle them much later (busy transcribing or summarizing), and
@@ -129,6 +134,12 @@ impl Session {
     /// Create the meeting folder, start both captures immediately and start loading Whisper.
     /// `shots` is read when the stop scan runs, not now (spec 027 D5).
     pub fn start(cfg: Config, store: Store, info: &StartInfo, on_event: EventSink, shots: crate::screenshots::SettingsSource) -> Result<Session> {
+        Self::start_gated(cfg, store, info, on_event, shots, None)
+    }
+
+    /// [`Session::start`] whose first model load waits for `gate` (spec 028: background steps
+    /// cancelled by this recording give the GPU back first). Capture starts at once either way.
+    pub fn start_gated(cfg: Config, store: Store, info: &StartInfo, on_event: EventSink, shots: crate::screenshots::SettingsSource, gate: Option<Gate>) -> Result<Session> {
         // Spec 027 D17: the meeting counts as "recording now" exactly while this lock is held.
         let (meeting, recording) = store.create_recording(info)?;
         // Spec 021: meeting time is the monotonic clock since here, for both tracks.
@@ -164,8 +175,7 @@ impl Session {
             asr: None,
             llm: None,
             segments: Vec::new(),
-            speakers: Default::default(),
-            post_ok: true,
+            gate,
             offset_s: 0.0,
             grid_a: 0.0,
             taken: [0, 0],
@@ -174,6 +184,7 @@ impl Session {
             stopped_at: None,
             t0_wall,
             timing_saved_at: Instant::now(),
+            live_failed: false,
         };
         let handle = std::thread::Builder::new().name("session".into()).spawn(move || {
             worker.run(rx);
@@ -227,8 +238,8 @@ impl Session {
         let _ = self.tx.send(Command::Summarize);
     }
 
-    /// Stop recording. Returns immediately; the session finishes transcription, writes the final
-    /// summary if `summarize` (and enough was said), and emits `Finished`.
+    /// Stop recording. Returns immediately; the session finishes the live transcript, queues the
+    /// after-call steps (notes only if `summarize`) and emits `Finished`.
     pub fn stop(&self, summarize: bool) {
         let at = chrono::Local::now().to_rfc3339();
         self.stop_capture();
@@ -281,7 +292,8 @@ fn spawn_ticker(
 }
 
 enum Outcome {
-    Finished,
+    /// Stopped; `summarize` is false when the user stopped without a summary.
+    Finished { summarize: bool },
     Discarded,
 }
 
@@ -304,10 +316,8 @@ struct Worker {
     /// Whisper (spec 015: loading it on the CPU takes ~1 min from disk).
     llm: Option<(ModelServer, Device)>,
     segments: Vec<Segment>,
-    /// Every post-call step that needs the audio succeeded (spec 011).
-    post_ok: bool,
-    /// Named voices once speakers are separated (spec 003).
-    speakers: std::collections::BTreeMap<String, crate::model::SpeakerInfo>,
+    /// Waited for before the first model load.
+    gate: Option<Gate>,
     /// Meeting time (s) the live transcript has reached; only schedules partial summaries now
     /// (spec 021: the timeline is the tracks' maps).
     offset_s: f64,
@@ -327,6 +337,10 @@ struct Worker {
     t0_wall: String,
     /// When `timing.json` was last written: every ~60 s, and at stop.
     timing_saved_at: Instant,
+    /// Some speech never reached the live transcript (Whisper didn't start, a chunk failed, a
+    /// line wasn't saved): without a per-track transcript to replace it, the meeting must not
+    /// count as processed (028 review S6).
+    live_failed: bool,
 }
 
 impl Worker {
@@ -336,54 +350,43 @@ impl Worker {
         self.llm = None;
         self.set(Kind::Whisper, ModelState::Off);
         self.shared.running.store(false, Ordering::Relaxed);
-        let discarded = match result {
-            Ok(Outcome::Discarded) => true,
-            Ok(Outcome::Finished) => false,
+        let (summarize, capture_failed) = match result {
+            Ok(Outcome::Discarded) => {
+                if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+                    self.error(format!("could not delete the discarded recording: {e}"));
+                }
+                (self.emit)(SessionEvent::Discarded { meeting_id: self.meeting.id.clone() });
+                return;
+            }
+            Ok(Outcome::Finished { summarize }) => (summarize, false),
+            // The recording failed to save (a WAV write, its finalization): what was saved is
+            // still processed, but the meeting never counts as processed (028 review S3).
             Err(e) => {
-                self.post_ok = false;
                 self.error(format!("{e:#}"));
-                false
+                (true, true)
             }
         };
-        if discarded {
-            if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-                self.error(format!("could not delete the discarded recording: {e}"));
-            }
-            (self.emit)(SessionEvent::Discarded { meeting_id: self.meeting.id.clone() });
-            return;
-        }
+        // Recorded time from the tracks' clocks (spec 021).
         let duration = self.recorded_duration();
-        let processed = self.post_ok;
+        // Stop's press time, not the worker's (spec 027 D4).
         let ended_at = self.stopped_at.clone().unwrap_or_else(|| chrono::Local::now().to_rfc3339());
-        match self.store.update_meta(&self.meeting.id, |m| close_meeting(m, duration, &ended_at, processed)) {
+        // Spec 027 D5: the setting as it is at Stop decides whether the scan is queued.
+        let screenshots = (self.shots)().enabled;
+        let handoff = Handoff { duration_s: duration, ended_at: &ended_at, summarize, capture_failed, live_failed: self.live_failed, screenshots };
+        match hand_off(&self.store, &self.cfg, &self.meeting.id, &handoff) {
             Ok(m) => self.meeting = m,
-            Err(_) => {
-                close_meeting(&mut self.meeting, duration, &ended_at, processed);
+            // No graph was written: the meeting stays unprocessed with its audio, and its empty
+            // `queued` tells whoever waits for this `Finished` (a quit) that nothing is queued.
+            Err(e) => {
+                self.error(format!("saving the meeting: {e:#}"));
+                close_meeting(&mut self.meeting, duration, &ended_at, false);
+                self.meeting.queued.clear();
                 let _ = self.store.save_meta(&self.meeting);
             }
         }
-        // Finished is on disk: other meetings' scans now use its real window (D17).
+        // Finished is on disk: other meetings' scans now use its real window (027 D17). The stop
+        // scan itself is the graph's `screenshots` step, after `Finished` (spec 028).
         self.recording = None;
-        // Spec 027: match the screenshots taken during the call (the after-margin and later
-        // files come with the re-scan when the meeting is opened).
-        if let Err(e) = crate::screenshots::scan_at_stop(&self.store, self.shots.as_ref(), &self.meeting.id, chrono::Local::now().fixed_offset()) {
-            self.error(format!("matching screenshots: {e:#}"));
-        }
-        // Spec 011: with "delete after processing", the audio goes now.
-        if !processed {
-            (self.emit)(SessionEvent::Finished { meeting: self.meeting.clone() });
-            return;
-        }
-        match crate::retention::apply(&self.store, &self.cfg.audio, chrono::Local::now().fixed_offset(), Some(&self.meeting.id), false) {
-            Ok(freed) if !freed.is_empty() => {
-                self.notice("Audio deleted after processing, as set in Settings — the transcript and notes are kept.");
-                if let Ok(m) = self.store.load(&self.meeting.id) {
-                    self.meeting = m.meta;
-                }
-            }
-            Ok(_) => {}
-            Err(e) => self.error(format!("deleting audio: {e:#}")),
-        }
         (self.emit)(SessionEvent::Finished { meeting: self.meeting.clone() });
     }
 
@@ -397,7 +400,7 @@ impl Worker {
         }
         let chunk = (pace.chunk_s.max(5) * SAMPLE_RATE) as usize;
         let mut stopping = false;
-        let mut final_summary = true;
+        let mut summarize_after = true;
         let mut pending_summary = false;
         let mut flush = false;
         let min_chunk = (pace.min_chunk_s * SAMPLE_RATE) as usize;
@@ -431,7 +434,7 @@ impl Worker {
                     Command::Stop { summarize, at } if !stopping => {
                         stopping = true;
                         self.stopped_at = Some(at);
-                        final_summary = summarize;
+                        summarize_after = summarize;
                         self.mic.stop();
                         self.sys.stop();
                         (self.emit)(SessionEvent::Step { step: "transcribing".into() });
@@ -467,7 +470,7 @@ impl Worker {
             if pending_summary {
                 pending_summary = false;
                 self.last_summary_at = self.offset_s;
-                self.summarize(SummaryKind::Partial);
+                self.summarize();
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -475,60 +478,11 @@ impl Worker {
         mic_wav.finish()?;
         sys_wav.finish()?;
         // the captures have stopped: their last reads are the last anchors. The after-call steps
-        // map through this file, so a failed write stops them here (the meeting stays unprocessed)
+        // map through this file (spec 021); a failed write is a failed save, so the meeting is
+        // never processed by its graph and keeps its audio
         let t = timing_file(&self.t0_wall, &self.mic.buffer.clock(), &self.sys.buffer.clock());
         save_final_timing(&self.store, &self.meeting.id, &t)?;
-        if !live || self.cfg.workflow.transcript_after {
-            (self.emit)(SessionEvent::Step { step: pipeline::STEP_TRACKS.into() });
-            let client = self.asr.as_ref().map(|(_, client)| client);
-            let hooks = pipeline::Hooks { progress: &|_, _| {}, yield_gpu: &|| false };
-            match pipeline::transcribe_tracks(&self.store, &self.cfg, &self.meeting.id, client, &hooks) {
-                Ok(pipeline::TrackResult::Done(_)) => self.segments = self.store.load(&self.meeting.id)?.segments,
-                Ok(pipeline::TrackResult::Skipped(reason)) => {
-                    self.post_ok = false;
-                    self.notice(&reason);
-                }
-                Err(e) => {
-                    self.post_ok = false;
-                    self.error(format!("Per-track transcription failed — the live transcript is kept: {e:#}"));
-                }
-            }
-        }
-        // Whisper isn't needed any more; free the GPU before the CPU and summary steps.
-        self.asr = None;
-        self.set(Kind::Whisper, ModelState::Off);
-        if !self.cfg.workflow.speakers_after {
-            // turned off in Settings (spec 015)
-        } else if !self.segments.is_empty() {
-            (self.emit)(SessionEvent::Step { step: pipeline::STEP_SPEAKERS.into() });
-            match pipeline::separate_speakers(&self.store, &self.cfg, &self.meeting.id) {
-                Ok(StepResult::Done { .. }) => match self.store.load(&self.meeting.id) {
-                    Ok(m) => {
-                        self.segments = m.segments;
-                        self.speakers = m.speakers;
-                    }
-                    Err(e) => self.error(format!("reloading the transcript: {e:#}")),
-                },
-                Ok(StepResult::Skipped(msg)) => {
-                    self.post_ok = false;
-                    self.notice(&msg);
-                }
-                Err(e) => {
-                    self.post_ok = false;
-                    self.error(format!("speaker separation failed (the transcript is kept as is): {e:#}"));
-                }
-            }
-        }
-        if !final_summary || !self.cfg.workflow.notes_after {
-            // the user stopped without a summary, or turned notes off in Settings
-        } else if self.word_count() >= MIN_WORDS_TO_SUMMARIZE {
-            (self.emit)(SessionEvent::Step { step: "summarizing".into() });
-            self.summarize(SummaryKind::Final);
-        } else {
-            self.notice("Too little was said for a summary — the transcript is saved.");
-        }
-        (self.emit)(SessionEvent::Step { step: "saving".into() });
-        Ok(Outcome::Finished)
+        Ok(Outcome::Finished { summarize: summarize_after })
     }
 
     /// Cut the next live chunk on the meeting-time grid (spec 021 §2): a meeting-time interval
@@ -617,7 +571,10 @@ impl Worker {
         if self.asr.is_none() {
             self.start_asr();
         }
-        let Some((_, client)) = &self.asr else { return };
+        let Some((_, client)) = &self.asr else {
+            self.live_failed = true;
+            return;
+        };
         self.set(Kind::Whisper, ModelState::Busy);
         let prompt = tail_chars(&self.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "), 200);
         let result = client.transcribe(audio::wav_bytes(&audio::mix(mic, sys)), &self.cfg.language, &prompt);
@@ -626,13 +583,17 @@ impl Worker {
             Ok(raw) => {
                 for seg in place_cues(raw, mic, sys, offset) {
                     if let Err(e) = self.store.append_segment(&self.meeting.id, &seg) {
+                        self.live_failed = true;
                         self.error(format!("saving transcript: {e:#}"));
                     }
                     self.segments.push(seg.clone());
                     (self.emit)(SessionEvent::Segment { segment: seg });
                 }
             }
-            Err(e) => self.error(format!("transcription failed for {:.0}–{:.0} s: {e:#}", offset, offset + len_s)),
+            Err(e) => {
+                self.live_failed = true;
+                self.error(format!("transcription failed for {:.0}–{:.0} s: {e:#}", offset, offset + len_s));
+            }
         }
     }
 
@@ -667,24 +628,24 @@ impl Worker {
         (self.emit)(SessionEvent::Notice { message: message.into() });
     }
 
-    /// Swap Whisper out, run the LLM, swap Whisper back in (partial only).
-    fn summarize(&mut self, kind: SummaryKind) {
-        if kind == SummaryKind::Partial && self.word_count() < MIN_WORDS_TO_SUMMARIZE {
+    /// "Summary so far": swap Whisper out if it has to, run the LLM, swap Whisper back in. The
+    /// final notes are the `notes` step after the call (spec 028).
+    fn summarize(&mut self) {
+        if self.word_count() < MIN_WORDS_TO_SUMMARIZE {
             self.notice("Not enough has been said yet to summarize.");
             return;
         }
+        self.wait_gate();
         // Spec 015: Whisper gives the GPU up only when both models need it and don't share it.
-        let swapped = kind == SummaryKind::Final || self.cfg.live_swaps();
+        let swapped = self.cfg.live_swaps();
         if swapped {
             if let Some((server, _)) = self.asr.take() {
                 server.stop();
             }
             self.set(Kind::Whisper, ModelState::Off);
         }
-        let device = if kind == SummaryKind::Final { self.cfg.workflow.notes_device } else { self.cfg.live_devices().1 };
+        let device = self.cfg.live_devices().1;
         self.set(Kind::Llm, ModelState::Loading);
-        let mut grounded = None;
-        let mut fallback = None;
         let server = match self.llm.take() {
             Some((s, d)) if d == device => Ok(s),
             other => {
@@ -697,70 +658,49 @@ impl Worker {
             self.set(Kind::Llm, ModelState::Busy);
             let lang = self.cfg.language.as_str();
             let client = LlmClient::new(&server.base_url)?;
-            let text = prompts::transcript_text(&self.segments, &self.speakers, lang);
-            let out = match kind {
-                SummaryKind::Partial => client.complete(&prompts::partial(&text, lang), 350),
-                // Spec 005: checked notes with citations; plain summary only if extraction fails.
-                SummaryKind::Final => match notes::extract(&client, &self.segments, &self.speakers, &self.meeting, &self.cfg) {
-                    Ok(n) => {
-                        let c = Completion { text: notes::to_markdown(&n, lang), gen_tokens_per_s: n.gen_tokens_per_s };
-                        grounded = Some(n);
-                        Ok(c)
-                    }
-                    Err(e) => {
-                        fallback = Some(format!("{e:#}"));
-                        client.complete(&prompts::final_summary(&text, lang), 700)
-                    }
-                },
-            };
-            if kind == SummaryKind::Partial && !swapped {
-                keep = Some(server);
-            } else {
+            let text = prompts::transcript_text(&self.segments, &Default::default(), lang);
+            let out = client.complete(&prompts::partial(&text, lang), 350);
+            if swapped {
                 server.stop();
+            } else {
+                keep = Some(server);
             }
             out
         });
         let kept = keep.is_some();
         self.llm = keep.map(|s| (s, device));
         self.set(Kind::Llm, if kept { ModelState::Ready } else { ModelState::Off });
-        if let Some(n) = grounded {
-            match self.store.save_notes(&self.meeting.id, &n) {
-                Ok(()) => {
-                    let _ = pipeline::mark_done(&self.store, &self.meeting.id, pipeline::STEP_NOTES);
-                }
-                Err(e) => { self.post_ok = false; self.error(format!("saving notes: {e:#}")); }
-            }
-        }
-        if kind == SummaryKind::Final && (fallback.is_some() || result.is_err()) {
-            self.post_ok = false;
-        }
-        if let Some(why) = fallback {
-            self.notice(&format!("Couldn't write checked notes ({why}); wrote a plain summary instead."));
-        }
         match result {
             Ok(c) => {
                 let summary = Summary {
-                    kind,
+                    kind: SummaryKind::Partial,
                     at_s: self.offset_s,
                     text: c.text,
                     model: self.cfg.llm_name(),
                     gen_tokens_per_s: c.gen_tokens_per_s,
                 };
                 if let Err(e) = self.store.add_summary(&self.meeting.id, &summary) {
-                    self.post_ok = false;
                     self.error(format!("saving summary: {e:#}"));
                 }
                 (self.emit)(SessionEvent::Summary { summary });
             }
             Err(e) => self.error(format!("summary failed: {e:#}")),
         }
-        if kind == SummaryKind::Partial && swapped && self.cfg.workflow.live_transcript {
+        if swapped && self.cfg.workflow.live_transcript {
             self.start_asr();
+        }
+    }
+
+    /// Background steps this recording cancelled give their resources back first (spec 028).
+    fn wait_gate(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate();
         }
     }
 
     fn start_asr(&mut self) {
         self.set(Kind::Whisper, ModelState::Loading);
+        self.wait_gate();
         match ModelServer::start(Kind::Whisper, &self.cfg, self.cfg.live_devices().0).and_then(|s| {
             let c = WhisperClient::new(&s.base_url)?;
             Ok((s, c))
@@ -834,6 +774,44 @@ pub(crate) fn place_cues(raw: Vec<crate::whisper::RawSegment>, mic: &[i16], sys:
         .collect()
 }
 
+/// What Stop writes (spec 028, D9): the meeting is finished and its after-call steps queued, in
+/// one write. Nothing is processed here: the scheduler starts the steps once the session has
+/// emitted `Finished` and given the recording slot back.
+/// What the session knows when it hands a stopped meeting over (spec 028, D9).
+struct Handoff<'a> {
+    duration_s: f64,
+    /// Stop's press time (spec 027 D4).
+    ended_at: &'a str,
+    /// False when the user stopped without a summary.
+    summarize: bool,
+    /// A WAV write or its finalization failed.
+    capture_failed: bool,
+    /// Some speech never reached the live transcript.
+    live_failed: bool,
+    /// Screenshots are on: the stop scan (spec 027) is queued as the `screenshots` step.
+    screenshots: bool,
+}
+
+fn hand_off(store: &Store, cfg: &Config, id: &str, h: &Handoff) -> Result<MeetingMeta> {
+    let mut steps = pipeline::after_call_graph(cfg, h.summarize);
+    if h.screenshots {
+        steps.insert(0, pipeline::Step::Screenshots);
+    }
+    // A per-track transcript (`merge`) replaces a live one that lost speech; without it, the gap
+    // is the saved transcript and the meeting is never processed by this graph.
+    let unreplaced = h.live_failed && !steps.contains(&pipeline::Step::Merge);
+    // `finished`, `ended_at` and the open pause closed (spec 027 D4) go in the graph's write.
+    pipeline::queue_graph(store, id, &steps, |m| {
+        close_meeting(m, h.duration_s, h.ended_at, false);
+        if h.capture_failed {
+            m.skipped.push(pipeline::CAPTURE_FAILED.into());
+        }
+        if unreplaced {
+            m.skipped.push(pipeline::LIVE_FAILED.into());
+        }
+    })
+}
+
 pub(crate) fn tail_chars(s: &str, n: usize) -> String {
     let count = s.chars().count();
     s.chars().skip(count.saturating_sub(n)).collect()
@@ -843,6 +821,11 @@ pub(crate) fn tail_chars(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
     use crate::model::Track;
+
+    /// A Stop pressed at a fixed time.
+    fn stopped(duration_s: f64, summarize: bool, capture_failed: bool, live_failed: bool) -> Handoff<'static> {
+        Handoff { duration_s, ended_at: "2026-11-20T10:00:42-03:00", summarize, capture_failed, live_failed, screenshots: false }
+    }
 
     fn meta_at(name: &str, started: &str, pauses: Vec<Pause>) -> MeetingMeta {
         let store_dir = std::env::temp_dir().join(format!("fofoca-session-{name}-{}", std::process::id()));
@@ -1040,6 +1023,157 @@ mod tests {
     fn tail_is_char_safe() {
         assert_eq!(tail_chars("ação", 2), "ão");
         assert_eq!(tail_chars("ab", 10), "ab");
+    }
+
+    #[test]
+    fn stop_queues_the_steps_and_processes_nothing() {
+        let root = std::env::temp_dir().join(format!("fofoca-session-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        std::fs::write(store.dir(&id).join("mic.wav"), audio::wav_bytes(&[0; 1600])).unwrap();
+        std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[0; 1600])).unwrap();
+        let before: Vec<_> = std::fs::read_dir(store.dir(&id)).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let m = hand_off(&store, &Config::default(), &id, &stopped(42.0, false, false, false)).unwrap();
+        assert!(m.finished && !m.processed && m.queued_at.is_some());
+        assert_eq!(m.duration_s, 42.0);
+        assert_eq!(m.queued, ["track_call", "track_you", "merge", "diarize", "speakers", "retention"], "no notes: stopped without a summary");
+        let after: Vec<_> = std::fs::read_dir(store.dir(&id)).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(before.len(), after.len(), "no step ran: no transcript, turns or notes were written");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 028 review S3: a recording that failed to save, with only `retention` left in its graph
+    /// (live transcript on, the three after-call options off), never counts as processed, so
+    /// "delete after processing" keeps what was saved.
+    #[test]
+    fn a_failed_save_never_authorizes_deleting_the_audio() {
+        use crate::config::{AudioConfig, KeepAudio};
+        let root = std::env::temp_dir().join(format!("fofoca-session-failed-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[0; 1600])).unwrap();
+        let mut cfg = Config::default();
+        cfg.workflow.live_transcript = true;
+        (cfg.workflow.transcript_after, cfg.workflow.speakers_after, cfg.workflow.notes_after) = (false, false, false);
+        let policy = AudioConfig { keep: KeepAudio::AfterProcessing, ..Default::default() };
+        let now = chrono::Local::now().fixed_offset();
+
+        let m = hand_off(&store, &cfg, &id, &stopped(42.0, true, true, false)).unwrap();
+        assert_eq!(m.queued, ["retention"]);
+        assert!(m.finished && !m.processed, "a failed save is not processed");
+        assert_eq!(m.skipped, [pipeline::CAPTURE_FAILED]);
+        let m = pipeline::record_outcome(&store, &id, pipeline::Step::Retention, &pipeline::Outcome::Done(None)).unwrap();
+        assert!(!m.processed && !crate::retention::should_delete(&m, &policy, now));
+        assert!(crate::retention::apply(&store, &policy, now, None, false).unwrap().is_empty());
+        assert!(store.dir(&id).join("system.wav").exists());
+
+        // The same graph after a clean save is processed, and the policy applies.
+        let m = hand_off(&store, &cfg, &id, &stopped(42.0, true, false, false)).unwrap();
+        assert!(m.processed && m.skipped.is_empty() && crate::retention::should_delete(&m, &policy, now));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 028 review S6: live transcript on, after-call transcript and speakers off, notes asked
+    /// for, default retention. A live transcription that failed leaves no words; notes then has
+    /// "too little to summarize", which counts as done. The failure must still keep the audio,
+    /// while a call that really was short is processed and its audio goes.
+    #[test]
+    fn a_failed_live_transcript_without_a_replacement_keeps_the_audio() {
+        use crate::config::AudioConfig;
+        use pipeline::Step;
+        let root = std::env::temp_dir().join(format!("fofoca-session-live-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let mut cfg = Config::default();
+        cfg.workflow.live_transcript = true;
+        (cfg.workflow.transcript_after, cfg.workflow.speakers_after, cfg.workflow.notes_after) = (false, false, true);
+        cfg.audio = AudioConfig { keep: crate::config::KeepAudio::AfterProcessing, keep_days: 30 };
+        let now = chrono::Local::now().fixed_offset();
+        let run = |live_failed: bool| {
+            let id = store.create(&StartInfo::default()).unwrap().id;
+            for wav in ["mic.wav", "system.wav"] {
+                std::fs::write(store.dir(&id).join(wav), audio::wav_bytes(&[300; 16000])).unwrap();
+            }
+            let m = hand_off(&store, &cfg, &id, &stopped(1.0, true, false, live_failed)).unwrap();
+            assert_eq!(m.queued, ["notes", "retention"]);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let models = pipeline::Models::new();
+            let ctx = pipeline::StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
+            for step in [Step::Notes, Step::Retention] {
+                let o = pipeline::run_step(&store, &cfg, &id, step, &ctx).unwrap();
+                pipeline::record_outcome(&store, &id, step, &o).unwrap();
+            }
+            let m = store.load(&id).unwrap().meta;
+            let kept = store.dir(&id).join("system.wav").exists();
+            (m.processed, kept, crate::retention::should_delete(&m, &cfg.audio, now))
+        };
+        assert_eq!(run(true), (false, true, false), "failed live transcript: not processed, audio kept");
+        assert_eq!(run(false), (true, false, false), "a genuinely short call: processed, audio deleted");
+
+        // With the per-track transcript in the graph, `merge` replaces the live one: no marker.
+        cfg.workflow.transcript_after = true;
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        assert!(hand_off(&store, &cfg, &id, &stopped(1.0, true, false, true)).unwrap().skipped.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #53 re-review S4: with only `retention` in the graph, `processed` is settled in the Stop
+    /// write itself. A restart before `retention` runs (a fresh store over the same folder)
+    /// deletes a successful call's audio by the default policy and keeps it after lost speech
+    /// or a failed save.
+    #[test]
+    fn retention_alone_is_settled_at_stop_and_survives_a_restart() {
+        use pipeline::Step;
+        let root = std::env::temp_dir().join(format!("fofoca-session-retention-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = Config::default();
+        cfg.workflow.live_transcript = true;
+        (cfg.workflow.transcript_after, cfg.workflow.speakers_after, cfg.workflow.notes_after) = (false, false, false);
+        cfg.audio.keep = crate::config::KeepAudio::AfterProcessing; // the policy under test (011)
+        let stopped: Vec<(String, bool)> = [(false, false, true), (false, true, false), (true, false, false)]
+            .into_iter()
+            .map(|(capture_failed, live_failed, processed)| {
+                let store = Store::new(&root).unwrap();
+                let id = store.create(&StartInfo::default()).unwrap().id;
+                std::fs::write(store.dir(&id).join("system.wav"), audio::wav_bytes(&[300; 1600])).unwrap();
+                let m = hand_off(&store, &cfg, &id, &stopped(1.0, true, capture_failed, live_failed)).unwrap();
+                assert_eq!(m.queued, ["retention"]);
+                assert_eq!(m.processed, processed, "settled in the Stop write");
+                (id, processed)
+            })
+            .collect();
+        // The app quit before retention ran; this is the next start.
+        let store = Store::new(&root).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let models = pipeline::Models::new();
+        let ctx = pipeline::StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
+        for (id, success) in stopped {
+            let m = store.load(&id).unwrap().meta;
+            assert_eq!((m.finished, m.queued.clone()), (true, vec!["retention".to_string()]));
+            let o = pipeline::run_step(&store, &cfg, &id, Step::Retention, &ctx).unwrap();
+            pipeline::record_outcome(&store, &id, Step::Retention, &o).unwrap();
+            assert_eq!(store.dir(&id).join("system.wav").exists(), !success, "only a successful call loses its audio");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Spec 027 in the graph: with screenshots on at Stop, the stop scan is queued as the
+    /// `screenshots` step (first, it needs nothing), and the scan no longer runs in the session.
+    #[test]
+    fn stop_queues_the_screenshot_scan_when_screenshots_are_on() {
+        let root = std::env::temp_dir().join(format!("fofoca-session-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let id = store.create(&StartInfo::default()).unwrap().id;
+        let on = Handoff { screenshots: true, ..stopped(42.0, false, false, false) };
+        let m = hand_off(&store, &Config::default(), &id, &on).unwrap();
+        assert_eq!(m.queued.first().map(String::as_str), Some("screenshots"));
+        assert_eq!(m.ended_at.as_deref(), Some("2026-11-20T10:00:42-03:00"), "ended_at in the same write (027 D4)");
+        let off = hand_off(&store, &Config::default(), &id, &stopped(42.0, false, false, false)).unwrap();
+        assert!(!off.queued.iter().any(|s| s == "screenshots"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -27,4 +27,4 @@
 | 024 | done   | github-pages                | moacyrricardo/spec-024-github-pages-build | —     | mock in 024-assets; docs/ served by Pages; roadmap follows the catalog |
 | 025 | done   | mic-speaker-separation      | moacyrricardo/spec-025-mic-speaker-separation-build | —     | mock in 025-assets; after recording: also separate the mic (in-room / room + remote); CLI first, then Speakers tab |
 | 027 | done   | meeting-screenshots         | moacyrricardo/spec-027-meeting-screenshots-build | —     | mock in 027-assets (source of truth); phase 1 built: matched by time, referenced in place, review step, replay panel, export; auto-triage (phase 2) after a bake-off |
-| 028 | todo   | processing-queues           | —                                        | —     | option A: a scheduler over GPU/CPU/disk runs each meeting's step graph; record anytime; live first; nothing lost |
+| 028 | done   | processing-queues           | moacyrricardo/spec-028-processing-queues-build | —     | mock in 028-assets; option A: a scheduler over GPU/CPU/disk runs each meeting's step graph; record anytime; live first; nothing lost |

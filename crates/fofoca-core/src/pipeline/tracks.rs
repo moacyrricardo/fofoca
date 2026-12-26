@@ -1,16 +1,20 @@
-//! Offline per-track Whisper requests and their mapping back to the meeting timeline.
+//! Offline per-track Whisper requests and their mapping back to the meeting timeline (spec 020),
+//! as the `track_call`, `track_you` and `merge` steps (spec 028).
 
-use super::{mark_done, Hooks};
+use super::{Outcome, Step, StepCtx};
 use crate::audio::{self, pack, speech_spans, Window};
 use crate::config::Config;
 use crate::model::{Segment, Track};
-use crate::servers::{Kind, ModelServer};
+use crate::servers::Kind;
 use crate::store::Store;
 use crate::whisper::{RawSegment, WhisperClient};
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub const STEP_TRACKS: &str = "tracks";
+/// Each track step's own result, merged by `merge`.
+pub const TRACK_CALL_FILE: &str = "transcript.track-call.jsonl";
+pub const TRACK_YOU_FILE: &str = "transcript.track-you.jsonl";
 
 pub struct TrackCounts {
     pub you: usize,
@@ -21,38 +25,6 @@ pub struct TrackCounts {
 pub enum TrackResult {
     Done(TrackCounts),
     Skipped(String),
-}
-
-/// Keep one server across both tracks. Offline jobs relinquish it between requests
-/// when a recording needs the GPU. Sessions can lend their already-loaded client.
-pub struct TrackAsr<'a> {
-    borrowed: Option<&'a WhisperClient>,
-    owned: Option<(ModelServer, WhisperClient)>,
-}
-
-impl<'a> TrackAsr<'a> {
-    pub fn new(client: Option<&'a WhisperClient>) -> Self {
-        Self {
-            borrowed: client,
-            owned: None,
-        }
-    }
-
-    fn client(&mut self, cfg: &Config, hooks: &Hooks) -> Result<&WhisperClient> {
-        if (hooks.yield_gpu)() {
-            self.owned = None;
-            hooks.wait_for_gpu();
-        }
-        if let Some(client) = self.borrowed {
-            return Ok(client);
-        }
-        if self.owned.is_none() {
-            let server = ModelServer::start(Kind::Whisper, cfg, cfg.live_devices().0)?;
-            let client = WhisperClient::new(&server.base_url)?;
-            self.owned = Some((server, client));
-        }
-        Ok(&self.owned.as_ref().expect("installed above").1)
-    }
 }
 
 fn map_segment(window: &Window, raw: RawSegment, track: Track) -> Vec<Segment> {
@@ -97,12 +69,15 @@ fn map_segment(window: &Window, raw: RawSegment, track: Track) -> Vec<Segment> {
     groups
 }
 
+/// Transcribe one track, window by window. Fails with "cancelled" between windows once
+/// `cancel` is set.
 pub fn transcribe_track(
-    asr: &mut TrackAsr,
+    client: &WhisperClient,
     track: Track,
     samples: &[i16],
     cfg: &Config,
-    hooks: &Hooks,
+    progress: &dyn Fn(f64),
+    cancel: &AtomicBool,
 ) -> Result<Vec<Segment>> {
     let spans = speech_spans(samples, &Default::default());
     let windows = pack(&spans, samples, 30., 1.);
@@ -110,8 +85,8 @@ pub fn transcribe_track(
     let mut out = Vec::new();
     let mut prompt = String::new();
     for (i, window) in windows.into_iter().enumerate() {
-        let client = asr.client(cfg, hooks)?;
-        (hooks.progress)(STEP_TRACKS, i as f64 / total as f64);
+        anyhow::ensure!(!cancel.load(Ordering::SeqCst), "cancelled");
+        progress(i as f64 / total as f64);
         for raw in client.transcribe(audio::wav_bytes(&window.audio), &cfg.language, &prompt)? {
             prompt.push(' ');
             prompt.push_str(&raw.text);
@@ -119,7 +94,7 @@ pub fn transcribe_track(
             out.extend(map_segment(&window, raw, track));
         }
     }
-    (hooks.progress)(STEP_TRACKS, 1.);
+    progress(1.);
     Ok(out)
 }
 
@@ -151,84 +126,138 @@ pub fn merge_tracks(mut you: Vec<Segment>, call: Vec<Segment>) -> Vec<Segment> {
     you
 }
 
-pub fn transcribe_tracks(
-    store: &Store,
-    cfg: &Config,
-    id: &str,
-    client: Option<&WhisperClient>,
-    hooks: &Hooks,
-) -> Result<TrackResult> {
-    let start = Instant::now();
+/// Why the per-track transcript can't run for this meeting at all (the live one is kept), if so.
+pub fn tracks_skip_reason(store: &Store, id: &str) -> Result<Option<String>> {
     let files = store.audio_tracks(id)?;
     let meeting = store.load(id)?;
     let dir = store.dir(id);
     if meeting.meta.audio_deleted_at.is_some() || (files.mic.is_none() && files.call.is_none()) {
-        return Ok(TrackResult::Skipped(
-            "the audio is no longer stored — the live transcript is kept".into(),
-        ));
+        return Ok(Some("the audio is no longer stored — the live transcript is kept".into()));
     }
     let imported = meeting.meta.imported_from.is_some();
     let has_live = dir.join("transcript.live.jsonl").exists()
         || (dir.join("transcript.jsonl").exists() && !dir.join("transcript.tracks.jsonl").exists());
-    if (files.call.is_none() && imported)
-        || (!imported && has_live && (files.mic.is_none() || files.call.is_none()))
-    {
-        return Ok(TrackResult::Skipped(
-            "only one track is stored — the live transcript is kept".into(),
-        ));
+    if (files.call.is_none() && imported) || (!imported && has_live && (files.mic.is_none() || files.call.is_none())) {
+        return Ok(Some("only one track is stored — the live transcript is kept".into()));
     }
-    // Spec 021: each track's lines are mapped through its own map before the join.
+    Ok(None)
+}
+
+/// A track's map from file time to meeting time (spec 021; the identity without `timing.json`).
+fn track_map(store: &Store, id: &str, track: Track) -> Result<crate::timing::TimeMap> {
     let maps = store.time_maps(id)?;
-    let mut asr = TrackAsr::new(client);
-    let sources = [
-        (Track::You, files.mic.filter(|_| !imported)),
-        (Track::Call, files.call),
-    ];
-    let total = sources.iter().filter(|(_, p)| p.is_some()).count();
-    let mut lines = Vec::new();
-    let mut call_lines = Vec::new();
-    for (i, (track, path)) in sources
-        .into_iter()
-        .filter_map(|(t, p)| Some((t, p?)))
-        .enumerate()
-    {
-        let progress =
-            |step: &str, fraction| (hooks.progress)(step, (i as f64 + fraction) / total as f64);
-        let samples = audio::read_wav(&path)?;
-        let result = transcribe_track(
-            &mut asr,
-            track,
-            &samples,
-            cfg,
-            &Hooks {
-                progress: &progress,
-                yield_gpu: hooks.yield_gpu,
-            },
-        )?;
-        match track {
-            Track::You => lines = to_meeting_time(result, &maps.mic),
-            Track::Call => call_lines = to_meeting_time(result, &maps.call),
+    Ok(match track {
+        Track::You => maps.mic,
+        Track::Call => maps.call,
+    })
+}
+
+/// The `track_call` / `track_you` step: one track to its own file, written atomically.
+pub fn run_track(store: &Store, cfg: &Config, id: &str, track: Track, ctx: &StepCtx) -> Result<Outcome> {
+    if let Some(why) = tracks_skip_reason(store, id)? {
+        return Ok(Outcome::Skipped(why));
+    }
+    let files = store.audio_tracks(id)?;
+    let imported = store.load(id)?.meta.imported_from.is_some();
+    let (path, name) = match track {
+        Track::You => (files.mic.filter(|_| !imported), TRACK_YOU_FILE),
+        Track::Call => (files.call, TRACK_CALL_FILE),
+    };
+    let Some(path) = path else {
+        return Ok(Outcome::Skipped(format!("no {} track is stored", if track == Track::You { "mic" } else { "call" })));
+    };
+    let samples = audio::read_wav(&path)?;
+    let url = ctx.models.url(Kind::Whisper, cfg, cfg.live_devices().0, ctx.cancel)?;
+    let lines = transcribe_track(&WhisperClient::new(&url)?, track, &samples, cfg, ctx.progress, ctx.cancel)?;
+    // Spec 021: the file holds the track's lines in meeting time, mapped through its own map.
+    store.save_segments_file(id, name, &to_meeting_time(lines, &track_map(store, id, track)?))?;
+    Ok(Outcome::Done(None))
+}
+
+/// Remove the per-track files once the `merge` outcome is recorded (never before: a merge cut
+/// between the two removals would find one track and publish half a transcript).
+pub(super) fn remove_track_files(store: &Store, id: &str) {
+    for name in [TRACK_CALL_FILE, TRACK_YOU_FILE] {
+        let _ = std::fs::remove_file(store.dir(id).join(name));
+    }
+}
+
+/// The `merge` step: both track files become `transcript.tracks.jsonl` and the saved transcript
+/// (the live one is kept aside). Old notes are dropped: they cite the transcript that's gone.
+/// The track files stay until the outcome is recorded ([`super::record_outcome`] removes them),
+/// so a merge cut short and run again gives the same transcript. A track step recorded as done
+/// in this graph must have left its file: a missing one fails the merge instead of publishing
+/// the other track alone.
+pub fn run_merge(store: &Store, id: &str) -> Result<Outcome> {
+    if let Some(why) = tracks_skip_reason(store, id)? {
+        return Ok(Outcome::Skipped(why));
+    }
+    let meta = store.load(id)?.meta;
+    let in_graph = meta.queued.iter().any(|q| q == Step::Merge.id());
+    let you = store.segments_file(id, TRACK_YOU_FILE)?;
+    let call = store.segments_file(id, TRACK_CALL_FILE)?;
+    for (step, file, what) in [(Step::TrackCall, &call, "call"), (Step::TrackYou, &you, "mic")] {
+        if in_graph && file.is_none() && meta.steps_done.iter().any(|s| s == step.id()) {
+            anyhow::bail!("the {what} track's transcript is missing — retranscribe the meeting");
         }
     }
-    drop(asr);
-    let (you, call) = (lines.len(), call_lines.len());
-    let merged = merge_tracks(lines, call_lines);
-    if merged.is_empty() && !meeting.segments.is_empty() {
-        return Ok(TrackResult::Skipped(
-            "transcribing each track found no speech — the live transcript is kept".into(),
-        ));
+    if you.is_none() && call.is_none() {
+        return Ok(Outcome::Skipped("no track was transcribed — the live transcript is kept".into()));
+    }
+    let merged = merge_tracks(you.unwrap_or_default(), call.unwrap_or_default());
+    if merged.is_empty() && !store.load(id)?.segments.is_empty() {
+        return Ok(Outcome::Skipped("transcribing each track found no speech — the live transcript is kept".into()));
     }
     store.keep_live(id)?;
     store.save_tracks(id, &merged)?;
     store.replace_transcript(id, &merged)?;
     store.update_meta(id, |m| m.transcript_source = None)?;
-    mark_done(store, id, STEP_TRACKS)?;
-    Ok(TrackResult::Done(TrackCounts {
-        you,
-        call,
-        took_s: start.elapsed().as_secs_f64(),
-    }))
+    store.clear_transcript_results(id)?;
+    Ok(Outcome::Done(None))
 }
+
+/// Both tracks and the merge in one call, on this thread. A session may lend its loaded
+/// Whisper (`client`); otherwise one server is started for both tracks. Nothing is recorded in
+/// `meta.queued`: the caller does that.
+pub fn transcribe_tracks(store: &Store, cfg: &Config, id: &str, client: Option<&WhisperClient>) -> Result<TrackResult> {
+    let start = Instant::now();
+    if let Some(why) = tracks_skip_reason(store, id)? {
+        return Ok(TrackResult::Skipped(why));
+    }
+    let result = (|| -> Result<TrackResult> {
+        let cancel = AtomicBool::new(false);
+        let models = super::Models::new();
+        let ctx = StepCtx { cancel: &cancel, progress: &|_| {}, models: &models, graph: None };
+        let imported = store.load(id)?.meta.imported_from.is_some();
+        let files = store.audio_tracks(id)?;
+        for (track, path, name) in [(Track::You, files.mic.filter(|_| !imported), TRACK_YOU_FILE), (Track::Call, files.call, TRACK_CALL_FILE)] {
+            let Some(path) = path else { continue };
+            match client {
+                Some(c) => {
+                    let lines = transcribe_track(c, track, &audio::read_wav(&path)?, cfg, &|_| {}, &cancel)?;
+                    store.save_segments_file(id, name, &to_meeting_time(lines, &track_map(store, id, track)?))?;
+                }
+                None => {
+                    run_track(store, cfg, id, track, &ctx)?;
+                }
+            }
+        }
+        drop(models);
+        let you = store.segments_file(id, TRACK_YOU_FILE)?.map_or(0, |l| l.len());
+        let call = store.segments_file(id, TRACK_CALL_FILE)?.map_or(0, |l| l.len());
+        Ok(match run_merge(store, id)? {
+            Outcome::Skipped(why) => TrackResult::Skipped(why),
+            Outcome::Done(_) => {
+                super::mark_done(store, id, Step::Merge.id())?;
+                TrackResult::Done(TrackCounts { you, call, took_s: start.elapsed().as_secs_f64() })
+            }
+        })
+    })();
+    // No graph records this merge: its outcome is final here, whatever it was.
+    remove_track_files(store, id);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,16 +338,7 @@ mod tests {
             Self { store, id, root }
         }
         fn run(&self, client: Option<&WhisperClient>) -> Result<TrackResult> {
-            transcribe_tracks(
-                &self.store,
-                &Config::default(),
-                &self.id,
-                client,
-                &Hooks {
-                    progress: &|_, _| {},
-                    yield_gpu: &|| false,
-                },
-            )
+            transcribe_tracks(&self.store, &Config::default(), &self.id, client)
         }
         fn snapshot(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
             std::fs::read_dir(self.store.dir(&self.id))
@@ -343,6 +363,80 @@ mod tests {
             speaker: None,
         }
     }
+    #[test]
+    fn merge_step_is_atomic_repeatable_and_tidies_the_track_files() {
+        let f = Fixture::new(true, false, &["mic.wav", "system.wav"]);
+        let you = vec![line(0.5, 1., Track::You)];
+        let call = vec![line(0.2, 0.8, Track::Call)];
+        // a failed write of a track leaves no file behind: merge has nothing from that track
+        std::fs::create_dir_all(f.store.dir(&f.id).join(format!("{TRACK_CALL_FILE}.tmp"))).unwrap();
+        assert!(f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).is_err());
+        assert!(!f.store.dir(&f.id).join(TRACK_CALL_FILE).exists());
+        std::fs::remove_dir_all(f.store.dir(&f.id).join(format!("{TRACK_CALL_FILE}.tmp"))).unwrap();
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            f.store.save_segments_file(&f.id, TRACK_YOU_FILE, &you).unwrap();
+            f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).unwrap();
+            assert_eq!(run_merge(&f.store, &f.id).unwrap(), Outcome::Done(None));
+            super::super::record_outcome(&f.store, &f.id, Step::Merge, &Outcome::Done(None)).unwrap();
+            assert!(!f.store.dir(&f.id).join(TRACK_YOU_FILE).exists() && !f.store.dir(&f.id).join(TRACK_CALL_FILE).exists());
+            results.push(f.store.load(&f.id).unwrap().segments);
+        }
+        assert_eq!(results[0], merge_tracks(you, call));
+        assert_eq!(results[0], results[1], "a re-run gives the same transcript");
+    }
+
+    /// A restart between the merge's writes and its recorded outcome runs the merge again: it
+    /// must publish both tracks again, never one of them alone (#54 review, S1).
+    #[test]
+    fn a_merge_cut_before_its_outcome_publishes_both_tracks_on_restart() {
+        use super::super::{queue_graph, record_outcome};
+        let f = Fixture::new(true, false, &["mic.wav", "system.wav"]);
+        let you = vec![line(0.5, 1., Track::You)];
+        let call = vec![line(0.2, 0.8, Track::Call)];
+        let graph = [Step::TrackCall, Step::TrackYou, Step::Merge, Step::Retention];
+        queue_graph(&f.store, &f.id, &graph, |m| m.finished = true).unwrap();
+        f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).unwrap();
+        record_outcome(&f.store, &f.id, Step::TrackCall, &Outcome::Done(None)).unwrap();
+        f.store.save_segments_file(&f.id, TRACK_YOU_FILE, &you).unwrap();
+        record_outcome(&f.store, &f.id, Step::TrackYou, &Outcome::Done(None)).unwrap();
+        let both = merge_tracks(you.clone(), call.clone());
+
+        // Interruption 1: the merge wrote everything, then the app quit before the outcome.
+        assert_eq!(run_merge(&f.store, &f.id).unwrap(), Outcome::Done(None));
+        assert!(f.store.dir(&f.id).join(TRACK_CALL_FILE).exists(), "inputs stay until the outcome is recorded");
+        assert_eq!(run_merge(&f.store, &f.id).unwrap(), Outcome::Done(None), "the restart merges again");
+        assert_eq!(f.store.load(&f.id).unwrap().segments, both);
+
+        // Interruption 2: a track file of a recorded track step is gone (one track left).
+        std::fs::remove_file(f.store.dir(&f.id).join(TRACK_CALL_FILE)).unwrap();
+        let err = run_merge(&f.store, &f.id).unwrap_err().to_string();
+        assert!(err.contains("call track"), "{err}");
+        assert_eq!(f.store.load(&f.id).unwrap().segments, both, "the saved transcript keeps both tracks");
+        // ...and both gone: still a failure, not a skip that leaves the meeting half processed.
+        std::fs::remove_file(f.store.dir(&f.id).join(TRACK_YOU_FILE)).unwrap();
+        assert!(run_merge(&f.store, &f.id).is_err());
+        assert!(f.store.load(&f.id).unwrap().meta.queued.iter().any(|q| q == "merge"));
+
+        // Recorded: the inputs go, and only then.
+        f.store.save_segments_file(&f.id, TRACK_CALL_FILE, &call).unwrap();
+        f.store.save_segments_file(&f.id, TRACK_YOU_FILE, &you).unwrap();
+        let outcome = run_merge(&f.store, &f.id).unwrap();
+        record_outcome(&f.store, &f.id, Step::Merge, &outcome).unwrap();
+        assert!(!f.store.dir(&f.id).join(TRACK_CALL_FILE).exists() && !f.store.dir(&f.id).join(TRACK_YOU_FILE).exists());
+        assert_eq!(f.store.load(&f.id).unwrap().segments, both);
+    }
+
+    #[test]
+    fn a_cancelled_track_stops_between_windows() {
+        let mut audio = vec![0i16; 16000 * 4];
+        audio[4800..40000].fill(2000);
+        let cancel = AtomicBool::new(true);
+        let client = server(vec![]); // never asked
+        let err = transcribe_track(&client, Track::Call, &audio, &Config::default(), &|_| {}, &cancel).unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
+    }
+
     #[test]
     fn splits_words_at_joints_and_maps_wordless_cues() {
         let w = Window {
@@ -519,7 +613,7 @@ mod tests {
                 .meta
                 .steps_done
                 .iter()
-                .any(|s| s == STEP_TRACKS));
+                .any(|s| s == Step::Merge.id()));
         }
     }
 }
