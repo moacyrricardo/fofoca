@@ -267,7 +267,6 @@
   .bar.swap { background: var(--navy-3); border: 1px solid var(--line); color: var(--ink-3); top: 14px; bottom: 14px; cursor: default; }
   .bar.tick { padding: 0; border-radius: 2px; }
   .bar.tick.proj { border-width: 1px; }
-  .closed { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(90deg, #0f2234 0 3px, transparent 3px 6px); z-index: 0; }
   .calend { position: absolute; top: -2px; bottom: 0; width: 0; border-left: 2px dashed var(--peach); z-index: 2; }
   .calend span { position: absolute; top: 2px; left: 4px; font-size: 10.5px; font-weight: 800; color: var(--peach); white-space: nowrap; background: var(--navy-2); padding: 0 3px; }
   .after { margin-top: 14px; }
@@ -481,19 +480,19 @@ var W = {
   resumed: function () {
     var w = { now: T(14, 18), layout: "swap", loaded: "Whisper loaded", banner: "Picked up where you left off: 2 meetings from before you quit.",
       steps: {
-        sync: syncBase({ pct: 27, notes: { s: T(14, 36), e: T(14, 39), why: "waits for the graphics card: {kick} goes first (you imported it)" } }),
+        sync: syncBase({ pct: 27, notes: { s: T(14, 33), e: T(14, 36), why: "waits for the graphics card: Transcribe the call for {kick} (Whisper is already loaded)" } }),
         kick: kickBase()
       },
       extra: [
-        { lane: "gpu", m: "sync", s: T(14, 9), e: T(14, 13), kind: "cancel", label: "lost when fo-foca closed" },
-        { closed: true, s: T(14, 13), e: T(14, 15), label: "fo-foca was closed" },
         { lane: "gpu", s: T(14, 32.6), e: T(14, 33), kind: "swap", label: "switch model" }
       ] };
     var y = w.steps.sync[3]; y.s = T(14, 15); y.e = T(14, 26); y.restarted = 1;
-    w.steps.sync[4].s = w.steps.sync[4].e = T(14, 26); w.steps.sync[5].s = w.steps.sync[5].e = T(14, 26);
+    w.steps.sync[4].s = w.steps.sync[4].e = T(14, 26); w.steps.sync[5].s = w.steps.sync[5].e = T(14, 26); w.steps.sync[7].s = w.steps.sync[7].e = T(14, 36);
     var k = w.steps.kick;
     k[3] = S("diarize", "run", { s: T(14, 15), e: T(14, 19), restarted: 1 });
-    k[1].s = T(14, 26); k[1].e = T(14, 32.5); k[2].s = k[2].e = T(14, 32.5); k[4].s = k[4].e = T(14, 32.6); k[5].s = T(14, 33); k[5].e = T(14, 36); k[6].s = k[6].e = T(14, 36);
+    k[1].s = T(14, 26); k[1].e = T(14, 32.5); k[1].you = 0; k[1].why = "waits for the graphics card: Transcribe your mic for {sync}";
+    k[2].s = k[2].e = T(14, 32.5); k[4].s = k[4].e = T(14, 32.6);
+    k[5].s = T(14, 36); k[5].e = T(14, 39); k[5].you = 0; k[5].why = "waits for the graphics card: notes for {sync} (an older meeting)"; k[6].s = k[6].e = T(14, 39);
     return w;
   },
   b2bcal: function () { var off = T(15, 0); return { now: T(14, 16), layout: "swap", rec: { m: "plan", since: T(14, 14), calEnd: off }, steps: b2bSteps(off), extra: b2bExtra(off, false) }; },
@@ -590,13 +589,13 @@ function etaRaw(mid) { if (hasFail(mid)) return null; var e = -1; steps(mid).for
 function late(t) { return world.range ? world.now + (t - world.now) * world.range : t; }
 function at(t) {
   if (world.rel) return t < 0.5 ? "right after the recording" : Math.round(t) + " min after the recording";
-  if (world.range) return "~" + clock(t) + "–" + clock(late(t));
+  if (world.range) return clock(t) === clock(late(t)) ? "~" + clock(t) : "~" + clock(t) + "–" + clock(late(t));
   return "~" + clock(t);
 }
 function etaText(mid) {
   var e = etaRaw(mid); if (e == null) return hasFail(mid) ? "stopped: needs Retry" : "";
   if (world.rel) return "ready about " + round5(e) + " min after the recording";
-  if (world.range) return "ready ~" + clock(up5(e)) + "–" + clock(up5(late(e)));
+  if (world.range) return up5(e) === up5(late(e)) ? "ready ~" + clock(up5(e)) : "ready ~" + clock(up5(e)) + "–" + clock(up5(late(e)));
   if (world.rec && world.rec.calEnd) return "ready ~" + clock(up5(e)) + " if the call ends at " + clock(world.rec.calEnd);
   return "ready ~" + clock(up5(e));
 }
@@ -804,7 +803,7 @@ function summaryHTML() {
   workIds().forEach(function (k) { stepsLeft += left(k); });
   var details = '<details><summary>details</summary><div>' + (world.layout === "cpu" ? "Everything on the CPU · Balanced updates · Whisper large-v3-turbo and Qwen3.5-2B run on the processor" : "Swap layout · Balanced updates · 2 GB graphics card: Whisper large-v3-turbo (824 MiB) or Qwen3.5-2B (1.4 GiB), one at a time") + "</div></details>";
   if (world.drain) return '<div class="card summary inv"><div><div class="big">Saving your recording…</div><div class="sub">Its steps are planned as soon as the last seconds are saved.</div>' + details + "</div></div>";
-  if (world.rec && !n) return '<div class="card summary rec inv"><div><div class="big">Recording · nothing else is waiting</div><div class="sub">Your recording has the graphics card and the processor.</div>' + details + "</div></div>";
+  if (world.rec && !n) return '<div class="card summary rec inv"><div><div class="big">Recording · nothing else is waiting</div><div class="sub">Your recording comes first.</div>' + details + "</div></div>";
   if (world.idle || !n) return '<div class="card summary inv"><img src="' + IMG.mascot + '" alt=""><div><div class="big">All caught up. Nothing is waiting.</div><div class="sub">Last finished: ' + esc(M.sync.title) + " at 14:33.</div>" + details + "</div></div>";
   if (world.rec && world.layout === "cpu") {
     var tot = a;
@@ -838,7 +837,6 @@ function barsHTML(bars, lane, w0, w1) {
   var span = w1 - w0, P = function (t) { return Math.max(0, Math.min(100, (t - w0) / span * 100)); };
   var h = "";
   bars.forEach(function (b) {
-    if (b.closed) { h += '<div class="closed" style="left:' + P(b.s) + "%;width:" + (P(b.e) - P(b.s)) + '%" title="' + esc(b.label) + '"></div>'; return; }
     if (b.lane !== lane || b.e < w0 || b.s > w1) return;
     var tick = b.e - b.s < 0.6, L = P(b.s), Wd = tick ? 0 : P(b.e) - L;
     var color = b.m ? M[b.m].color : "#7e9cab";
@@ -937,7 +935,7 @@ function activityHTML() {
 function osHTML() {
   if (!cur.notify) return "";
   var n = function (h, b, k) { return '<div class="osn" data-open="sync"><img src="' + IMG.launch + '" alt=""><div><div class="a">fo-foca · now</div><div class="h">' + h + "</div><div>" + b + '</div><div class="k">' + k + "</div></div></div>"; };
-  return '<div class="osnotes">' + n("“Sync semanal — produto” is ready", "Notes and speakers are in. Click to open.", "one meeting finished") +
+  return '<div class="osnotes">' + n("“Sync semanal — produto” is ready", "Notes are in. Click to open.", "one meeting finished") +
     n("2 meetings are ready", "Sync semanal — produto · Kickoff cliente BH", "batched: several finished close together") +
     n("Find who spoke failed for “Retro do sprint 48”", "Open fo-foca to retry it.", "failures notify too") + "</div>" +
     '<div class="unfocusnote">The fo-foca window is not focused, so the desktop notification shows. Focused: only the in-app toast.</div>';
@@ -958,7 +956,7 @@ var NOTES = {
   b2bcal: "Checklist 5, decision 4. The recording came from a calendar event ending 15:00, so the summary says “if the call ends at 15:00, done ~15:30”. Preempted steps show as dashed “paused, starts over” bars and are planned again in full.",
   b2b: "Decision 4 without a calendar event: no clock time is guessed. The plan is drawn on a second axis counted from when you stop: “then about 30 min”.",
   failed: "Checklist 6. Red block on the Processor, dependents “waits for Retry”, summary “done ~…, except 1 meeting that needs a retry”, chip in the warn colour. <b>Retry works</b>: the step runs at once on the free processor, tagged “you asked”, and the ETAs move.",
-  resumed: "Checklist 7. One-time banner; the steps interrupted by the quit are drawn dashed (“lost when fo-foca closed”), the closed gap is shaded, and the restarted steps say so.",
+  resumed: "Checklist 7. One-time banner; steps of the re-queued meetings say “restarted after fo-foca was closed” on their first run. What ran before the quit is not drawn (no data survives a quit: spec Known Gaps), and class is not persisted, so after a restart nothing says “you imported it” and the queue is by age.",
   cpu: "Checklist 8. Everything on the CPU while recording: no Graphics card lane, a single heavy lane, nothing heavy runs (D6). The backlog total is the headline.",
   idle: "Checklist 9. All caught up with the mascot; the last 30 min of done bars stay visible.",
   first: "Checklist 10. No history yet: the summary is a range with “first estimate” wording, planned bars get a dotted tail to the late end.",
