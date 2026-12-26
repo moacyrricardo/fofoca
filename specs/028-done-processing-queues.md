@@ -388,6 +388,11 @@ All three landed on `main` before this spec was built, so it takes in their afte
 
 ## Known Gaps
 
+- **A failed final `timing.json` write is handled like a failed save** (spec 021). On `main`, it
+  stopped the after-call chain. Here the graph still runs, with the last periodic `timing.json`
+  (written every minute while recording), but the meeting is never `processed` and keeps its
+  audio, so Retranscribe can redo it. It is a disk-write failure, so a separate path for it
+  wasn't added.
 - **The app and the CLI can process the same meeting at once** (no cross-process step lock). The
   CLI runs graphs only when asked; a lock can follow the `meta.json` cross-process lock already
   noted after spec 025.
@@ -556,10 +561,18 @@ All three landed on `main` before this spec was built, so it takes in their afte
   fresh turns. But `mark_done` left `diarize` in `skipped`, and the guard added for #53 S5 then
   refused them. `mark_done` now clears that step's skip, and the guard applies only inside a
   graph (`a_manual_speaker_run_clears_the_graphs_skip`). Neither path goes through the queue.
-### 025 and 027 in the graph (rebased onto `main`)
-`main` gained spec 025 (mic separation after the call), 027 (screenshots: a scan at Stop) and
-#60 (replay) while this was in review. The build was rebased onto it and takes their after-call
-work in, as D3's "025 and 027 in the graph" says:
+### 021, 025 and 027 in the graph (rebased onto `main`)
+`main` gained spec 021 (track alignment), 025 (mic separation after the call), 027
+(screenshots: a scan at Stop) and #60 (replay) while this was in review. The build was rebased
+onto it twice and takes their after-call work in, as "021, 025 and 027 in the graph" says:
+- **021.** Each track step maps its lines and words through its track's map
+  (`to_meeting_time`, the identity without `timing.json`) before writing its file, on the
+  scheduler's path and in the CLI's inline `transcribe_tracks`. `diarize` maps each track's turns
+  (`turns_to_meeting`). The session writes the final `timing.json` after finalizing the WAVs and
+  before the Stop write. The Stop write's duration is 021's recorded duration. 021's tests came
+  along (`mapped_lines_merge_in_real_order_after_a_mic_drop`,
+  `timing_json_maps_the_join_and_its_absence_keeps_it`,
+  `speaker_turns_mapped_through_the_call_map_land_on_the_right_lines`).
 - **025.** `diarize` separates the call track and, with the meeting's `separate_mic`, the mic
   track too. It writes `{call, mic, mic_off}` to its run's turns file. `speakers` assigns both
   (025's `assign`) and publishes in 025's order (`publish_speakers`). The step mark is the
