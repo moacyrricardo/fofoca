@@ -262,10 +262,13 @@ plus the CSS listed at its end.
   Cost: Chromium's fast-jump scroll test fell to 17 fps at 1,700 lines, and in Live it made
   things worse. So it goes on the meeting page only, and only after checking scroll on a real
   WebKitGTK display.
-- **F5 — Send word timings with the line being replayed, not with the meeting.** The payload
-  falls from 1.26 MB to 0.18 MB at 1,250 lines, with less to parse and proxy. Replay needs a
-  line's words only when it plays (`wordTimes` already interpolates when they're missing). Changes
-  the `get_meeting` contract; export and the CLI read the store directly and are unaffected.
+- **F5 — Load word timings only when replay needs them** (decided, option B). A meeting opens with
+  each line's text and times but no word timings. When replay starts, the word timings of the
+  visible lines load, and more as the playing line moves, so the highlight is exactly as precise
+  as today. Interpolation (`wordTimes`) is never used in place of real word times. The payload falls from
+  1.26 MB to 0.18 MB at 1,250 lines, with less to parse and proxy. It changes the `get_meeting`
+  contract and adds a command for a range of lines' words. Export and the CLI read the store
+  directly and are unaffected.
 - **F6 — Long meeting lists**: `content-visibility` on list items, or keep the list mounted
   between visits. Not measured yet; low priority.
 - **F7 — Async commands**: mark the sync store commands `#[tauri::command(async)]`. Invisible;
@@ -343,10 +346,13 @@ replay, jumping to a cited time. It's listed as an option, not a recommendation.
   ones are missing).
 - **The harness lives in the repo, in `029-assets/bench/`**, so each fix's spec proves its number
   the same way.
+- **F5 loads word timings only when needed** (option B): a meeting opens with text and line times;
+  the word timings of the visible lines load when replay starts, so the highlight stays exactly as
+  precise as today.
 
 ## Open questions
 
 1. Which fixes go first? Suggested order: F1 + F2 (biggest felt win, small CSS/JS changes), then
    F3 + F4 (after a real-display scroll check), then C1 inside 028. C2 waits for 018/019.
-2. F5 changes the `get_meeting` payload. Acceptable, given export and the CLI don't use it?
-3. C3 needs the CUDA toolkit to build. Worth installing it to measure?
+2. C3 needs the CUDA toolkit to build. Worth installing it to measure? Waits on the spec-028
+   live check.
