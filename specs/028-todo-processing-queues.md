@@ -20,9 +20,10 @@ next meeting has to wait for that chain to finish.
 - **One recording slot.** `start_recording` (`app/src-tauri/src/lib.rs`) refuses with "a recording
   is already running" while `state.session` is set.
 - **The slot is held through the whole after-call chain.** After Stop, the session's thread runs
-  the screenshot scan (027), the per-track transcript (020), speaker separation (003/022; the
-  mic track too when the meeting asks for it, 025), the final notes (005) and retention (011),
-  and frees the slot only when it emits `Finished` (`session.rs`). Back-to-back
+  the screenshot scan (027), the per-track transcript (020, each track mapped to meeting time,
+  021), speaker separation (003/022; the mic track too when the meeting asks for it, 025), the
+  final notes (005) and retention (011), and frees the slot only when it emits `Finished`
+  (`session.rs`). Back-to-back
   meetings: pressing Record is **refused** while the previous meeting is still being processed.
   The only way out is to wait, or to quit and lose the in-flight processing.
 - **The other queue is narrow.** `jobs.rs` runs `Import` and `Retranscribe` jobs first in, first
@@ -285,9 +286,17 @@ comes from the user's setup**, never from code.
   scheduler reads the mapping from one function (`resources_for(step, cfg)`), so that spec changes
   one place.
 
-### 025 and 027 in the graph
+### 021, 025 and 027 in the graph
 
-Both landed on `main` before this spec was built, so it takes in their after-call work:
+All three landed on `main` before this spec was built, so it takes in their after-call work:
+
+- **021's track alignment is part of the steps that read a track.** Each track step maps its
+  lines, and every word, from its track's file time to meeting time through that track's map
+  (`timing.json`; without it the map is the identity) before it writes its file. `merge` then
+  joins lines that are already in meeting time. `diarize` maps each track's turns the same way
+  before writing them, so `speakers` compares meeting time with meeting time. The final
+  `timing.json` is written while the session finalizes the WAVs, before the Stop write, so every
+  step finds it. The meeting's duration in the Stop write is 021's recorded duration.
 
 - **025's mic separation is part of `diarize`.** `diarize` separates the call track and, when the
   meeting asks for it (`separate_mic`), the mic track too, each on its own. It writes both turn
