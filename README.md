@@ -125,6 +125,7 @@ Mirrors [`specs/CATALOG.md`](specs/CATALOG.md) — `done` is checked, `todo` is 
 - [x] Export a meeting: transcript, notes, tasks, audio, screenshots (023, 027)
 - [x] Screenshots taken during a call, reviewed and shown with the meeting and in replay (027)
 - [x] Record anytime, with processing queued in the background by GPU/CPU (028)
+- [ ] See processing on each meeting, and an Activity screen with when it'll be done ([030](specs/030-todo-processing-activity.md))
 - [ ] Live transcript per track during the call ([018](specs/018-todo-per-track-transcription.md))
 - [ ] Suggest which screenshots to keep, with a local vision model, after a bake-off ([027](specs/027-done-meeting-screenshots.md), phase 2)
 - [ ] Auto setup: hardware probe, layout planner, first-run benchmark ([002](specs/002-todo-auto-setup.md))

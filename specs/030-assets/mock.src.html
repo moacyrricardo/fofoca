@@ -1,0 +1,1054 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fo-foca — spec 030 mock: per-meeting steps and the Activity screen</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Spec 030 mock. A facsimile of the spec 028 build (PR #54: app/src/App.svelte, screens/Meetings.svelte,
+  screens/MeetingView.svelte, screens/Live.svelte, tokens from app/src/app.css) with only spec 030's change
+  applied: the processing screen is gone; after Stop you land on the meeting page with a Processing panel;
+  the list row gets a step strip with an ETA; a new Activity screen shows resources, queues and ETAs.
+  Pick a state in the bar above the window, or use the hash (#activity, #list, #failed, …).
+  Every meeting, name and line here is invented.
+-->
+<style>
+  /* ---- app tokens: verbatim from app/src/app.css ---- */
+  :root {
+    --navy: #172c41; --navy-2: #1c3550; --navy-3: #24425f; --side: #132639; --line: #2d4d6b;
+    --ink: #eaf3f6; --ink-2: #a9c4d0; --ink-3: #7e9cab;
+    --teal: #64bfc4; --coral: #fd8f6e; --peach: #f6a27f;
+    --ok: #7fd69a; --warn: #f3c56b; --bad: #ff7d7d;
+    --font: "Nunito", "Quicksand", ui-rounded, "SF Pro Rounded", "Varela Round", "Segoe UI", system-ui, sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: #0b1622; color: var(--ink); font-family: var(--font); font-size: 14.5px; overflow: hidden; }
+  h1 { font-size: 25px; margin: 0 0 4px; letter-spacing: .2px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  button { font-family: inherit; }
+  .muted { color: var(--ink-2); }
+  .faint { color: var(--ink-3); }
+  .row { display: flex; gap: 16px; align-items: center; }
+  .card { background: var(--navy-2); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  .btn { font-weight: 800; font-size: 14px; border-radius: 12px; border: 0; padding: 10px 16px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .btn.rec { background: var(--coral); color: #3b1205; }
+  .btn.rec:hover:not(:disabled) { background: var(--peach); }
+  .btn.teal { background: var(--teal); color: #08262a; }
+  .btn.ghost { background: transparent; color: var(--ink); border: 1.5px solid var(--line); }
+  .btn.ghost:hover:not(:disabled) { border-color: var(--teal); }
+  .btn.sm { padding: 6px 11px; font-size: 12.5px; border-radius: 9px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; border-radius: 20px; padding: 3px 10px; background: var(--navy-3); color: var(--ink-2); border: 1px solid var(--line); white-space: nowrap; }
+  .chip.gpu { color: #bfeff2; border-color: #3f8d93; background: #1d4652; }
+  .chip.cpu { color: #ffd9cb; border-color: #9b5d49; background: #4a2f2a; }
+  .chip.ok { color: #c9f3d6; border-color: #3f8a58; background: #1f4430; }
+  .chip.bad { color: #ffd2d2; border-color: #a04848; background: #4a2626; }
+  .chip.label { color: #d8eef0; border-color: #35647a; background: #1a3a4f; font-weight: 600; }
+  .chip.label::before { content: "#"; opacity: .55; margin-right: -3px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .dot.ok { background: var(--ok); }
+  .dot.live { background: var(--coral); animation: pulse 1.2s infinite; }
+  .dot.idle { background: var(--ink-3); }
+  .dot.warn { background: var(--warn); }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .spin { width: 16px; height: 16px; border: 2.5px solid var(--line); border-top-color: var(--teal); border-radius: 50%; animation: sp .8s linear infinite; flex: none; display: inline-block; }
+  .spin.sm { width: 11px; height: 11px; border-width: 2px; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .who { font-weight: 800; font-size: 12.5px; }
+  .who.you { color: var(--teal); }
+  .who.call { color: var(--coral); }
+  input[type="text"] { font-family: inherit; background: var(--navy); color: var(--ink); border: 1.5px solid var(--line); border-radius: 9px; padding: 7px 10px; font-size: 13.5px; }
+  .toast { position: absolute; right: 20px; bottom: 18px; background: #0f2234; border: 1px solid #3f8d93; border-radius: 12px; padding: 10px 14px; font-size: 13px; box-shadow: 0 10px 26px #0008; max-width: 420px; z-index: 10; }
+  .toast.error { border-color: var(--bad); }
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 10px; }
+
+  /* ---- App.svelte shell ---- */
+  .app { display: flex; height: 100%; --side-w: 212px; background: var(--navy); position: relative; }
+  .side { width: var(--side-w); background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 16px 12px; gap: 4px; flex: none; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 2px 6px 16px; }
+  .brand img { width: 38px; height: 38px; border-radius: 10px; }
+  .brand b { font-size: 20px; }
+  .brand small { display: block; font-size: 11px; color: var(--ink-3); font-weight: 600; margin-top: -2px; }
+  .nav { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px; color: var(--ink-2); cursor: pointer; font-weight: 700; font-size: 14px; border: 0; background: none; text-align: left; }
+  .nav:hover { background: var(--navy-2); color: var(--ink); }
+  .nav.on { background: var(--navy-3); color: var(--ink); }
+  .nav svg { width: 18px; height: 18px; flex: none; }
+  .nav .badge { margin-left: auto; font-size: 11px; font-weight: 800; background: #1d4652; color: #bfeff2; border: 1px solid #3f8d93; border-radius: 10px; padding: 0 7px; }
+  .nav .badge.warn { background: #4a3d1e; color: #fbe3ad; border-color: #9a7a35; }
+  .grow { flex: 1; }
+  .hwchip { border: 1px solid var(--line); border-radius: 12px; padding: 10px; font-size: 12px; color: var(--ink-2); background: var(--navy-2); cursor: pointer; text-align: left; overflow: hidden; font-family: inherit; }
+  .hwchip:hover { border-color: var(--teal); }
+  .hwchip b { color: var(--ink); font-size: 12.5px; }
+  .hwchip div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hwchip .spin.sm { vertical-align: -1px; margin-right: 5px; }
+  .hwchip .w { color: var(--warn); font-weight: 700; }
+  .main { flex: 1; min-width: 0; overflow: auto; position: relative; }
+
+  /* ---- Meetings.svelte ---- */
+  .screen { padding: 26px 30px 30px; }
+  .hero { display: flex; gap: 22px; align-items: center; background: linear-gradient(120deg, #1d3a55, #1a3349); border: 1px solid var(--line); border-radius: 18px; padding: 18px 22px; margin: 18px 0 22px; }
+  .hero img { width: 120px; border-radius: 14px; }
+  .hero .t { flex: 1; }
+  .hero h2 { font-size: 20px; margin: 0 0 4px; }
+  .start { display: flex; gap: 10px; margin-top: 14px; }
+  .start input { flex: 1; max-width: 380px; }
+  .list { display: flex; flex-direction: column; }
+  .rowwrap { display: flex; align-items: center; gap: 8px; }
+  .item { flex: 1; display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: 12px; cursor: pointer; border: 1px solid transparent; background: none; color: inherit; text-align: left; font-size: inherit; font-family: inherit; }
+  .item:hover { background: var(--navy-2); border-color: var(--line); }
+  .ic { width: 42px; height: 42px; border-radius: 11px; flex: none; }
+  .txt { min-width: 0; }
+  .ttl { font-weight: 800; }
+  .meta { font-size: 12.5px; color: var(--ink-3); }
+  .tail { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  .recenthead { display: flex; align-items: center; justify-content: space-between; }
+  .rowlabels { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .rowlabels .chip { font-size: 11px; padding: 1px 8px; }
+  .filter { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
+  .fchip { background: none; border: 1px solid var(--line); color: var(--ink-2); border-radius: 20px; padding: 4px 11px; font-size: 12.5px; font-weight: 700; font-family: inherit; }
+  .fchip span { color: var(--ink-3); font-weight: 600; margin-left: 3px; }
+  .fchip.on { background: #1d4652; border-color: var(--teal); color: var(--ink); }
+
+  /* ---- spec 030: step strip (list row, Activity) ---- */
+  .strip { display: inline-flex; gap: 4px; align-items: center; }
+  .strip i { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--ink-3); display: block; }
+  .strip i.done { background: var(--teal); border-color: var(--teal); }
+  .strip i.run { border-color: var(--teal); background: #64bfc455; animation: pulse 1.2s infinite; }
+  .strip i.wait { border-color: var(--ink-3); }
+  .strip i.paused { border-color: var(--coral); }
+  .strip i.fail { background: var(--bad); border-color: var(--bad); }
+  .strip i.block { border-style: dashed; opacity: .55; }
+  .strip i.skip { border-style: dashed; }
+  .rowstate { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 210px; }
+  .rowstate .ph { font-size: 12.5px; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
+  .rowstate .ph.bad { color: #ffb3b3; }
+  .rowstate .ph.rec { color: var(--peach); }
+  .rowstate .eta { color: var(--ink-3); font-weight: 600; }
+
+  /* ---- MeetingView.svelte ---- */
+  .mscreen { padding: 18px 30px 30px; }
+  .back { background: none; border: 0; color: var(--ink-3); cursor: pointer; padding: 0; margin-bottom: 10px; font-weight: 700; font-family: inherit; font-size: 14.5px; }
+  .back:hover { color: var(--ink); }
+  .small { font-size: 13px; }
+  .titlerow { display: flex; align-items: flex-start; gap: 16px; }
+  .titlerow h1 { flex: 1; }
+  .mlabels { margin-top: 10px; display: flex; gap: 6px; align-items: center; }
+  .mlabels .add { font-size: 12px; color: var(--ink-3); font-weight: 700; }
+  .audio { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+  .link { background: none; border: 0; color: var(--teal); cursor: pointer; font-weight: 700; padding: 0; font-size: inherit; font-family: inherit; }
+  .link:disabled { opacity: .5; cursor: default; }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 18px 0 16px; }
+  .tab { background: none; border: 0; color: var(--ink-2); font-weight: 800; font-size: 14px; padding: 9px 14px; border-bottom: 3px solid transparent; cursor: pointer; display: flex; gap: 7px; align-items: center; font-family: inherit; }
+  .tab.on { color: var(--ink); border-bottom-color: var(--coral); }
+  .tab img { width: 22px; height: 22px; border-radius: 6px; }
+  .tab .soon { font-size: 11px; font-weight: 700; color: var(--ink-3); }
+  .count { margin-left: 4px; font-size: 11px; background: var(--navy-3); border-radius: 10px; padding: 1px 7px; }
+  .body { max-width: 760px; }
+  .note { margin-top: 14px; font-size: 12.5px; color: var(--ink-2); max-width: 760px; }
+  .notes h3 { margin: 16px 0 6px; font-size: 15px; }
+  .notes h3:first-child { margin-top: 0; }
+  .notes ul { margin: 0; padding-left: 20px; line-height: 1.7; }
+  .tchip { background: var(--navy-3); border: 1px solid var(--line); color: var(--ink-2); border-radius: 8px; font-size: 11px; font-weight: 700; padding: 0 6px; margin-left: 6px; font-variant-numeric: tabular-nums; }
+  .who-due { margin-left: 8px; font-size: 12px; color: var(--teal); font-weight: 700; }
+  .tx { padding: 4px 16px; max-width: 900px; }
+  .line { display: grid; grid-template-columns: 54px 96px 1fr; gap: 8px; padding: 7px 0; border-bottom: 1px solid #22405c; line-height: 1.5; }
+  .line:last-child { border-bottom: 0; }
+  .ts { color: var(--ink-3); font-variant-numeric: tabular-nums; font-size: 12.5px; padding-top: 2px; }
+  .line .who { padding-top: 2px; }
+  details.partials { margin-top: 16px; max-width: 760px; }
+  details summary { cursor: pointer; color: var(--ink-2); font-weight: 700; }
+  .partial { border-left: 3px solid var(--line); padding-left: 12px; margin: 10px 0; line-height: 1.6; }
+  /* spec 030: "what's coming" placeholder in a tab */
+  .coming { display: flex; gap: 12px; align-items: center; max-width: 760px; background: #0f2234; border: 1px dashed var(--line); border-radius: 12px; padding: 12px 14px; font-size: 13.5px; }
+  .coming b { color: var(--ink); }
+
+  /* ---- spec 030: Processing panel (replaces the "Processing recording" card) ---- */
+  .ppanel { margin-top: 12px; max-width: 900px; padding: 0; overflow: hidden; }
+  .ppanel.bad { border-color: #a04848; }
+  .phead { display: flex; align-items: center; gap: 10px; padding: 12px 14px; }
+  .phead .caret { background: none; border: 0; color: var(--ink-3); cursor: pointer; font-size: 13px; padding: 0 2px; width: 18px; }
+  .phead .h { font-weight: 800; }
+  .phead .h .faint { font-weight: 600; }
+  .phead .sp { flex: 1; }
+  .psteps { border-top: 1px solid var(--line); }
+  .prow { display: grid; grid-template-columns: 22px minmax(190px, 1.1fr) 112px minmax(220px, 1.6fr) auto; gap: 12px; align-items: center; padding: 9px 14px; border-bottom: 1px solid #22405c; font-size: 13.5px; }
+  .prow:last-child { border-bottom: 0; }
+  .prow .st { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; font-size: 11px; font-weight: 900; }
+  .prow.done .st { background: var(--ok); border-color: var(--ok); color: #0d2a17; }
+  .prow.run .st { border-top-color: var(--teal); animation: sp .8s linear infinite; }
+  .prow.wait, .prow.block { color: var(--ink-2); }
+  .prow.paused .st { border-color: var(--coral); }
+  .prow.block .st { border-style: dashed; }
+  .prow.fail { background: #3a2230; }
+  .prow.fail .st { background: var(--bad); border-color: var(--bad); color: #3a0c0c; }
+  .prow .nm b { font-weight: 800; }
+  .prow .res { font-size: 12px; font-weight: 700; color: var(--ink-3); }
+  .prow .res.gpu { color: #9fdde1; } .prow .res.cpu { color: #f3b9a3; }
+  .prow .what { color: var(--ink-3); font-size: 12.5px; }
+  .prow .what .why { color: var(--ink-2); }
+  .prow.fail .what { color: #ffb3b3; }
+  .prow .what .wl { color: var(--teal); font-weight: 700; cursor: pointer; font-style: italic; }
+  .prow .what .note2 { color: var(--warn); }
+  .prow .pbar { height: 4px; border-radius: 4px; background: var(--navy-3); margin-top: 5px; overflow: hidden; width: 160px; }
+  .prow .pbar i { display: block; height: 100%; background: var(--teal); }
+  .youtag { display: inline-block; font-size: 10.5px; font-weight: 800; color: #bfeff2; background: #1d4652; border: 1px solid #3f8d93; border-radius: 8px; padding: 0 6px; margin-left: 6px; font-style: normal; vertical-align: 1px; }
+  .flash { animation: flash .5s 3; }
+  @keyframes flash { 50% { background: #5a2c22; } }
+  .pdrain { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-top: 1px solid var(--line); font-size: 13.5px; }
+
+  /* ---- Live.svelte (stub of the recording screen) ---- */
+  .lscreen { padding: 22px 30px 24px; height: 100%; display: flex; flex-direction: column; }
+  .livebar { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
+  .big { width: 12px; height: 12px; }
+  .timer { font-variant-numeric: tabular-nums; font-size: 26px; font-weight: 800; }
+  .meter { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-2); }
+  .bars { display: flex; gap: 2px; align-items: flex-end; height: 18px; }
+  .bars i { width: 3px; border-radius: 2px; background: var(--teal); }
+  .meter.sys .bars i { background: var(--coral); }
+  .lgrid { display: grid; grid-template-columns: 1fr 330px; gap: 16px; flex: 1; min-height: 0; }
+  .lgrid .line { grid-template-columns: 54px 56px 1fr; }
+  .ltx { overflow: auto; padding-top: 0; }
+  .txhead { position: sticky; top: 0; background: var(--navy-2); padding: 12px 0 8px; display: flex; align-items: center; gap: 10px; }
+  .txhead h2 { margin: 0; }
+
+  /* ---- spec 030: Activity screen (all invented) ---- */
+  .ahead { display: flex; align-items: flex-end; gap: 16px; }
+  .ahead .sp { flex: 1; }
+  .abanner { display: flex; gap: 12px; align-items: center; background: linear-gradient(120deg, #1e4650, #1b3a4f); border: 1px solid #3f8d93; border-radius: 14px; padding: 10px 14px; margin-top: 14px; font-size: 13.5px; }
+  .abanner .grow { flex: 1; }
+  .summary { display: flex; gap: 18px; align-items: center; margin-top: 16px; }
+  .summary.warn { border-color: #9a7a35; }
+  .summary.rec { border-color: #9b5d49; background: linear-gradient(120deg, #2a2f44, #1c3550); }
+  .summary img { width: 96px; border-radius: 12px; }
+  .summary .big { font-size: 20px; font-weight: 800; width: auto; height: auto; }
+  .summary .big em { font-style: normal; color: var(--teal); }
+  .summary.rec .big em { color: var(--peach); }
+  .summary .sub { margin-top: 3px; color: var(--ink-2); font-size: 13.5px; }
+  .summary .first { display: inline-block; margin-top: 6px; font-size: 12px; font-weight: 700; color: var(--warn); }
+  .summary details { margin-top: 8px; font-size: 12.5px; }
+  .summary details summary { font-size: 12.5px; color: var(--ink-3); }
+  .summary details div { color: var(--ink-3); margin-top: 4px; }
+  .tl { margin-top: 16px; padding: 12px 16px 14px; }
+  .tlh { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .tlh h2 { margin: 0; }
+  .tlh .legend { margin-left: auto; display: flex; gap: 14px; font-size: 11.5px; color: var(--ink-3); font-weight: 700; }
+  .tlh .legend span::before { content: ""; display: inline-block; width: 14px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .lg-done::before { background: #64bfc488; }
+  .lg-proj::before { background: repeating-linear-gradient(135deg, #64bfc466 0 3px, transparent 3px 6px); border: 1px dashed var(--teal); }
+  .lg-live::before { background: var(--coral); }
+  .lg-fail::before { background: var(--bad); }
+  .lanes { display: grid; grid-template-columns: 150px 1fr; }
+  .axis { position: relative; height: 20px; font-size: 11px; color: var(--ink-3); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .axis span { position: absolute; transform: translateX(-50%); top: 2px; white-space: nowrap; }
+  .axis .nowlbl { color: var(--teal); background: var(--navy-2); padding: 0 4px; z-index: 2; }
+  .lname { padding: 8px 10px 8px 0; font-weight: 800; font-size: 13px; border-top: 1px solid #22405c; display: flex; flex-direction: column; justify-content: center; gap: 3px; }
+  .lname .tag { font-size: 10.5px; font-weight: 700; color: #bfeff2; background: #1d4652; border: 1px solid #3f8d93; border-radius: 8px; padding: 0 6px; align-self: flex-start; }
+  .lname .tag.idle { color: var(--ink-3); background: var(--navy-3); border-color: var(--line); }
+  .lname small { font-weight: 600; color: var(--ink-3); font-size: 11px; }
+  .track { position: relative; height: 46px; border-top: 1px solid #22405c; }
+  .track.quick, .lname.quick { height: 30px; }
+  .track.off { background: repeating-linear-gradient(135deg, #1a3048 0 6px, transparent 6px 12px); }
+  .track .offtxt { position: absolute; inset: 0; display: grid; place-items: center; font-size: 12px; color: var(--ink-3); font-weight: 700; }
+  .nowline { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--teal); z-index: 3; box-shadow: 0 0 6px #64bfc499; }
+  .bar { position: absolute; top: 7px; bottom: 7px; border-radius: 6px; font-size: 11px; font-weight: 800; color: #08262a; padding: 0 6px; overflow: hidden; white-space: nowrap; display: flex; align-items: center; cursor: pointer; z-index: 1; min-width: 4px; text-overflow: ellipsis; }
+  .track.quick .bar { top: 8px; bottom: 8px; }
+  .bar.done { background: var(--c); opacity: .5; }
+  .bar.run { background: var(--c); box-shadow: 0 0 0 2px #fff3 inset; }
+  .bar.run::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 3px; background: #fff; animation: pulse 1s infinite; }
+  .bar.proj { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--c) 42%, transparent) 0 6px, color-mix(in srgb, var(--c) 16%, transparent) 6px 12px); border: 1.5px dashed var(--c); color: var(--ink); }
+  .bar.whisk { background: color-mix(in srgb, var(--c) 10%, transparent); border: 1px dotted var(--c); top: 18px; bottom: 18px; cursor: default; }
+  .bar.live { background: var(--coral); color: #3b1205; border-radius: 6px 0 0 6px; }
+  .bar.fade { background: linear-gradient(90deg, var(--coral), transparent); border-radius: 0; cursor: default; z-index: 0; opacity: .7; }
+  .bar.cancel { background: transparent; border: 1.5px dashed var(--coral); color: var(--peach); }
+  .bar.fail { background: var(--bad); color: #3a0c0c; }
+  .bar.swap { background: var(--navy-3); border: 1px solid var(--line); color: var(--ink-3); top: 14px; bottom: 14px; cursor: default; }
+  .bar.tick { padding: 0; border-radius: 2px; }
+  .bar.tick.proj { border-width: 1px; }
+  .closed { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(90deg, #0f2234 0 3px, transparent 3px 6px); z-index: 0; }
+  .calend { position: absolute; top: -2px; bottom: 0; width: 0; border-left: 2px dashed var(--peach); z-index: 2; }
+  .calend span { position: absolute; top: 2px; left: 4px; font-size: 10.5px; font-weight: 800; color: var(--peach); white-space: nowrap; background: var(--navy-2); padding: 0 3px; }
+  .after { margin-top: 14px; }
+  .after .ttlrow { font-size: 12.5px; font-weight: 800; color: var(--peach); margin: 0 0 4px 150px; }
+  .queues { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
+  .q { padding: 12px 14px; }
+  .q h3 { margin: 0 0 8px; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
+  .q .lbl { font-size: 11px; font-weight: 800; color: var(--ink-3); text-transform: uppercase; letter-spacing: .5px; margin: 8px 0 4px; }
+  .qi { display: flex; gap: 8px; align-items: baseline; font-size: 12.5px; padding: 3px 0; }
+  .qi .sw { width: 8px; height: 8px; border-radius: 2px; flex: none; transform: translateY(-1px); }
+  .qi .m { color: var(--ink-2); cursor: pointer; }
+  .qi .m:hover { color: var(--teal); }
+  .qi .r { margin-left: auto; color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 8px; }
+  .qi.blocked { opacity: .55; }
+  .qi.failed .r { color: #ffb3b3; }
+  .qi .s { font-weight: 800; }
+  .free { font-size: 12.5px; color: var(--ink-3); }
+  .bym { margin-top: 16px; }
+  .bym h2 { margin-bottom: 6px; }
+  .mrow { display: flex; align-items: center; gap: 14px; padding: 10px 12px; border-radius: 12px; border: 1px solid transparent; cursor: pointer; }
+  .mrow:hover { background: var(--navy-2); border-color: var(--line); }
+  .mrow .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .mrow .t { font-weight: 800; min-width: 220px; }
+  .mrow .ph { font-size: 12.5px; color: var(--ink-2); font-weight: 700; }
+  .mrow .ph.bad { color: #ffb3b3; }
+  .mrow .ph.rec { color: var(--peach); }
+  .mrow .eta { margin-left: auto; font-size: 12.5px; color: var(--ink-3); font-weight: 700; white-space: nowrap; }
+  .stub { padding: 60px 30px; text-align: center; color: var(--ink-3); }
+
+  /* ---- presentation shell (outside the product surface) ---- */
+  .shell { position: fixed; inset: 0 0 auto 0; height: 46px; display: flex; align-items: center; gap: 10px; padding: 0 14px; background: #08111a; border-bottom: 1px solid #1d3247; font: 13px system-ui, sans-serif; color: #9fb3c2; z-index: 50; }
+  .shell b { color: #dfe9f0; }
+  .shell select, .shell button { font: 13px system-ui, sans-serif; background: #132233; color: #dfe9f0; border: 1px solid #2a4358; border-radius: 6px; padding: 5px 8px; cursor: pointer; }
+  .shell select { max-width: 460px; }
+  .shell .sp { flex: 1; }
+  .shell button.on { background: #3b3214; border-color: #a88a2c; color: #ffe7a3; }
+  .frame { position: fixed; top: 58px; left: 12px; right: 12px; bottom: 12px; border-radius: 10px; overflow: hidden; border: 1px solid #22384c; box-shadow: 0 18px 50px #000a; transition: filter .2s; }
+  .frame.unfocused { filter: brightness(.78) saturate(.85); }
+  .winbar { height: 28px; background: #0e1b28; display: flex; align-items: center; justify-content: center; font: 12px system-ui, sans-serif; color: #7f95a6; border-bottom: 1px solid #22384c; position: relative; }
+  .winbar .dots { position: absolute; right: 10px; display: flex; gap: 6px; }
+  .winbar .dots i { width: 11px; height: 11px; border-radius: 50%; background: #2a3f52; display: block; }
+  .appwrap { position: absolute; top: 28px; left: 0; right: 0; bottom: 0; }
+  .unfocusnote { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 55; font: 12px system-ui, sans-serif; color: #ffe7a3; background: #2b2410; border: 1px solid #a88a2c; border-radius: 6px; padding: 5px 10px; }
+  .osnotes { position: fixed; top: 66px; right: 24px; z-index: 60; display: flex; flex-direction: column; gap: 10px; width: 360px; }
+  .osn { background: #242629; color: #e8e8e8; border-radius: 12px; padding: 12px 14px; box-shadow: 0 10px 30px #000c; font: 13px system-ui, sans-serif; display: flex; gap: 12px; cursor: pointer; border: 1px solid #3a3d41; }
+  .osn img { width: 36px; height: 36px; border-radius: 8px; }
+  .osn .a { font-size: 11.5px; color: #a9a9a9; }
+  .osn .h { font-weight: 700; margin: 2px 0; }
+  .osn .k { font: 10.5px system-ui, sans-serif; color: #ffe7a3; margin-top: 4px; }
+  .anno { position: fixed; top: 58px; right: 12px; bottom: 12px; width: 380px; z-index: 70; background: #0d1a26f2; border: 1px solid #a88a2c; border-radius: 10px; padding: 14px 16px; overflow: auto; font: 12.5px/1.5 system-ui, sans-serif; color: #c9d6df; display: none; }
+  .anno-on .anno { display: block; }
+  .anno h4 { margin: 12px 0 4px; color: #ffe7a3; font-size: 12.5px; text-transform: uppercase; letter-spacing: .5px; }
+  .anno h4:first-child { margin-top: 0; }
+  .anno ul { margin: 0; padding-left: 18px; }
+  .anno code { color: #ffe7a3; font-size: 11.5px; }
+  .anno .state { background: #2b2410; border: 1px solid #a88a2c; border-radius: 6px; padding: 8px 10px; color: #ffe7a3; }
+  .anno-on .inv { outline: 1.5px dashed #f3c56b; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <b>fo-foca · spec 030 mock</b>
+  <span>state</span>
+  <button id="prev" title="Previous state">◀</button>
+  <select id="state"></select>
+  <button id="next" title="Next state">▶</button>
+  <button id="startrec" title="Start a recording now (flips Activity to the back-to-back state)">● Start recording now</button>
+  <span class="sp"></span>
+  <button id="annobtn">ⓘ annotations</button>
+</div>
+<div class="frame" id="frame">
+  <div class="winbar">fo-foca<span class="dots"><i></i><i></i><i></i></span></div>
+  <div class="appwrap"><div class="app" id="app"></div></div>
+</div>
+<div id="os"></div>
+<aside class="anno" id="anno"></aside>
+
+<script>
+(function () {
+"use strict";
+var IMG = { mascot: "__MASCOT__", launch: "__LAUNCH__", summary: "__SUMMARY__", transcription: "__TRANSCRIPTION__" };
+
+// ---------- helpers ----------
+function T(h, m) { return h * 60 + m; }
+function clock(t) { t = Math.round(t); return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0"); }
+function up5(t) { return Math.ceil(t / 5 - 1e-9) * 5; }
+function round5(n) { return Math.max(5, Math.round(n / 5) * 5); }
+function dur(n) { n = Math.round(n); if (n < 60) return n + " min"; var h = Math.floor(n / 60), m = n % 60; return h + " h" + (m ? " " + m + " min" : ""); }
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+
+// ---------- product data (all invented) ----------
+var M = {
+  sync:  { title: "Sync semanal — produto", when: "Today 13:16", dur: "42 min", lines: 318, labels: ["trabalho", "produto"], invited: "Rodrigo Lima, Fernanda, Ana", color: "#64bfc4" },
+  kick:  { title: "Kickoff cliente BH", when: "Today 14:12", dur: "25 min", lines: 0, labels: ["trabalho", "cliente"], imported: "kickoff-bh.m4a", color: "#b8a6ff" },
+  retro: { title: "Retro do sprint 48", when: "Today 11:05", dur: "55 min", lines: 402, labels: ["time"], color: "#7fd69a" },
+  intv:  { title: "Entrevista — vaga de dados", when: "Today 12:10", dur: "48 min", lines: 361, labels: ["vagas"], color: "#f2a7c8" },
+  plan:  { title: "Planejamento Q1 — marketing", when: "Today 14:14", dur: "", lines: 0, labels: ["trabalho"], color: "#fd8f6e" },
+  rel:   { title: "Relatório Q3 — revisão com a diretoria", when: "Thu 19 Nov 14:02", dur: "18 min", labels: ["trabalho", "diretoria"], saved: true },
+  one:   { title: "1:1 Fernanda", when: "Wed 18 Nov 10:30", dur: "32 min", labels: ["trabalho", "1:1"], saved: true },
+  quick: { title: "Conversa rápida 17/11", when: "Tue 17 Nov 16:30", dur: "5 min", labels: [], saved: true }
+};
+var LONG = { convert: "Prepare the file", screenshots: "Match the screenshots", track_call: "Transcribe the call track", track_you: "Transcribe your mic track", merge: "Combine the tracks", diarize: "Find who spoke", speakers: "Name the lines", notes: "Write checked notes", retention: "Tidy up audio" };
+var SHORT = { convert: "Prepare the file", screenshots: "Match screenshots", track_call: "Transcribe the call", track_you: "Transcribe your mic", merge: "Combine the tracks", diarize: "Find who spoke", speakers: "Name the lines", notes: "Write notes", retention: "Tidy up audio" };
+var DOING = { convert: "Preparing the file", track_call: "Transcribing the call", track_you: "Transcribing your mic", diarize: "Finding who spoke", notes: "Writing notes", speakers: "Naming the lines", merge: "Combining the tracks", screenshots: "Matching screenshots", retention: "Tidying up audio" };
+var STRIP = ["convert", "track_call", "track_you", "diarize", "speakers", "notes"];
+var QUICK = ["merge", "speakers", "screenshots", "retention"];
+function laneOf(id, layout) { if (QUICK.indexOf(id) >= 0) return "quick"; if (id === "diarize" || id === "convert") return "cpu"; return layout === "cpu" ? "cpu" : "gpu"; }
+function resWord(id, layout) { var l = laneOf(id, layout); if (l === "gpu") return "graphics card"; if (l === "cpu") return "processor"; return id === "screenshots" || id === "retention" ? "files" : "quick"; }
+
+function S(id, st, o) { var s = { id: id, st: st }; for (var k in o || {}) s[k] = o[k]; return s; }
+
+// ---------- worlds: one coherent snapshot of the scheduler each ----------
+function syncBase(o) {
+  o = o || {};
+  return [
+    S("screenshots", "done", { s: T(13, 58), e: T(13, 58), took: "2 s" }),
+    S("track_call", "done", { s: T(13, 58), e: T(14, 9) }),
+    S("diarize", "done", { s: T(13, 58), e: T(14, 1) }),
+    S("track_you", "run", { s: T(14, 9), e: T(14, 20), pct: o.pct || 64 }),
+    S("merge", "wait", { s: T(14, 20), e: T(14, 20), why: "after Transcribe your mic" }),
+    S("speakers", "wait", { s: T(14, 20), e: T(14, 20), why: "after Combine the tracks and Find who spoke" }),
+    S("notes", "wait", o.notes || { s: T(14, 21), e: T(14, 24), why: "after Name the lines · then the graphics card switches to the notes model" }),
+    S("retention", "wait", { s: (o.notes ? o.notes.e : T(14, 24)), e: (o.notes ? o.notes.e : T(14, 24)), why: "after the notes · as set in Settings → Storage" })
+  ];
+}
+function kickBase() {
+  return [
+    S("convert", "done", { s: T(14, 12), e: T(14, 13) }),
+    S("track_call", "wait", { s: T(14, 20), e: T(14, 26.5), you: 1, why: "waits for the graphics card: Transcribe your mic for {sync} · you imported this, so it goes next" }),
+    S("merge", "wait", { s: T(14, 26.5), e: T(14, 26.5), why: "after Transcribe the call" }),
+    S("diarize", "done", { s: T(14, 13), e: T(14, 17) }),
+    S("speakers", "wait", { s: T(14, 26.6), e: T(14, 26.6), why: "after Combine the tracks" }),
+    S("notes", "wait", { s: T(14, 27), e: T(14, 30), you: 1, why: "after Name the lines · then the graphics card switches to the notes model" }),
+    S("retention", "wait", { s: T(14, 30), e: T(14, 30), why: "after the notes" })
+  ];
+}
+function retroFailed(retried) {
+  var base = [
+    S("screenshots", "done", { took: "3 s" }),
+    S("track_call", "done", { took: "14 min" }),
+    S("track_you", "done", { took: "9 min" }),
+    S("merge", "done", { took: "1 s" })
+  ];
+  if (!retried) return base.concat([
+    S("diarize", "fail", { s: T(13, 50), e: T(13, 53), msg: "stopped: the computer ran out of memory while separating voices" }),
+    S("speakers", "block", { why: "waiting on the failed step above" }),
+    S("notes", "block", { why: "waiting on the failed step above" }),
+    S("retention", "block", { why: "waiting on the failed step above · the audio is kept" })
+  ]);
+  return base.concat([
+    S("diarize", "run", { s: T(14, 18), e: T(14, 22), you: 1 }),
+    S("speakers", "wait", { s: T(14, 22), e: T(14, 22), why: "after Find who spoke" }),
+    S("notes", "wait", { s: T(14, 30), e: T(14, 34), why: "waits for the graphics card: {kick} goes first (you imported it)" }),
+    S("retention", "wait", { s: T(14, 34), e: T(14, 34), why: "after the notes" })
+  ]);
+}
+// back-to-back: a recording started at 14:14; off = when processing resumes (calendar end, or 0 = relative)
+function b2bSteps(off) {
+  return {
+    sync: [
+      S("screenshots", "done", { s: T(13, 58), e: T(13, 58), took: "2 s" }),
+      S("track_call", "done", { s: T(13, 58), e: T(14, 9) }),
+      S("diarize", "done", { s: T(13, 58), e: T(14, 1) }),
+      S("track_you", "paused", { s: off + 12, e: off + 23, why: "paused for your recording, starts over after it" }),
+      S("merge", "wait", { s: off + 23, e: off + 23, why: "after Transcribe your mic" }),
+      S("speakers", "wait", { s: off + 23, e: off + 23, why: "after Combine the tracks" }),
+      S("notes", "wait", { s: off + 24, e: off + 27, why: "after Name the lines" }),
+      S("retention", "wait", { s: off + 27, e: off + 27, why: "after the notes" })
+    ],
+    kick: [
+      S("convert", "done", { s: T(14, 12), e: T(14, 13) }),
+      S("track_call", "wait", { s: off, e: off + 7, you: 1, why: "waits for your recording · you imported this, so it goes first after it" }),
+      S("merge", "wait", { s: off + 7, e: off + 7, why: "after Transcribe the call" }),
+      S("diarize", "paused", { s: off, e: off + 4, why: "paused for your recording, starts over after it" }),
+      S("speakers", "wait", { s: off + 7, e: off + 7, why: "after Combine the tracks and Find who spoke" }),
+      S("notes", "wait", { s: off + 8, e: off + 11, you: 1, why: "after Name the lines" }),
+      S("retention", "wait", { s: off + 11, e: off + 11, why: "after the notes" })
+    ]
+  };
+}
+function b2bExtra(off, rel) {
+  var x = [
+    { lane: "gpu", m: "sync", s: T(14, 9), e: T(14, 14), kind: "cancel", label: "Transcribe your mic · paused, starts over" },
+    { lane: "cpu", m: "kick", s: T(14, 13), e: T(14, 14), kind: "cancel", label: "Find who spoke · paused" }
+  ];
+  if (!rel) x.push({ lane: "gpu", s: off + 7.2, e: off + 8, kind: "swap", label: "switch model" }, { lane: "gpu", s: off + 11.2, e: off + 12, kind: "swap", label: "switch model" }, { lane: "gpu", s: off + 23.2, e: off + 24, kind: "swap", label: "switch model" });
+  return x;
+}
+function relSwaps() { return [{ lane: "gpu", s: 7.2, e: 8, kind: "swap" }, { lane: "gpu", s: 11.2, e: 12, kind: "swap" }, { lane: "gpu", s: 23.2, e: 24, kind: "swap" }]; }
+
+var retried = false;
+
+var W = {
+  live: function () { return { now: T(13, 57), layout: "swap", rec: { m: "sync", since: T(13, 16) }, steps: {}, chip: "rec0" }; },
+  drain: function () { return { now: T(13, 58), layout: "swap", drain: "sync", steps: {}, chip: "saving" }; },
+  one: function () { return { now: T(14, 16), layout: "swap", loaded: "Whisper loaded", steps: { sync: syncBase() }, extra: [{ lane: "gpu", s: T(14, 20.2), e: T(14, 21), kind: "swap", label: "switch model" }] }; },
+  first: function () { var w = W.one(); w.range = 1.6; return w; },
+  two: function () {
+    return { now: T(14, 18), layout: "swap", loaded: "Whisper loaded",
+      steps: { sync: syncBase({ pct: 82, notes: { s: T(14, 30), e: T(14, 33), why: "waits for the graphics card: {kick} goes first (you imported it)" } }), kick: kickBase() },
+      extra: [{ lane: "gpu", s: T(14, 26.6), e: T(14, 27), kind: "swap", label: "switch model" }] };
+  },
+  fail: function () {
+    var w = W.two();
+    w.steps.retro = retroFailed(retried);
+    if (retried) {
+      w.steps.sync = syncBase({ pct: 82, notes: { s: T(14, 34), e: T(14, 37), why: "waits for the graphics card: notes for {kick}, then for {retro} (an older meeting)" } });
+    }
+    return w;
+  },
+  resumed: function () {
+    var w = { now: T(14, 18), layout: "swap", loaded: "Whisper loaded", banner: "Picked up where you left off: 2 meetings from before you quit.",
+      steps: {
+        sync: syncBase({ pct: 27, notes: { s: T(14, 36), e: T(14, 39), why: "waits for the graphics card: {kick} goes first (you imported it)" } }),
+        kick: kickBase()
+      },
+      extra: [
+        { lane: "gpu", m: "sync", s: T(14, 9), e: T(14, 13), kind: "cancel", label: "lost when fo-foca closed" },
+        { closed: true, s: T(14, 13), e: T(14, 15), label: "fo-foca was closed" },
+        { lane: "gpu", s: T(14, 32.6), e: T(14, 33), kind: "swap", label: "switch model" }
+      ] };
+    var y = w.steps.sync[3]; y.s = T(14, 15); y.e = T(14, 26); y.restarted = 1;
+    w.steps.sync[4].s = w.steps.sync[4].e = T(14, 26); w.steps.sync[5].s = w.steps.sync[5].e = T(14, 26);
+    var k = w.steps.kick;
+    k[3] = S("diarize", "run", { s: T(14, 15), e: T(14, 19), restarted: 1 });
+    k[1].s = T(14, 26); k[1].e = T(14, 32.5); k[2].s = k[2].e = T(14, 32.5); k[4].s = k[4].e = T(14, 32.6); k[5].s = T(14, 33); k[5].e = T(14, 36); k[6].s = k[6].e = T(14, 36);
+    return w;
+  },
+  b2bcal: function () { var off = T(15, 0); return { now: T(14, 16), layout: "swap", rec: { m: "plan", since: T(14, 14), calEnd: off }, steps: b2bSteps(off), extra: b2bExtra(off, false) }; },
+  b2b: function () { return { now: T(14, 16), layout: "swap", rec: { m: "plan", since: T(14, 14) }, rel: true, steps: b2bSteps(0), extra: b2bExtra(0, true), relExtra: relSwaps() }; },
+  cpurec: function () {
+    return { now: T(14, 16), layout: "cpu", rec: { m: "plan", since: T(14, 14) }, rel: true,
+      steps: {
+        kick: [
+          S("convert", "done", { s: T(14, 12), e: T(14, 13) }),
+          S("diarize", "wait", { s: 0, e: 4, why: "waits until you stop recording" }),
+          S("track_call", "wait", { s: 4, e: 20, you: 1, why: "waits until you stop recording · you imported this, so it goes first" }),
+          S("merge", "wait", { s: 20, e: 20, why: "after Transcribe the call" }),
+          S("speakers", "wait", { s: 20, e: 20, why: "after Combine the tracks" }),
+          S("notes", "wait", { s: 20, e: 26, you: 1, why: "after Name the lines" }),
+          S("retention", "wait", { s: 26, e: 26, why: "after the notes" })
+        ],
+        intv: [
+          S("track_call", "done", { took: "21 min" }),
+          S("track_you", "wait", { s: 26, e: 40, why: "waits until you stop recording" }),
+          S("merge", "wait", { s: 40, e: 40, why: "after Transcribe your mic" }),
+          S("diarize", "wait", { s: 40, e: 44, why: "after Transcribe your mic (one heavy step at a time)" }),
+          S("speakers", "wait", { s: 44, e: 44, why: "after Find who spoke" }),
+          S("notes", "wait", { s: 44, e: 50, why: "after Name the lines" }),
+          S("retention", "wait", { s: 50, e: 50, why: "after the notes" })
+        ],
+        sync: [
+          S("screenshots", "done", { s: T(13, 58), e: T(13, 58), took: "2 s" }),
+          S("track_call", "paused", { s: 50, e: 74, why: "paused for your recording, starts over after it" }),
+          S("track_you", "wait", { s: 74, e: 86, why: "after Transcribe the call" }),
+          S("merge", "wait", { s: 86, e: 86, why: "after Transcribe your mic" }),
+          S("diarize", "wait", { s: 86, e: 90, why: "after Transcribe your mic (one heavy step at a time)" }),
+          S("speakers", "wait", { s: 90, e: 90, why: "after Find who spoke" }),
+          S("notes", "wait", { s: 90, e: 100, why: "after Name the lines · loading the notes model on the processor takes about a minute" }),
+          S("retention", "wait", { s: 100, e: 100, why: "after the notes" })
+        ]
+      },
+      extra: [
+        { lane: "cpu", m: "intv", s: T(13, 47), e: T(13, 58), kind: "done", label: "Transcribe the call" },
+        { lane: "cpu", m: "sync", s: T(13, 58), e: T(14, 12), kind: "cancel", label: "Transcribe the call · paused, starts over" },
+        { lane: "cpu", m: "kick", s: T(14, 12), e: T(14, 13), kind: "done", label: "Prepare" }
+      ] };
+  },
+  idle: function () {
+    return { now: T(14, 50), layout: "swap", loaded: null, steps: {}, idle: true,
+      extra: [
+        { lane: "gpu", m: "kick", s: T(14, 20), e: T(14, 26.5), kind: "done", label: "Transcribe the call" },
+        { lane: "gpu", s: T(14, 26.6), e: T(14, 27), kind: "swap" },
+        { lane: "gpu", m: "kick", s: T(14, 27), e: T(14, 30), kind: "done", label: "Write notes" },
+        { lane: "gpu", m: "sync", s: T(14, 30), e: T(14, 33), kind: "done", label: "Write notes" },
+        { lane: "quick", m: "sync", s: T(14, 20), e: T(14, 20), kind: "done" },
+        { lane: "quick", m: "kick", s: T(14, 26.5), e: T(14, 26.5), kind: "done" },
+        { lane: "quick", m: "kick", s: T(14, 30), e: T(14, 30), kind: "done" },
+        { lane: "quick", m: "sync", s: T(14, 33), e: T(14, 33), kind: "done" }
+      ] };
+  },
+  done: function () {
+    var s = syncBase({ pct: 100, notes: { s: T(14, 30), e: T(14, 33) } }).map(function (x) { x.st = "done"; return x; });
+    s[3].e = T(14, 20); s[4].took = "1 s"; s[5].took = "1 s"; s[7].took = "1 s";
+    return { now: T(14, 41), layout: "swap", steps: { sync: s }, allDone: true, chip: "ready" };
+  }
+};
+
+// ---------- states (the shell's switcher) ----------
+var STATES = [
+  { g: "Flow: Stop → meeting page", id: "live", label: "Recording — press ■ Stop", screen: "live", world: "live" },
+  { g: "Flow: Stop → meeting page", id: "drain", label: "2a · After Stop: saving the last seconds", screen: "meeting", m: "sync", world: "drain" },
+  { g: "Flow: Stop → meeting page", id: "page", label: "2b · Meeting page: processing (only meeting)", screen: "meeting", m: "sync", world: "one" },
+  { g: "Flow: Stop → meeting page", id: "page2", label: "2b · Meeting page: waits on another meeting", screen: "meeting", m: "sync", world: "two" },
+  { g: "Flow: Stop → meeting page", id: "pagefail", label: "2b · Meeting page: failed step + Retry", screen: "meeting", m: "retro", world: "fail" },
+  { g: "Flow: Stop → meeting page", id: "pagedone", label: "2c · Meeting page: done (panel collapsed)", screen: "meeting", m: "sync", world: "done" },
+  { g: "Meetings list", id: "list", label: "3 · List: running, waiting for the GPU, failed", screen: "meetings", world: "fail" },
+  { g: "Meetings list", id: "listrec", label: "3 · List: paused for your recording", screen: "meetings", world: "b2bcal" },
+  { g: "Activity", id: "activity1", label: "4 · Activity: one meeting processing (swap)", screen: "activity", world: "one" },
+  { g: "Activity", id: "activity", label: "4 · Activity: two meetings (swap)", screen: "activity", world: "two" },
+  { g: "Activity", id: "b2bcal", label: "5 · Back-to-back: calendar end known", screen: "activity", world: "b2bcal" },
+  { g: "Activity", id: "b2b", label: "5 · Back-to-back: no calendar event", screen: "activity", world: "b2b" },
+  { g: "Activity", id: "failed", label: "6 · Failure (Retry works)", screen: "activity", world: "fail" },
+  { g: "Activity", id: "resumed", label: "7 · Resumed after a restart", screen: "activity", world: "resumed" },
+  { g: "Activity", id: "cpu", label: "8 · Everything on the CPU, while recording", screen: "activity", world: "cpurec" },
+  { g: "Activity", id: "idle", label: "9 · Idle: all caught up", screen: "activity", world: "idle" },
+  { g: "Activity", id: "first", label: "10 · First-run estimate (a range)", screen: "activity", world: "first" },
+  { g: "Notification", id: "notify", label: "11 · Desktop notification (window not focused)", screen: "meetings", world: "done", notify: true }
+];
+
+var cur = { state: null, screen: "meetings", m: null, world: "one", tab: "summary", panelOpen: true, toast: null, flash: false };
+var world;
+
+// ---------- derived values ----------
+function steps(mid) { return (world.steps && world.steps[mid]) || []; }
+function workIds() { return Object.keys(world.steps || {}).filter(function (k) { return steps(k).some(function (s) { return s.st !== "done" && s.st !== "skip"; }); }); }
+function hasFail(mid) { return steps(mid).some(function (s) { return s.st === "fail"; }); }
+function left(mid) { return steps(mid).filter(function (s) { return s.st !== "done" && s.st !== "skip"; }).length; }
+function etaRaw(mid) { if (hasFail(mid)) return null; var e = -1; steps(mid).forEach(function (s) { if (s.st !== "done" && s.e != null) e = Math.max(e, s.e); }); return e < 0 ? null : e; }
+function late(t) { return world.range ? world.now + (t - world.now) * world.range : t; }
+function at(t) {
+  if (world.rel) return t < 0.5 ? "right after the recording" : Math.round(t) + " min after the recording";
+  if (world.range) return "~" + clock(t) + "–" + clock(late(t));
+  return "~" + clock(t);
+}
+function etaText(mid) {
+  var e = etaRaw(mid); if (e == null) return hasFail(mid) ? "stopped: needs Retry" : "";
+  if (world.rel) return "ready about " + round5(e) + " min after the recording";
+  if (world.range) return "ready ~" + clock(up5(e)) + "–" + clock(up5(late(e)));
+  if (world.rec && world.rec.calEnd) return "ready ~" + clock(up5(e)) + " if the call ends at " + clock(world.rec.calEnd);
+  return "ready ~" + clock(up5(e));
+}
+function allDone() { var e = -1; workIds().forEach(function (k) { var x = etaRaw(k); if (x != null) e = Math.max(e, x); }); return e < 0 ? null : e; }
+function failCount() { return workIds().filter(hasFail).length; }
+function link(text) { return text.replace(/\{(\w+)\}/g, function (_, k) { return '<span class="wl" data-open="' + k + '">' + esc(M[k].title) + "</span>"; }); }
+
+// ---------- sidebar ----------
+var NAV = [
+  { id: "meetings", label: "Meetings", path: "M4 6h16M4 12h16M4 18h10" },
+  { id: "tasks", label: "Tasks", path: "M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" },
+  { id: "activity", label: "Activity", path: "M3 12h4l3-8 4 16 3-8h4", inv: true },
+  { id: "live", label: "Record", path: "M9 3h6v11a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v3" },
+  { id: "settings", label: "Settings", path: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12l2-1-1-3-2 .2-1.3-1.3.2-2-3-1-1 2h-1.8l-1-2-3 1 .2 2L6.9 6.2 5 6l-1 3 2 1v2l-2 1 1 3 2-.2 1.3 1.3-.2 2 3 1 1-2h1.8l1 2 3-1-.2-2 1.3-1.3 2 .2 1-3z" }
+];
+function chipHTML() {
+  var models = "large-v3-turbo · Qwen3.5-2B";
+  var n = workIds().length, f = failCount(), a = allDone(), l1, l2;
+  if (world.drain) { l1 = '<span class="spin sm"></span><b>Saving your recording</b>'; l2 = "the last seconds of audio"; }
+  else if (world.rec) {
+    l1 = '<span class="dot live"></span><b>Recording</b>';
+    l2 = n ? n + " waiting" : "nothing waiting";
+  } else if (!n) { l1 = '<span class="dot ok"></span><b>Ready</b>'; l2 = "all caught up"; }
+  else {
+    l1 = (f ? '<span class="dot warn"></span>' : '<span class="spin sm"></span>') + "<b>Processing " + n + " meeting" + (n > 1 ? "s" : "") + "</b>";
+    l2 = f ? '<span class="w">' + f + " needs a retry</span>" : a ? "done ~" + clock(up5(a)) : "";
+  }
+  return '<button class="hwchip inv" data-go="activity" title="Open Activity"><div>' + l1 + '</div><div class="faint">' + l2 + '</div><div class="faint">' + models + "</div></button>";
+}
+function sideHTML() {
+  var n = workIds().length, f = failCount();
+  var h = '<aside class="side"><div class="brand"><img src="' + IMG.launch + '" alt=""><div><b>fo-foca</b><small>local ai transcribe &amp; task</small></div></div>';
+  NAV.forEach(function (it) {
+    var on = cur.screen === it.id || (cur.screen === "meeting" && it.id === "meetings");
+    h += '<button class="nav' + (on ? " on" : "") + (it.inv ? " inv" : "") + '" data-go="' + it.id + '"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="' + it.path + '"/></svg>' + it.label;
+    if (it.id === "activity" && n) h += '<span class="badge' + (f ? " warn" : "") + '">' + n + "</span>";
+    if (it.id === "live" && world.rec) h += '<span class="dot live" style="margin-left:auto"></span>';
+    h += "</button>";
+  });
+  return h + '<div class="grow"></div>' + chipHTML() + "</aside>";
+}
+
+// ---------- step strip + row phrase ----------
+function stripHTML(mid) {
+  var h = '<span class="strip inv" title="' + esc(steps(mid).filter(function (s) { return STRIP.indexOf(s.id) >= 0; }).map(function (s) { return SHORT[s.id] + ": " + s.st; }).join(" · ")) + '">';
+  STRIP.forEach(function (id) { var s = steps(mid).filter(function (x) { return x.id === id; })[0]; if (s) h += '<i class="' + s.st + '"></i>'; });
+  return h + "</span>";
+}
+function phrase(mid) {
+  var ss = steps(mid), f = ss.filter(function (s) { return s.st === "fail"; })[0];
+  if (f) return { t: SHORT[f.id] + " failed", c: "bad", retry: f.id };
+  if (world.rec && world.layout === "cpu") return { t: "Waits until you stop recording", c: "rec" };
+  if (world.rec) return { t: "Paused for your recording", c: "rec" };
+  var run = ss.filter(function (s) { return s.st === "run" && STRIP.indexOf(s.id) >= 0; });
+  if (run.length) { var r = run.filter(function (s) { return laneOf(s.id, world.layout) === "gpu"; })[0] || run[0]; return { t: DOING[r.id] + (r.pct ? " " + r.pct + "%" : ""), c: "" }; }
+  var next = ss.filter(function (s) { return s.st === "wait"; }).sort(function (a, b) { return a.s - b.s; })[0];
+  if (next && laneOf(next.id, world.layout) === "gpu") return { t: "Waiting for the graphics card", c: "" };
+  return { t: "Queued", c: "" };
+}
+
+// ---------- Meetings screen ----------
+function meetingsHTML() {
+  var rec = !!world.rec;
+  var h = '<section class="screen"><h1>Meetings</h1><div class="muted">Everything stays on this computer.</div><div class="hero"><img src="' + IMG.mascot + '" alt=""><div class="t">';
+  if (rec) h += '<h2>Recording in progress</h2><div class="muted">fo-foca is listening. Go back to see the live transcript.</div><div class="start"><button class="btn rec" data-go="live">● Back to recording</button></div>';
+  else h += '<h2>Ready when you are</h2><div class="muted">fo-foca records your mic and the call audio on separate tracks. No bot joins the call.</div><div class="start"><input type="text" placeholder="Meeting title (optional)"><button class="btn rec" data-act="herostart">● Start recording</button></div>';
+  h += '</div></div><div class="recenthead"><h2>Recent</h2><button class="btn ghost sm">⤓ Import recording…</button></div>';
+  h += '<div class="filter"><button class="fchip on">All <span>8</span></button><button class="fchip">#trabalho <span>5</span></button><button class="fchip">#cliente <span>1</span></button><button class="fchip">#time <span>1</span></button></div><div class="list">';
+  var order = ["kick", "sync", "retro", "intv", "rel", "one", "quick"];
+  if (cur.world !== "fail" && cur.world !== "cpurec") order = order.filter(function (k) { return k !== "retro"; });
+  if (cur.world !== "cpurec") order = order.filter(function (k) { return k !== "intv"; });
+  order.forEach(function (k) {
+    var m = M[k], working = workIds().indexOf(k) >= 0;
+    h += '<div class="rowwrap"><button class="item" data-open="' + k + '"><img class="ic" src="' + IMG.summary + '" alt=""><div class="txt"><div class="ttl">' + esc(m.title) + '</div><div class="meta">' + m.when + " · " + m.dur + "</div>";
+    if (m.labels.length) h += '<div class="rowlabels">' + m.labels.map(function (l) { return '<span class="chip label">' + l + "</span>"; }).join("") + "</div>";
+    h += '</div><div class="tail">';
+    if (working) {
+      var p = phrase(k);
+      h += '<div class="rowstate inv">' + stripHTML(k) + '<span class="ph ' + p.c + '">' + p.t + (etaText(k) && !p.retry ? ' <span class="eta">· ' + etaText(k) + "</span>" : "") + "</span></div>";
+    } else {
+      if (m.imported) h += '<span class="chip">⤓ Imported</span>';
+      h += '<span class="chip ok">✓ Saved</span>';
+    }
+    h += "</div></button>";
+    if (working && phrase(k).retry) h += '<button class="btn teal sm" data-retry="' + k + '">Retry</button>';
+    h += "</div>";
+  });
+  return h + "</div></section>";
+}
+
+// ---------- Meeting page ----------
+var LIVE_LINES = [
+  ["00:12", "you", "You", "Bom dia, pessoal. Vamos começar pelo status do cadastro novo."],
+  ["00:31", "call", "Call", "O fluxo novo está em teste desde terça, faltam dois bugs."],
+  ["00:58", "call", "Call", "Um deles trava o botão de confirmar no celular."],
+  ["01:20", "you", "You", "Dá pra resolver até sexta? Quero liberar pra dez por cento na segunda."],
+  ["01:41", "call", "Call", "Dá sim, eu pego os dois."],
+  ["02:05", "call", "Call", "E o suporte caiu bastante depois que atualizamos as perguntas frequentes."]
+];
+function panelRow(mid, s) {
+  var lay = world.layout, mark = { done: "✓", fail: "!", skip: "–" }[s.st] || "";
+  var what = "";
+  if (s.st === "done") what = "took " + (s.took || dur(Math.max(1, s.e - s.s)));
+  else if (s.st === "run") {
+    what = (s.pct ? s.pct + "% · " : "running · ") + "~" + Math.max(1, Math.round(s.e - world.now)) + " min left";
+    if (s.you) what += '<span class="youtag">you asked</span>';
+    if (s.restarted) what += ' · <span class="note2">restarted after fo-foca was closed</span>';
+    if (s.pct) what += '<div class="pbar"><i style="width:' + s.pct + '%"></i></div>';
+  } else if (s.st === "fail") what = esc(s.msg);
+  else if (s.st === "block") what = '<span class="why">' + s.why + "</span>";
+  else {
+    what = '<span class="why">' + link(s.why) + "</span>" + (s.s != null ? " · " + at(s.s) : "");
+    if (s.you && s.st === "wait" && s.id !== "notes") what += '<span class="youtag">you asked</span>';
+  }
+  var name = LONG[s.id] + (s.id === "retention" ? ' <span class="faint">(Settings → Storage)</span>' : "");
+  var cls = laneOf(s.id, lay);
+  return '<div class="prow ' + s.st + (cur.flash && s.st === "paused" ? " flash" : "") + '"><span class="st">' + mark + '</span><div class="nm"><b>' + name + '</b></div><span class="res ' + cls + '">' + resWord(s.id, lay) + '</span><div class="what">' + what + "</div><div>" + (s.st === "fail" ? '<button class="btn teal sm" data-retry="' + mid + '">Retry</button>' : "") + "</div></div>";
+}
+function panelHTML(mid) {
+  var ss = steps(mid), newRec = '<button class="btn rec sm"' + (world.rec || world.drain ? " disabled" : "") + (world.drain ? ' title="Available in a moment, once the last seconds are saved"' : "") + ' data-go="newrec">● New recording</button>';
+  var act = '<button class="btn ghost sm" data-go="activity">Activity →</button>';
+  if (world.drain) {
+    return '<div class="card ppanel inv"><div class="phead"><span class="h">Saving your meeting</span><span class="sp"></span><span class="faint small">New recording is available in a moment</span>' + newRec + act + '</div><div class="pdrain"><span class="spin"></span><div><b>Saving the last seconds of audio</b><div class="faint small">the live transcript catches up, then the steps below are queued</div></div></div></div>';
+  }
+  if (!ss.length) return "";
+  var done = ss.every(function (s) { return s.st === "done" || s.st === "skip"; });
+  var f = hasFail(mid), head;
+  if (done) {
+    head = '<span class="h">Processed <span class="faint">· took 35 min</span></span><span class="sp"></span><button class="link" data-act="toggle">' + (cur.panelOpen ? "hide details" : "details") + "</button>";
+  } else {
+    var e = etaRaw(mid), h;
+    if (f) h = 'Processing stopped <span class="faint">· a step needs a retry</span>';
+    else if (world.rec) h = 'Paused for your recording <span class="faint">· ' + etaText(mid) + "</span>";
+    else h = 'Processing <span class="faint">· ' + etaText(mid) + " (about " + dur(round5(e - world.now)) + ")</span>";
+    head = '<span class="h">' + h + '</span><span class="sp"></span>' + newRec + act;
+  }
+  var caret = '<button class="caret" data-act="toggle" title="' + (cur.panelOpen ? "Collapse" : "Expand") + '">' + (cur.panelOpen ? "▾" : "▸") + "</button>";
+  var out = '<div class="card ppanel inv' + (f ? " bad" : "") + '"><div class="phead">' + caret + head + "</div>";
+  if (cur.panelOpen) out += '<div class="psteps">' + ss.map(function (s) { return panelRow(mid, s); }).join("") + "</div>";
+  return out + "</div>";
+}
+function meetingHTML(mid) {
+  var m = M[mid], ss = steps(mid), processing = (ss.length && ss.some(function (s) { return s.st !== "done"; })) || world.drain;
+  var stepOf = function (id) { return ss.filter(function (s) { return s.id === id; })[0]; };
+  var soon = function (id) { var s = stepOf(id); if (world.drain) return "after processing"; if (!s || s.st === "done") return ""; if (s.st === "fail" || s.st === "block") return "waits for Retry"; return world.rec && !world.rel && s.e ? "~" + clock(s.e) : world.rel ? "after the recording" : "~" + clock(s.e); };
+  var h = '<section class="mscreen"><button class="back" data-go="meetings">← Meetings</button><div class="titlerow"><h1>' + esc(m.title) + '</h1><button class="btn ghost sm"' + (processing ? ' disabled title="Wait for the processing to finish"' : "") + ">⤓ Export</button></div>";
+  h += '<div class="muted small">' + m.when + " · " + (m.dur || "—") + " · " + (m.lines || 0) + " lines</div>";
+  if (m.invited) h += '<div class="faint small">Invited: ' + esc(m.invited) + "</div>";
+  h += panelHTML(mid);
+  if (m.imported && !processing) h += '<div class="faint small">⤓ Imported from ' + m.imported + "</div>";
+  h += '<div class="mlabels">' + m.labels.map(function (l) { return '<span class="chip label">' + l + "</span>"; }).join("") + '<span class="add">+ label</span></div>';
+  h += '<div class="audio faint small">🎙 Audio kept on this computer. <label><input type="checkbox" disabled> Keep it regardless of the Storage setting</label><button class="link"' + (processing ? " disabled" : "") + ">Delete audio now</button></div>";
+  var t = cur.tab, nTasks = processing ? 0 : 2;
+  var tabSoon = function (id) { var x = soon(id); return x ? ' <span class="soon inv">' + x + "</span>" : ""; };
+  h += '<div class="tabs"><button class="tab' + (t === "summary" ? " on" : "") + '" data-tab="summary"><img src="' + IMG.summary + '" alt="">Summary' + tabSoon("notes") + "</button>";
+  h += '<button class="tab' + (t === "tasks" ? " on" : "") + '" data-tab="tasks">✅ Tasks' + (nTasks ? '<span class="count">' + nTasks + "</span>" : "") + "</button>";
+  h += '<button class="tab' + (t === "transcript" ? " on" : "") + '" data-tab="transcript"><img src="' + IMG.transcription + '" alt="">Transcript' + tabSoon("merge") + "</button>";
+  h += '<button class="tab' + (t === "speakers" ? " on" : "") + '" data-tab="speakers">👥 Speakers' + (processing ? tabSoon("speakers") : '<span class="count">3</span>') + "</button></div>";
+  var notes = stepOf("notes"), merge = stepOf("merge"), spk = stepOf("speakers");
+  var whenTxt = function (s) { if (world.drain) return "after processing"; if (!s) return ""; if (s.st === "fail" || s.st === "block") return "once the failed step is retried"; return world.rel ? "after the recording" : "~" + clock(s.e); };
+  if (t === "summary") {
+    if (processing) {
+      if (notes && notes.st === "block") h += '<div class="coming inv"><span>⏸</span><div><b>Notes wait for the failed step above</b> · Retry it in the Processing panel and they follow</div></div>';
+      else h += '<div class="coming inv"><span class="spin"></span><div><b>Notes are being written</b> · ready ' + whenTxt(notes) + '<div class="faint small">Summary, decisions and tasks, each checked against what was said.' + (mid === "sync" ? " The summaries written during the call are below." : "") + '</div></div></div>';
+      if (mid === "sync") h += '<details class="partials" open><summary>2 summaries written during the call</summary><div class="partial"><div class="faint small">up to 20:00</div>O time revisou o cadastro novo: em teste desde terça, com dois bugs abertos.</div><div class="partial"><div class="faint small">up to 40:00</div>Plano de liberar para 10% dos usuários na segunda, se os bugs saírem até sexta.</div></details>';
+    } else {
+      h += '<div class="notes body"><h3>Summary</h3><ul><li>O cadastro novo está em teste desde terça; faltam dois bugs, um deles no botão de confirmar no celular.<span class="tchip">00:31</span><span class="tchip">00:58</span></li><li>O volume do suporte caiu depois da atualização das perguntas frequentes.<span class="tchip">02:05</span></li></ul><h3>Decisions</h3><ul><li>Liberar o cadastro novo para 10% dos usuários na segunda.<span class="tchip">01:20</span></li></ul><h3>Next steps</h3><ul><li>Corrigir os dois bugs do cadastro<span class="who-due">Ana · sexta</span><span class="tchip">01:41</span></li><li>Preparar o anúncio da liberação<span class="who-due">Rodrigo Lima</span><span class="tchip">01:20</span></li></ul></div><div class="card note">Written by Qwen3.5-2B on this computer. Each point links to the lines it came from; numbers were checked against them. Small models can still reword things — click the times to check.</div>';
+    }
+  } else if (t === "tasks") {
+    h += processing ? '<div class="coming inv"><span class="spin"></span><div><b>Tasks come with the notes</b> · ready ' + whenTxt(notes) + "</div></div>" : '<p class="faint">2 tasks — see the Summary tab (stubbed in this mock).</p>';
+  } else if (t === "transcript") {
+    if (mid === "kick" && processing) h += '<div class="coming inv"><span class="spin"></span><div><b>The transcript is being written</b> · ready ' + whenTxt(merge) + '<div class="faint small">An imported file has no live transcript.</div></div></div>';
+    else {
+      if (processing && merge && merge.st !== "done") h += '<div class="coming inv" style="margin-bottom:10px"><span class="spin"></span><div><b>Clean transcript arrives ' + whenTxt(merge) + '</b> · this is the live one</div></div>';
+      h += '<div class="card tx">' + LIVE_LINES.map(function (l) { return '<div class="line"><span class="ts">' + l[0] + '</span><span class="who ' + l[1] + '">' + (processing ? l[2] : (l[1] === "you" ? "You" : "Ana")) + "</span><span>" + l[3] + "</span></div>"; }).join("") + "</div>";
+    }
+  } else {
+    h += processing ? '<div class="coming inv"><span class="spin"></span><div><b>Voices are being separated</b> · ready ' + whenTxt(spk) + "</div></div>" : '<p class="faint">3 voices — stubbed in this mock.</p>';
+  }
+  return h + "</section>";
+}
+
+// ---------- Live screen (stub of Live.svelte) ----------
+function liveHTML() {
+  if (!world.rec) return '<section class="screen" style="text-align:center;max-width:620px;margin:60px auto"><h1>Record a meeting</h1><p class="muted">fo-foca records your microphone and the call audio until you stop.</p><div class="start" style="justify-content:center"><input type="text" placeholder="Meeting title (optional)"><button class="btn rec" data-act="herostart">● Start recording</button></div><p class="faint small">Processing of earlier meetings goes on; a recording always comes first.</p></section>';
+  var m = M[world.rec ? world.rec.m : "sync"];
+  var bars = function () { var s = ""; for (var i = 0; i < 12; i++) s += '<i style="height:' + (4 + ((i * 7) % 13)) + 'px"></i>'; return s; };
+  var h = '<section class="lscreen"><div class="livebar"><span class="dot big live"></span><span class="timer">' + (world.rec && world.rec.m === "plan" ? "02:11" : "41:52") + '</span><div class="ttl"><b>' + esc(m.title) + '</b><div class="faint">Whisper large-v3-turbo · GPU</div></div>';
+  h += '<div class="meter"><span>You</span><span class="bars">' + bars() + '</span></div><div class="meter sys"><span>Call</span><span class="bars">' + bars() + '</span></div><span style="flex:1"></span>';
+  h += '<button class="btn ghost sm">❚❚ Pause</button><button class="btn ghost sm">Discard</button><button class="btn ghost sm" data-act="stop">Stop without summary</button><button class="btn rec" data-act="stop">■ Stop</button></div>';
+  h += '<div class="lgrid"><div class="card ltx"><div class="txhead"><h2>Live transcript</h2><span class="chip gpu">GPU</span></div>';
+  h += LIVE_LINES.map(function (l) { return '<div class="line"><span class="ts">' + l[0] + '</span><span class="who ' + l[1] + '">' + l[2] + "</span><span>" + l[3] + "</span></div>"; }).join("");
+  h += '</div><div class="card"><h2>Live summary</h2><div class="muted small" style="line-height:1.6">Plano de liberar o cadastro novo para 10% dos usuários na segunda, se os dois bugs saírem até sexta.</div><div class="faint small" style="margin-top:10px">(right column stubbed)</div></div></div></section>';
+  return h;
+}
+
+// ---------- Activity screen ----------
+var LANES = [
+  { id: "gpu", name: "Graphics card", sub: "2 GB" },
+  { id: "cpu", name: "Processor", sub: "one heavy step at a time" },
+  { id: "quick", name: "Quick work", sub: "files and light steps" }
+];
+function summaryHTML() {
+  var n = workIds().length, f = failCount(), a = allDone(), stepsLeft = 0;
+  workIds().forEach(function (k) { stepsLeft += left(k); });
+  var details = '<details><summary>details</summary><div>' + (world.layout === "cpu" ? "Everything on the CPU · Balanced updates · Whisper large-v3-turbo and Qwen3.5-2B run on the processor" : "Swap layout · Balanced updates · 2 GB graphics card: Whisper large-v3-turbo (824 MiB) or Qwen3.5-2B (1.4 GiB), one at a time") + "</div></details>";
+  if (world.drain) return '<div class="card summary inv"><div><div class="big">Saving your recording…</div><div class="sub">Its steps are planned as soon as the last seconds are saved.</div>' + details + "</div></div>";
+  if (world.rec && !n) return '<div class="card summary rec inv"><div><div class="big">Recording · nothing else is waiting</div><div class="sub">Your recording has the graphics card and the processor.</div>' + details + "</div></div>";
+  if (world.idle || !n) return '<div class="card summary inv"><img src="' + IMG.mascot + '" alt=""><div><div class="big">All caught up. Nothing is waiting.</div><div class="sub">Last finished: ' + esc(M.sync.title) + " at 14:33.</div>" + details + "</div></div>";
+  if (world.rec && world.layout === "cpu") {
+    var tot = a;
+    return '<div class="card summary rec inv"><div><div class="big">Nothing heavy runs while you record</div><div class="sub">It keeps the recording safe. <b>' + n + " meetings, about " + dur(tot) + "</b> of work, wait for it — they start when you stop.</div>" + details + "</div></div>";
+  }
+  if (world.rec) {
+    var big = world.rec.calEnd ? "If the call ends at " + clock(world.rec.calEnd) + ", all done by <em>~" + clock(up5(a)) + "</em>" : "Waiting for your recording · then about <em>" + dur(round5(a)) + "</em>";
+    var sub = world.rec.calEnd ? "Waiting for your recording “" + esc(M[world.rec.m].title) + "” (the end time comes from its calendar event) · then about " + dur(up5(a) - world.rec.calEnd) + " · " + n + " meetings, " + stepsLeft + " steps left" : "No end time is known for “" + esc(M[world.rec.m].title) + "”, so no clock time is guessed · " + n + " meetings, " + stepsLeft + " steps left";
+    return '<div class="card summary rec inv"><div><div class="big">' + big + '</div><div class="sub">' + sub + "</div>" + details + "</div></div>";
+  }
+  var bigT;
+  if (world.range) bigT = "All done between <em>~" + clock(up5(a)) + "</em> and <em>~" + clock(up5(late(a))) + "</em>";
+  else bigT = (f ? "Done " : "All done by ") + "<em>~" + clock(up5(a)) + "</em> (about " + dur(round5(a - world.now)) + ")" + (f ? ", except " + f + " meeting that needs a retry" : "");
+  return '<div class="card summary inv' + (f ? " warn" : "") + '"><div><div class="big">' + bigT + '</div><div class="sub">' + n + " meeting" + (n > 1 ? "s" : "") + ", " + stepsLeft + " steps left</div>" + (world.range ? '<span class="first">First estimate: it gets better after a few meetings.</span>' : "") + details + "</div></div>";
+}
+function collectBars(rel) {
+  var out = [];
+  Object.keys(world.steps || {}).forEach(function (mid) {
+    steps(mid).forEach(function (s) {
+      if (s.s == null || s.e == null) return;
+      var isRel = !!(world.rel && s.st !== "done" && s.st !== "run");
+      if (!!rel !== isRel) return;
+      var kind = { done: "done", run: "run", fail: "fail" }[s.st] || "proj";
+      out.push({ lane: laneOf(s.id, world.layout), m: mid, s: s.s, e: s.e, kind: kind, label: SHORT[s.id], step: s });
+    });
+  });
+  ((rel ? world.relExtra : world.extra) || []).forEach(function (x) { out.push(x); });
+  return out;
+}
+function barsHTML(bars, lane, w0, w1) {
+  var span = w1 - w0, P = function (t) { return Math.max(0, Math.min(100, (t - w0) / span * 100)); };
+  var h = "";
+  bars.forEach(function (b) {
+    if (b.closed) { h += '<div class="closed" style="left:' + P(b.s) + "%;width:" + (P(b.e) - P(b.s)) + '%" title="' + esc(b.label) + '"></div>'; return; }
+    if (b.lane !== lane || b.e < w0 || b.s > w1) return;
+    var tick = b.e - b.s < 0.6, L = P(b.s), Wd = tick ? 0 : P(b.e) - L;
+    var color = b.m ? M[b.m].color : "#7e9cab";
+    var title = (b.m ? M[b.m].title + " · " : "") + (b.label || "") + (b.kind === "proj" ? " · projected " + (world.rel ? "" : clock(b.s) + "–" + clock(b.e)) : b.kind === "done" ? " · done" : "");
+    var style = "left:" + L + "%;" + (tick ? "width:5px;" : "width:" + Wd + "%;") + "--c:" + color;
+    var lbl = !tick && Wd > 7 && b.label ? esc(b.label) + (b.step && b.step.you ? " · you asked" : "") : "";
+    h += '<div class="bar ' + b.kind + (tick ? " tick" : "") + (cur.flash && b.kind === "cancel" ? " flash" : "") + '" style="' + style + '" title="' + esc(title) + '"' + (b.m ? ' data-open="' + b.m + '"' : "") + ">" + lbl + "</div>";
+    if (world.range && b.kind === "proj" && !tick) { var lw = P(late(b.e)) - P(b.e); h += '<div class="bar whisk" style="left:' + P(b.e) + "%;width:" + lw + "%;--c:" + color + '" title="could take until ' + clock(late(b.e)) + '"></div>'; }
+  });
+  return h;
+}
+function axisHTML(w0, w1, rel, nowT) {
+  var span = w1 - w0, h = '<div></div><div class="axis">', step = rel ? (span > 60 ? 20 : 5) : (span > 75 ? 15 : 10);
+  for (var t = Math.ceil(w0 / step) * step; t <= w1 - step * 0.3; t += step) {
+    if (nowT != null && Math.abs(t - nowT) < step * 0.4) continue;
+    h += '<span style="left:' + ((t - w0) / span * 100) + '%">' + (rel ? "+" + t + " min" : clock(t)) + "</span>";
+  }
+  if (nowT != null) h += '<span class="nowlbl" style="left:' + ((nowT - w0) / span * 100) + '%">now ' + clock(nowT) + "</span>";
+  return h + "</div>";
+}
+function lanesHTML(w0, w1, rel) {
+  var bars = collectBars(rel), span = w1 - w0, h = '<div class="lanes">' + axisHTML(w0, w1, rel, rel ? null : world.now);
+  LANES.forEach(function (ln) {
+    var off = ln.id === "gpu" && world.layout === "cpu";
+    var tag = "";
+    if (ln.id === "gpu" && !off) tag = world.rec ? '<span class="tag" style="color:#ffd9cb;background:#4a2f2a;border-color:#9b5d49">your recording</span>' : world.loaded ? '<span class="tag">' + world.loaded + "</span>" : '<span class="tag idle">nothing loaded</span>';
+    h += '<div class="lname' + (ln.id === "quick" ? " quick" : "") + '">' + ln.name + (ln.id === "quick" ? "" : "<small>" + (off ? "not used in this layout" : ln.sub) + "</small>") + (rel ? "" : tag) + "</div>";
+    h += '<div class="track' + (ln.id === "quick" ? " quick" : "") + (off ? " off" : "") + '">';
+    if (off) h += '<div class="offtxt">Not used: everything runs on the processor</div>';
+    else {
+      if (!rel && world.rec && (ln.id === "cpu" || ln.id === "gpu")) {
+        var P = function (t) { return Math.max(0, Math.min(100, (t - w0) / span * 100)); };
+        var endSolid = world.rec.calEnd || world.now + 10, fadeTo = world.rec.calEnd ? world.rec.calEnd + 3 : w1;
+        h += '<div class="bar live" style="left:' + P(world.rec.since) + "%;width:" + (P(endSolid) - P(world.rec.since)) + '%" title="Your recording">' + (ln.id === "cpu" && world.layout !== "cpu" ? "Your recording · no heavy work" : "Your recording") + "</div>";
+        h += '<div class="bar fade" style="left:' + P(endSolid) + "%;width:" + (P(fadeTo) - P(endSolid)) + '%"></div>';
+        if (world.rec.calEnd && ln.id === "gpu") h += '<div class="calend" style="left:' + P(world.rec.calEnd) + '%"><span>call ends ' + clock(world.rec.calEnd) + " (calendar)</span></div>";
+      }
+      h += barsHTML(bars, ln.id, w0, w1);
+      if (!rel) h += '<div class="nowline" style="left:' + ((world.now - w0) / span * 100) + '%"></div>';
+    }
+    h += "</div>";
+  });
+  return h + "</div>";
+}
+function queuesHTML() {
+  var h = '<div class="queues">';
+  LANES.forEach(function (ln) {
+    var off = ln.id === "gpu" && world.layout === "cpu";
+    var items = [];
+    Object.keys(world.steps || {}).forEach(function (mid) { steps(mid).forEach(function (s) { if (laneOf(s.id, world.layout) === ln.id && s.st !== "done" && s.st !== "skip") items.push({ m: mid, s: s }); }); });
+    var now = items.filter(function (x) { return x.s.st === "run"; });
+    var next = items.filter(function (x) { return x.s.st === "wait" || x.s.st === "paused"; }).sort(function (a, b) { return a.s.s - b.s.s; });
+    var stopped = items.filter(function (x) { return x.s.st === "fail" || x.s.st === "block"; });
+    var row = function (x, r, cls) { return '<div class="qi ' + (cls || "") + '"><span class="sw" style="background:' + M[x.m].color + '"></span><span><span class="s">' + SHORT[x.s.id] + '</span> · <span class="m" data-open="' + x.m + '">' + esc(M[x.m].title) + "</span>" + (x.s.you ? '<span class="youtag">you asked</span>' : "") + '</span><span class="r">' + r + "</span></div>"; };
+    h += '<div class="card q inv"><h3>' + ln.name + (ln.id === "gpu" && !off && world.loaded ? ' <span class="faint" style="font-weight:600;font-size:12px">· ' + world.loaded + "</span>" : "") + "</h3>";
+    if (off) { h += '<div class="free">Not used in this layout.</div></div>'; return; }
+    h += '<div class="lbl">Now</div>';
+    if (world.rec && ln.id !== "quick") h += '<div class="qi"><span class="sw" style="background:var(--coral)"></span><span><span class="s">Your recording</span> · ' + esc(M[world.rec.m].title) + '</span><span class="r">live</span></div>';
+    else if (now.length) now.forEach(function (x) { h += row(x, (x.s.pct ? x.s.pct + "% · " : "") + "~" + Math.max(1, Math.round(x.s.e - world.now)) + " min left"); });
+    else h += '<div class="free">free</div>';
+    if (next.length) { h += '<div class="lbl">Next</div>'; next.slice(0, 6).forEach(function (x) { h += row(x, (x.s.st === "paused" ? "starts over · " : "") + (world.rel ? "+" + Math.round(x.s.s) + " min" : at(x.s.s))); }); if (next.length > 6) h += '<div class="free">+ ' + (next.length - 6) + " more</div>"; }
+    if (stopped.length) { h += '<div class="lbl">Stopped</div>'; stopped.forEach(function (x) { h += row(x, x.s.st === "fail" ? "failed" : "waits for Retry", x.s.st === "fail" ? "failed" : "blocked"); }); }
+    h += "</div>";
+  });
+  return h + "</div>";
+}
+function bymHTML() {
+  var ids = workIds().sort(function (a, b) { return (hasFail(b) ? 1 : 0) - (hasFail(a) ? 1 : 0); });
+  var h = '<div class="bym"><h2>By meeting</h2>';
+  if (!ids.length) return h + '<p class="faint">No meeting is being processed. Finished today: <span class="link" data-open="kick">' + esc(M.kick.title) + '</span> · <span class="link" data-open="sync">' + esc(M.sync.title) + "</span></p></div>";
+  ids.forEach(function (k) {
+    var p = phrase(k);
+    h += '<div class="mrow inv" data-open="' + k + '"><span class="sw" style="background:' + M[k].color + '"></span><span class="t">' + esc(M[k].title) + "</span>" + stripHTML(k) + '<span class="ph ' + p.c + '">' + p.t + '</span><span class="eta">' + etaText(k) + "</span>" + (p.retry ? '<button class="btn teal sm" data-retry="' + k + '">Retry</button>' : '<button class="btn ghost sm" data-open="' + k + '">Open</button>') + "</div>";
+  });
+  return h + "</div>";
+}
+function activityHTML() {
+  var h = '<section class="screen"><div class="ahead"><div><h1>Activity</h1><div class="muted">What fo-foca is working on, on which part of the computer, and when it’ll be done.</div></div><span class="sp"></span><button class="link" data-go="settings">Change in Settings → Processing</button></div>';
+  if (world.banner) h += '<div class="abanner inv"><span>↻</span><span class="grow"><b>' + world.banner + '</b> <span class="muted">Steps that were running start over.</span></span><button class="btn ghost sm" data-act="dismiss">OK</button></div>';
+  h += summaryHTML();
+  var w0 = world.now - 30, ad = allDone(), w1 = world.now + 30;
+  if (!world.rel && ad != null) w1 = Math.min(world.now + 90, Math.max(w1, (world.range ? up5(late(ad)) : up5(ad)) + 10));
+  if (world.rec && world.rec.calEnd) w1 = Math.max(w1, world.rec.calEnd + 15);
+  h += '<div class="card tl inv"><div class="tlh"><h2>Timeline</h2><span class="faint small">the last 30 min, and what’s planned</span><div class="legend"><span class="lg-done">done</span><span class="lg-proj">planned</span>' + (world.rec ? '<span class="lg-live">your recording</span>' : "") + (failCount() ? '<span class="lg-fail">failed</span>' : "") + "</div></div>";
+  h += lanesHTML(w0, w1, false);
+  if (world.rel) {
+    var R = 0; collectBars(true).forEach(function (b) { R = Math.max(R, b.e || 0); }); R = Math.ceil(R / 5) * 5 + 5;
+    h += '<div class="after"><div class="ttlrow">After the recording — no end time is known, so the plan counts from when you stop</div>' + lanesHTML(0, R, true) + "</div>";
+  }
+  h += "</div>";
+  h += queuesHTML() + bymHTML();
+  return h + "</section>";
+}
+
+// ---------- notification (OS layer, outside the window) ----------
+function osHTML() {
+  if (!cur.notify) return "";
+  var n = function (h, b, k) { return '<div class="osn" data-open="sync"><img src="' + IMG.launch + '" alt=""><div><div class="a">fo-foca · now</div><div class="h">' + h + "</div><div>" + b + '</div><div class="k">' + k + "</div></div></div>"; };
+  return '<div class="osnotes">' + n("“Sync semanal — produto” is ready", "Notes and speakers are in. Click to open.", "one meeting finished") +
+    n("2 meetings are ready", "Sync semanal — produto · Kickoff cliente BH", "batched: several finished close together") +
+    n("Find who spoke failed for “Retro do sprint 48”", "Open fo-foca to retry it.", "failures notify too") + "</div>" +
+    '<div class="unfocusnote">The fo-foca window is not focused, so the desktop notification shows. Focused: only the in-app toast.</div>';
+}
+
+// ---------- annotations ----------
+var NOTES = {
+  live: "Live.svelte, stubbed. Press <b>■ Stop</b> (or Stop without summary): you land on <b>this meeting’s page</b>, not a processing screen (decision 2).",
+  drain: "D9’s live-tail drain shown as one pseudo-step. <b>● New recording</b> is disabled “in a moment”; after ~2.5 s the mock moves on to 2b by itself.",
+  page: "Only this meeting has work. Done / running (% and ~left) / waiting (reason + projected time). Tabs say when their content arrives. Wait reasons in plain words.",
+  page2: "A second meeting (an import, so class 1 “you asked”) is ahead on the graphics card. Click the italic <i>Kickoff cliente BH</i> in a wait reason to open that meeting.",
+  pagefail: "The failed step has an inline <b>Retry</b> on the page (today’s card says “Retry it from the meeting list”). Dependents are greyed, the meeting has no ETA.",
+  pagedone: "When everything is done, the panel collapses to one line, <b>Processed · took 35 min</b>, and keeps the step history behind “details”.",
+  list: "The chips are replaced by a step strip (call, mic, who spoke, names, notes; merge/screenshots/retention hidden) plus one phrase and an ETA. Retry stays next to the row.",
+  listrec: "While recording (swap layout), every row with work reads <b>Paused for your recording</b>, with the calendar-based ETA.",
+  activity1: "Checklist 4. Summary card, lanes (Graphics card with the loaded-model tag, Processor, Quick work), now line, planned bars hatched, lane lists, by-meeting rows. Click a bar or a row to open the meeting.",
+  activity: "Same, two meetings: the import goes first on the graphics card (class 1) and Whisper stays loaded, so the notes of <i>Sync semanal</i> wait behind it — visible in the bars, not a magic number.",
+  b2bcal: "Checklist 5, decision 4. The recording came from a calendar event ending 15:00, so the summary says “if the call ends at 15:00, done ~15:30”. Preempted steps show as dashed “paused, starts over” bars and are planned again in full.",
+  b2b: "Decision 4 without a calendar event: no clock time is guessed. The plan is drawn on a second axis counted from when you stop: “then about 30 min”.",
+  failed: "Checklist 6. Red block on the Processor, dependents “waits for Retry”, summary “done ~…, except 1 meeting that needs a retry”, chip in the warn colour. <b>Retry works</b>: the step runs at once on the free processor, tagged “you asked”, and the ETAs move.",
+  resumed: "Checklist 7. One-time banner; the steps interrupted by the quit are drawn dashed (“lost when fo-foca closed”), the closed gap is shaded, and the restarted steps say so.",
+  cpu: "Checklist 8. Everything on the CPU while recording: no Graphics card lane, a single heavy lane, nothing heavy runs (D6). The backlog total is the headline.",
+  idle: "Checklist 9. All caught up with the mascot; the last 30 min of done bars stay visible.",
+  first: "Checklist 10. No history yet: the summary is a range with “first estimate” wording, planned bars get a dotted tail to the late end.",
+  notify: "Checklist 11, decision 5. Desktop notifications appear only while the window is unfocused; single, batched and failure variants. Click one to open the meeting."
+};
+function annoHTML() {
+  return '<h4>Fidelity basis</h4><div>Based on the spec 028 build (PR #54): <code>App.svelte</code> (sidebar, status chip), <code>Meetings.svelte</code>, <code>MeetingView.svelte</code>, <code>Live.svelte</code>, tokens copied from <code>app/src/app.css</code>, real logo/mascot/tab icons embedded. Only spec 030’s change is applied. Dark only, as the app.</div>' +
+    '<h4>This state</h4><div class="state">' + (NOTES[cur.state] || "") + "</div>" +
+    "<h4>Invented (dashed outline)</h4><ul><li><b>Activity</b> screen and nav item with its count badge</li><li>status chip states (it now opens Activity, not Settings; the layout name moved into Activity’s details)</li><li>Processing panel on the meeting page (replaces the “Processing recording” card)</li><li>step strip + phrase + ETA in the list row</li><li>“ready ~HH:MM” hints on tabs</li><li>desktop notification wording</li><li>meeting colours in the timeline (teal, lilac, green, yellow — guessed, not tokens)</li></ul>" +
+    "<h4>Stubbed / omitted</h4><ul><li>Live screen: right column, meters and pause/discard are inert</li><li>Tasks, Settings, Speakers and Tasks tabs: placeholders</li><li>the live recording’s own row in the list is left out</li><li>Retry on the list/Activity/page runs the same mock retry</li><li>gpu_both’s split Graphics card lane and the “re-run with nothing new” (D8) state are not drawn</li><li>OS notification frame is a generic desktop style, not a real one</li><li>system font stack stands in for Nunito if it isn’t installed</li></ul>" +
+    "<h4>ETA rules shown</h4><ul><li>rounded to 5 min, “about N min”, never a countdown</li><li>a failed meeting has no ETA and is left out of “all done”</li><li>while recording: the calendar end when known, else “after the recording”</li></ul>" +
+    "<h4>Invented data</h4><div>Every title, name, line and time is made up.</div>";
+}
+
+// ---------- render ----------
+function render() {
+  world = W[cur.world]();
+  var main = "";
+  if (cur.screen === "meetings") main = meetingsHTML();
+  else if (cur.screen === "meeting") main = meetingHTML(cur.m);
+  else if (cur.screen === "activity") main = activityHTML();
+  else if (cur.screen === "live") main = liveHTML();
+  else main = '<div class="stub">This screen is unchanged by spec 030 and not part of the mock.</div>';
+  var toast = cur.toast ? '<div class="toast' + (cur.toast.error ? " error" : "") + '">' + cur.toast.text + "</div>" : "";
+  document.getElementById("app").innerHTML = sideHTML() + '<main class="main">' + main + "</main>" + toast;
+  document.getElementById("os").innerHTML = osHTML();
+  document.getElementById("frame").classList.toggle("unfocused", !!cur.notify);
+  document.getElementById("anno").innerHTML = annoHTML();
+  document.getElementById("startrec").style.display = cur.screen === "activity" && !world.rec ? "" : "none";
+}
+var drainTimer, toastTimer;
+function toast(text, error) { cur.toast = { text: text, error: error }; clearTimeout(toastTimer); toastTimer = setTimeout(function () { cur.toast = null; render(); }, 3500); }
+function setState(id) {
+  var s = STATES.filter(function (x) { return x.id === id; })[0] || STATES[0];
+  clearTimeout(drainTimer);
+  cur.state = s.id; cur.screen = s.screen; cur.world = s.world; cur.m = s.m || null; cur.notify = !!s.notify;
+  cur.tab = s.id === "page2" ? "transcript" : "summary"; cur.panelOpen = s.id !== "pagedone"; cur.flash = false; cur.toast = null;
+  if (s.notify) cur.toast = { text: "“Sync semanal — produto” is ready." };
+  if (s.id === "drain") drainTimer = setTimeout(function () { setState("page"); }, 2500);
+  document.getElementById("state").value = s.id;
+  if (location.hash.slice(1) !== s.id) history.replaceState(null, "", "#" + s.id);
+  render();
+  document.querySelector(".main") && (document.querySelector(".main").scrollTop = 0);
+}
+// a free navigation inside the current world (not a switcher state)
+function goScreen(screen, m) { cur.screen = screen; cur.m = m || null; cur.tab = "summary"; cur.notify = false; cur.panelOpen = !(W[cur.world]().allDone); render(); }
+
+document.addEventListener("click", function (ev) {
+  var el = ev.target.closest("[data-go],[data-open],[data-retry],[data-tab],[data-act]");
+  if (!el) return;
+  ev.stopPropagation();
+  if (el.dataset.retry) {
+    retried = true;
+    if (cur.world !== "fail") { cur.world = "fail"; }
+    cur.toast = null; render(); return;
+  }
+  if (el.dataset.open) {
+    var k = el.dataset.open;
+    if (cur.notify) { setState("pagedone"); return; }
+    if (!(world.steps && world.steps[k]) && !M[k].saved && k !== "sync" && k !== "kick") return;
+    if (M[k].saved) { toast("Saved meetings are unchanged by spec 030 — not part of the mock."); render(); return; }
+    goScreen("meeting", k); return;
+  }
+  if (el.dataset.tab) { cur.tab = el.dataset.tab; render(); return; }
+  if (el.dataset.go) {
+    var g = el.dataset.go;
+    if (g === "newrec") { cur.world = "b2b"; goScreen("live"); return; }
+    if (g === "live") { goScreen("live"); return; }
+    goScreen(g); return;
+  }
+  var a = el.dataset.act;
+  if (a === "stop") { if (world.rec && world.rec.m === "plan") { toast("(mock) Stopping this recording isn’t drawn — the ‘After Stop’ states show that flow."); render(); } else setState("drain"); }
+  else if (a === "toggle") { cur.panelOpen = !cur.panelOpen; render(); }
+  else if (a === "herostart") { cur.world = "b2b"; goScreen("live"); }
+  else if (a === "dismiss") { cur.world = "two"; render(); }
+});
+
+// shell
+var sel = document.getElementById("state"), groups = {};
+STATES.forEach(function (s) { if (!groups[s.g]) { groups[s.g] = document.createElement("optgroup"); groups[s.g].label = s.g; sel.appendChild(groups[s.g]); } var o = document.createElement("option"); o.value = s.id; o.textContent = s.label; groups[s.g].appendChild(o); });
+sel.addEventListener("change", function () { retried = false; setState(sel.value); });
+function stepState(d) { var i = STATES.findIndex(function (s) { return s.id === cur.state; }); retried = false; setState(STATES[(i + d + STATES.length) % STATES.length].id); }
+document.getElementById("prev").onclick = function () { stepState(-1); };
+document.getElementById("next").onclick = function () { stepState(1); };
+document.getElementById("annobtn").onclick = function () { document.body.classList.toggle("anno-on"); this.classList.toggle("on"); };
+document.getElementById("startrec").onclick = function () { setState("b2bcal"); cur.flash = true; render(); setTimeout(function () { cur.flash = false; }, 1600); };
+document.addEventListener("keydown", function (e) { if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return; if (e.key === "ArrowRight") stepState(1); if (e.key === "ArrowLeft") stepState(-1); });
+window.addEventListener("hashchange", function () { var h = location.hash.slice(1); if (h && h !== cur.state) setState(h); });
+setState(location.hash.slice(1) || "activity");
+})();
+</script>
+</body>
+</html>

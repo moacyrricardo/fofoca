@@ -130,6 +130,7 @@ Follows [`specs/CATALOG.md`](https://github.com/moacyrricardo/fofoca/blob/main/s
 - ✓ Export a meeting: transcript, notes, tasks, audio, screenshots (023, 027)
 - ✓ Screenshots taken during a call, reviewed and shown with the meeting and in replay (027)
 - ✓ Record anytime, with processing queued in the background (028)
+- ☐ See processing on each meeting, and an Activity screen with when it'll be done (030)
 - ☐ Live transcript per track during the call (018)
 - ☐ Suggest which screenshots to keep, with a local vision model, after a bake-off (027, phase 2)
 - ☐ Auto setup: hardware probe, layout planner, first-run benchmark (002)
