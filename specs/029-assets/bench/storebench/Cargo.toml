@@ -1,0 +1,10 @@
+[package]
+name = "storebench"
+version = "0.0.0"
+edition = "2021"
+# Outside the workspace on purpose: copy this folder somewhere, fix the path, and build with
+# CARGO_TARGET_DIR=<repo>/target to reuse the workspace's compiled dependencies.
+[dependencies]
+fofoca-core = { path = "../../../../crates/fofoca-core" }
+serde_json = "1"
+[workspace]
