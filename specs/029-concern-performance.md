@@ -160,11 +160,17 @@ so differences under ~20% are noise. *O* = 0.2.0, *M* = 0.4.0 (main, 6d1c39c), *
 
 What changed with 0.4.0:
 
-- **The meeting page got somewhat heavier.** First open and Summary → Transcript are 10–50%
-  slower than 0.2.0, the JS heap is 50 MB instead of 30, and Chromium's replay fell from 58 to
-  47 fps in 2 of 3 rounds. The plain (non-deep) meeting state of F3 brings replay back to 59 fps
-  and the heap back to 29 MB. The harness serves no screenshots, so 0.4.0's screenshot rows in
-  the transcript are **not measured**.
+- **The meeting page: no slowdown that survives a closer look.** In these rounds 0.4.0 looked
+  10–50% slower than 0.2.0, with a larger heap and 47 fps replay. Follow-up pairs on unminified
+  builds at matched load (Chromium, 3 + 3 rounds) didn't hold that up. First open, the first
+  Transcript switch and replay were the same within noise. The second Transcript switch was
+  30–45% slower in one set of 3 pairs and not in the next. CPU profiles of the two versions show the same
+  hot spots: Svelte building the 1,700 lines, then the engine's layout and style. Removing
+  0.4.0's per-line additions one at a time (the screenshot slot before each line, the speaker
+  list passed to each line's name and colour) moved nothing beyond noise. So the larger
+  numbers in the table above are mostly machine load. Any real cost of 0.4.0 is below what this
+  harness resolves on a shared machine. The harness serves no screenshots, so a meeting
+  *with* screenshot rows is **not measured**.
 - **Live is unchanged**: `Live.svelte` didn't change, and the numbers agree.
 - **The backend is unchanged**: `get_meeting` on the biggest real meeting is 6.5 ms load + 3.3 ms
   to JSON, the same 1.26 MB payload; `list_meetings` 0.4 ms for 64 meetings.
@@ -301,7 +307,6 @@ plus the CSS listed at its end.
 | Live new line at 1,700 lines | 86 ms (WK), 92 ms (Chromium) | **≥ 4×, if WebKitGTK also stops reading `scrollHeight`** | F2: 8–10× in Chromium (A/B); 2.4× in WebKitGTK (A/B on 0.4.0) |
 | First open of a meeting / first screen render (WK) | 600 ms / 1.9 s | **~4× / ~3×** | F1: 6.5–8× on 0.2.0 (quiet), 3.6× A/B on 0.4.0 under load |
 | Transcript tab at 1,700–3,400 lines | 417–975 ms (WK) | **~2× proven, 4× likely only with windowing** | F3 + F4: 2.1–4.2× Chromium, 1.3–1.9× WebKitGTK |
-| Replay on 0.4.0 (Chromium) | 47 fps | **back to ~60 fps** | F3, A/B on 0.4.0 |
 | Replay, scroll, seek, filter, backend commands | already within target | n/a | measured |
 | **Wait after the call** | 0.6–0.75× of meeting length | **not 4× with today's engine**: ~1.02× from C1; **4×+ only with C2** (and maybe C3) | GPU saturated; every flag tried is neutral |
 | CPU while recording | 1.6 cores | target is "UI never starved", not 4× | needs a quiet profile |
