@@ -1,0 +1,89 @@
+diff --git a/app/src/lib/format.ts b/app/src/lib/format.ts
+index 4b491cb..acc19a5 100644
+--- a/app/src/lib/format.ts
++++ b/app/src/lib/format.ts
+@@ -115,3 +115,8 @@ export function speakerColor(seg: { speaker?: string | null; track: string }, sp
+   if (!seg.speaker) return "var(--coral)";
+   return SPEAKER_COLORS[(displayIndex(seg.speaker, speakers) - 1) % SPEAKER_COLORS.length];
+ }
++
++/** Pause markers strictly after `lo` and at or before `hi` (line-local form of pausesBefore). */
++export function pausesBetween(pauses: number[], lo: number, hi: number): number[] {
++  return pauses.filter((p) => p > lo && p <= hi);
++}
+diff --git a/app/src/screens/Live.svelte b/app/src/screens/Live.svelte
+index 3803bc1..c6dc9e2 100644
+--- a/app/src/screens/Live.svelte
++++ b/app/src/screens/Live.svelte
+@@ -2,7 +2,7 @@
+   import { tick } from "svelte";
+   import { api } from "../lib/api";
+   import { live } from "../lib/live.svelte";
+-  import { markdown, mmss, pausesBefore, shortModel } from "../lib/format";
++  import { markdown, mmss, pausesBefore, pausesBetween, shortModel } from "../lib/format";
+   import type { ConfigView, ModelState } from "../lib/types";
+   import LabelEditor from "./LabelEditor.svelte";
+ 
+@@ -165,7 +165,7 @@
+           </p>
+         {/if}
+         {#each live.segments as seg, i (i)}
+-          {#each pausesBefore(live.pauses, live.segments, i) as p}<div class="pausemark">— paused at {mmss(p)} —</div>{/each}
++          {#each pausesBetween(live.pauses, i ? live.segments[i - 1].start : -Infinity, seg.start) as p}<div class="pausemark">— paused at {mmss(p)} —</div>{/each}
+           <div class="line">
+             <span class="ts">{mmss(seg.start)}</span>
+             <span class="who {seg.track}">{seg.track === "you" ? "You" : "Call"}</span>
+diff --git a/app/src/screens/MeetingView.svelte b/app/src/screens/MeetingView.svelte
+index 632b5fc..d4b7585 100644
+--- a/app/src/screens/MeetingView.svelte
++++ b/app/src/screens/MeetingView.svelte
+@@ -1,7 +1,7 @@
+ <script lang="ts">
+   import { api, preview } from "../lib/api";
+   import { onDestroy, tick, untrack } from "svelte";
+-  import { displayIndex, markdown, minutes, mmss, pausesBefore, speakerColor, speakerName, when } from "../lib/format";
++  import { displayIndex, markdown, minutes, mmss, pausesBetween, speakerColor, speakerName, when } from "../lib/format";
+   import type { JobEvent, Meeting, ShotChoice, ShotItem, ShotView } from "../lib/types";
+   import { JOB_STEPS } from "../lib/api";
+   import summaryIcon from "../assets/summary.png";
+@@ -37,7 +37,7 @@
+     finally { requesting = false; }
+   }
+   let loadedId: string | undefined;
+-  let meeting = $state<Meeting | null>(null);
++  let meeting = $state.raw<Meeting | null>(null);
+   let tab = $state<"summary" | "tasks" | "transcript" | "speakers" | "shots">("summary");
+   let separating = $state(false);
+   let writing = $state(false);
+@@ -307,12 +307,12 @@
+   async function saveLabels(labels: string[]) {
+     if (!meeting) return;
+     const m = meeting;
+-    const before = m.meta.labels ?? [];
+-    m.meta.labels = labels; // optimistic
++    meeting = { ...m, meta: { ...m.meta, labels } }; // optimistic
+     try {
+-      m.meta = await api.setMeetingLabels(m.meta.id, labels);
++      const meta = await api.setMeetingLabels(m.meta.id, labels);
++      if (meeting?.meta.id === m.meta.id) meeting = { ...meeting, meta };
+     } catch (e) {
+-      m.meta.labels = before;
++      meeting = m;
+       notify(String(e), true);
+     }
+   }
+@@ -552,7 +552,7 @@
+         <div>
+         {#if inline.before.length}{@render shotRow(inline.before)}{/if}
+         {#each meeting.segments as seg, i (i)}
+-          {#each pausesBefore(pauseAts, meeting.segments, i) as p}<div class="pausemark">— paused at {mmss(p)} —</div>{/each}
++          {#each pausesBetween(pauseAts, i ? meeting.segments[i - 1].start : -Infinity, seg.start) as p}<div class="pausemark">— paused at {mmss(p)} —</div>{/each}
+           {#if inline.at[i]?.length}{@render shotRow(inline.at[i])}{/if}
+           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+           <div class="line" id={`line-${seg.start}`} class:focus={focusAt === seg.start && !active} class:now={i === nowIdx}
+# CSS used with the prototype, injected by the harness (`gcss=`), not part of the patch:
+#   B: body,button,input{font-family:'Noto Sans',sans-serif!important}
+#      .grid{grid-template-columns:minmax(0,1fr) 330px!important;grid-template-rows:minmax(0,1fr)!important}
+#      .grid.single{grid-template-columns:minmax(0,1fr)!important}
+#   C: B + .tx .line{content-visibility:auto;contain-intrinsic-size:auto 38px}
+#   S: B + .card.tx{contain:strict}                      (WebKit live test)
